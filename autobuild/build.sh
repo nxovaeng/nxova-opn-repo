@@ -23,7 +23,7 @@ PLUGINS_BRANCH="${PLUGINS_BRANCH:-master}"
 PLUGINS_SRC="/tmp/opnsense-plugins"
 MOSDNS_RELEASE="${MOSDNS_RELEASE:-v5.3.4-pf1}"
 T2S_VERSION="${T2S_VERSION:-2.7.0}"
-XRAY_VERSION="${XRAY_VERSION:-v26.10.21}"
+XRAY_VERSION="${XRAY_VERSION:-v26.11.9}"
 
 echo "=========================================================="
 echo " nxova-opn-repo 插件构建 (FreeBSD $(uname -r))"
