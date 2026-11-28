@@ -48,7 +48,8 @@
                         if (!row.sub_id || row.sub_id === 'manual') {
                             return '<span class="label label-default">手动</span>';
                         }
-                        return '<span class="label label-default">订阅</span>';
+                        var name = (window.__subNames || {})[row.sub_id];
+                        return '<span class="label label-default">' + escHtml(name || '订阅') + '</span>';
                     },
                     latencyFmt: function(column, row) {
                         var rtt = window.__pings[row.uuid];
@@ -113,6 +114,22 @@
         }
         refreshSubCounts();
         $('a[href="#subscriptions"]').on('shown.bs.tab', function() { refreshSubCounts(); });
+
+        // ---- subscription names for the node list "source" column ----
+        // a node's sub_id is its subscription uuid; the formatter above
+        // renders the subscription name from this map, falling back to
+        // the generic "订阅" until the map loads or the subscription is gone.
+        window.__subNames = {};
+        function refreshSubNames() {
+            fetchAll('/api/xray/settings/searchSubscriptions').done(function(rows) {
+                var names = {};
+                $.each(rows, function(i, r) { names[r.uuid] = r.name; });
+                window.__subNames = names;
+                $("#grid-nodes").bootgrid("reload");
+            });
+        }
+        refreshSubNames();
+        $('a[href="#nodes"]').on('shown.bs.tab', function() { refreshSubNames(); });
 
         function setActive(uuid) {
             if (!uuid) return;
@@ -183,6 +200,7 @@
                     $("#grid-nodes").bootgrid("reload");
                     updateActiveUI();
                     refreshSubCounts();
+                    refreshSubNames();
                     refreshValidationBanner();
                 } else {
                     $r.addClass("text-danger").text("更新失败：" + (data['error'] || '拉取或解析失败'));
