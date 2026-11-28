@@ -7,6 +7,7 @@ on:
     paths:
       - 'dns/os-mosdns/**'
       - 'net/os-xray/**'
+      - 'net/os-cfst/**'
       - 'net/os-tun2socks/**'
       - 'daemon/pf-aliasd/**'
       - 'autobuild/**'
