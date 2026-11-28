@@ -374,4 +374,38 @@ time.sleep(2)
 assert open(_marker).read() == "stub ran mode=latency"
 print("11 OK")
 
+# ---------- 12. log_tail: live log for manual rounds ----------
+import log_tail
+log_tail.LOG_PATH = os.path.join(TMP, "run.log")
+buf = io.StringIO()
+sys.argv = ["log_tail.py"]
+with contextlib.redirect_stdout(buf):
+    rc = log_tail.main()
+res = json.loads(buf.getvalue())
+print("12 missing file:", res)
+assert res == {"lines": [], "total": 0} and rc == 0
+with open(log_tail.LOG_PATH, "w") as f:
+    f.write("\n".join(f"line {i}" for i in range(5)) + "\n")
+buf = io.StringIO()
+sys.argv = ["log_tail.py"]
+with contextlib.redirect_stdout(buf):
+    log_tail.main()
+res = json.loads(buf.getvalue())
+assert res["lines"] == [f"line {i}" for i in range(5)] and res["total"] == 5
+with open(log_tail.LOG_PATH, "w") as f:
+    f.write("\n".join(f"line {i}" for i in range(120)) + "\n")
+buf = io.StringIO()
+sys.argv = ["log_tail.py", "80"]
+with contextlib.redirect_stdout(buf):
+    log_tail.main()
+res = json.loads(buf.getvalue())
+assert res["lines"] == [f"line {i}" for i in range(40, 120)] and res["total"] == 120
+buf = io.StringIO()
+sys.argv = ["log_tail.py", "10"]
+with contextlib.redirect_stdout(buf):
+    log_tail.main()
+res = json.loads(buf.getvalue())
+assert res["lines"] == [f"line {i}" for i in range(110, 120)] and res["total"] == 120
+print("12 OK")
+
 print("ALL SANDBOX TESTS PASSED")

@@ -94,6 +94,18 @@ return lines.join("<br>");
 }
 function pollRunResult(startTs, mode, $btn, $prog) {
 var tries = 0, maxTries = 32; // 32 x 15s = 8 min
+// Live log: same 15s tick, last 80 lines of /var/db/cfst/run.log.
+// Only for manual rounds started from this page; scheduled rounds
+// just append to the file and never touch this endpoint.
+function fetchLog() {
+ajaxCall(url="/api/cfst/run/log", sendData={}, callback=function(ldata, lstatus) {
+var lines = (ldata && ldata.lines) || [];
+if (lines.length === 0) { return; }
+var $log = $("#runLog");
+$log.text(lines.join("\n"));
+$log.scrollTop($log[0].scrollHeight);
+});
+}
 function finishPoll(html, ok) {
 $("#runResult").removeClass("hidden alert-info alert-success alert-danger")
 .addClass(ok? "alert-success": "alert-danger").html(html);
@@ -103,6 +115,7 @@ $("#grid-history").bootgrid("reload");
 }
 function tick() {
 tries++;
+fetchLog();
 ajaxCall(url="/api/cfst/run/history?current=1&rowCount=20", sendData={}, callback=function(data, status) {
 var rows = (data && data.rows) || [];
 var newRows = [];
@@ -143,6 +156,7 @@ $btn.prop('disabled', true);
 $("#runNowAct_progress").addClass("fa fa-spinner fa-pulse");
 $("#runResult").removeClass("hidden alert-success alert-danger").addClass("alert-info")
 .html("本轮已启动，后台运行中（分组越多越久），页面正在等结果……");
+$("#runLog").removeClass("hidden").text("等日志……");
 ajaxCall(url="/api/cfst/run/run", sendData={}, callback=function(data, status) {
 if (data['result'] === 'started') {
 pollRunResult(startTs, 'full', $btn, $("#runNowAct_progress"));
@@ -161,6 +175,7 @@ var startTs = Math.floor(Date.now() / 1000);
 $btn.prop('disabled', true);
 $("#runResult").removeClass("hidden alert-success alert-danger").addClass("alert-info")
 .html("延迟轮已启动，后台运行中，页面正在等结果……");
+$("#runLog").removeClass("hidden").text("等日志……");
 ajaxCall(url="/api/cfst/run/runLatency", sendData={}, callback=function(data, status) {
 if (data['result'] === 'started') {
 pollRunResult(startTs, 'latency', $btn, $([]));
@@ -265,6 +280,7 @@ return '<span class="label label-default">' + escHtml(row.event || '') + '</span
 </td>
 </tr>
 <tr><td><div id="runResult" class="alert hidden" role="alert"></div></td></tr>
+<tr><td><pre id="runLog" class="hidden" style="max-height: 300px; overflow-y: auto; margin-bottom: 0;"></pre></td></tr>
 </table>
 </div>
 </div>

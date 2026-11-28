@@ -69,6 +69,24 @@ class RunController extends ApiControllerBase
     }
 
     /**
+     * Tail of the run log for the manual-run live log panel: the UI
+     * polls this every 15s while a round started from the page is in
+     * flight. GET /api/cfst/run/log -> {"lines": [...], "total": N}
+     * (last 80 lines). Scheduled rounds only append to the file.
+     */
+    public function logAction()
+    {
+        $backend = new Backend();
+        $raw = trim($backend->configdpRun('cfst log', ['80']));
+        $data = json_decode($raw, true);
+        if (!is_array($data) || !isset($data['lines'])) {
+            return ['lines' => [], 'total' => 0,
+                    'error' => $raw !== '' ? $raw : '日志无输出'];
+        }
+        return $data;
+    }
+
+    /**
      * History for the bootgrid: last rows first, bootgrid paging shape.
      * GET /api/cfst/run/history?current=&rowCount=&searchPhrase=
      * (rowCount -1 = all, capped at 500).

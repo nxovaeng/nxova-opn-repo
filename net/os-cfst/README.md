@@ -96,7 +96,9 @@ AllAvg/CT/CU/CM，CNAME 与官方抽样、离线种子的 IP 无 tag，全组
 - **保存**写模型，**应用**重新生成 `/usr/local/etc/cfst/config.json`
   与 cron 文件。**顺手测一轮**在后台跑一轮（分组越多越久），
   页面轮询历史 + 状态等结果出来；**只测延迟**跑延迟轮。点完可以离开
-  页面，结果会写进历史。运行日志在 `/var/db/cfst/run.log`。
+  页面，结果会写进历史。手动跑轮时页面下方会实时显示运行日志
+  （每 15 秒取 `/var/db/cfst/run.log` 最近 80 行）；定时跑只往文件
+  里写，不接页面。
 - **历史记录**：每轮每组一行，存在 `/var/db/cfst/history.jsonl`
  （ts、group、isp、candidates_tested、best_ip、best_latency、previous_ip、单流/多流
   速度、changed、error）。状态在 `/var/db/cfst/groups/<组名>/current.json` /
