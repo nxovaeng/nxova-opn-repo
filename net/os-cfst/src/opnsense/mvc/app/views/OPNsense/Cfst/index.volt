@@ -32,45 +32,93 @@
         });
 
         // ---- run now ("顺手测") ----
-        // A full round takes a few minutes (tcping ~200 candidates +
-        // 5 x 50MB downloads). If the call itself times out, the run
-        // still finishes on the box and the result lands in history.
+        // The API only STARTS the round and returns {"result": "started"}
+        // at once (a round takes 3-5 minutes, longer than configd's
+        // ~120s action timeout). Poll the history API until a new row
+        // for this round appears, then show it. If the user leaves the
+        // page, the round still finishes on the box and lands in history.
+        function showRunRow(row, mode) {
+            var txt;
+            if (mode === 'latency') {
+                txt = "延迟轮完成：最低延迟 " + escHtml(row['best_ip'] || '—')
+                    + "（" + escHtml(String(row['best_latency'] == null ? '—' : row['best_latency'])) + " ms）。";
+            } else {
+                txt = "本轮完成：最优 " + escHtml(row['best_ip'] || '—')
+                    + "（单流 " + escHtml(String(row['speed_single'] == null ? '—' : row['speed_single'])) + " MB/s"
+                    + "，多流 " + escHtml(String(row['speed_multi'] == null ? '—' : row['speed_multi'])) + " MB/s）"
+                    + "，DNS " + (row['changed'] ? "已更新" : "未变") + "。";
+            }
+            if (row['error']) {
+                txt += " 备注：" + escHtml(row['error']);
+            }
+            return txt;
+        }
+        function pollRunResult(startTs, mode, $btn, $prog) {
+            var tries = 0, maxTries = 32; // 32 x 15s = 8 min
+            function tick() {
+                tries++;
+                ajaxCall(url="/api/cfst/run/history?current=1&rowCount=5", sendData={}, callback=function(data, status) {
+                    var rows = (data && data.rows) || [];
+                    var row = null;
+                    for (var i = 0; i < rows.length; i++) {
+                        if (rows[i].mode === mode && (rows[i].ts || 0) >= startTs - 5) { row = rows[i]; break; }
+                    }
+                    if (row) {
+                        var ok = !row['error'];
+                        $("#runResult").removeClass("hidden alert-info alert-success alert-danger")
+                            .addClass(ok ? "alert-success" : "alert-danger").html(showRunRow(row, mode));
+                        $btn.prop('disabled', false);
+                        $prog.removeClass("fa fa-spinner fa-pulse");
+                        $("#grid-history").bootgrid("reload");
+                        return;
+                    }
+                    if (tries >= maxTries) {
+                        $("#runResult").removeClass("hidden alert-info alert-success").addClass("alert-danger")
+                            .html("本轮已超过 8 分钟仍未见新记录，请稍后刷新下方历史查看。");
+                        $btn.prop('disabled', false);
+                        $prog.removeClass("fa fa-spinner fa-pulse");
+                        $("#grid-history").bootgrid("reload");
+                        return;
+                    }
+                    setTimeout(tick, 15000);
+                });
+            }
+            tick();
+        }
         $("#runNowAct").click(function() {
             var $btn = $(this);
+            var startTs = Math.floor(Date.now() / 1000);
             $btn.prop('disabled', true);
             $("#runNowAct_progress").addClass("fa fa-spinner fa-pulse");
-            $("#runResult").removeClass("hidden alert-success alert-danger alert-info").addClass("alert-info")
-                .html("本轮运行中（约 3–5 分钟），请勿关闭页面……");
+            $("#runResult").removeClass("hidden alert-success alert-danger").addClass("alert-info")
+                .html("本轮已启动，后台运行中（约 3–5 分钟），页面正在等结果……");
             ajaxCall(url="/api/cfst/run/run", sendData={}, callback=function(data, status) {
-                $btn.prop('disabled', false);
-                $("#runNowAct_progress").removeClass("fa fa-spinner fa-pulse");
-                if (data['result'] === 'failed' || data['result'] === 'error') {
-                    $("#runResult").removeClass("alert-info alert-success").addClass("alert-danger")
-                        .html("本轮失败：" + escHtml(data['error'] || '无输出'));
+                if (data['result'] === 'started') {
+                    pollRunResult(startTs, 'full', $btn, $("#runNowAct_progress"));
                 } else {
-                    var txt = "本轮完成：最优 " + escHtml(data['best_ip'] || '—')
-                        + "（单流 " + escHtml(String(data['speed_single'] == null ? '—' : data['speed_single'])) + " MB/s"
-                        + "，多流 " + escHtml(String(data['speed_multi'] == null ? '—' : data['speed_multi'])) + " MB/s）"
-                        + "，DNS " + (data['changed'] ? "已更新" : "未变") + "。";
-                    $("#runResult").removeClass("alert-info alert-danger").addClass("alert-success").html(txt);
+                    $btn.prop('disabled', false);
+                    $("#runNowAct_progress").removeClass("fa fa-spinner fa-pulse");
+                    $("#runResult").removeClass("alert-info alert-success").addClass("alert-danger")
+                        .html("启动失败：" + escHtml(data['error'] || '无输出'));
+                    $("#grid-history").bootgrid("reload");
                 }
-                $("#grid-history").bootgrid("reload");
             });
         });
         $("#runLatencyAct").click(function() {
             var $btn = $(this);
+            var startTs = Math.floor(Date.now() / 1000);
             $btn.prop('disabled', true);
+            $("#runResult").removeClass("hidden alert-success alert-danger").addClass("alert-info")
+                .html("延迟轮已启动，后台运行中，页面正在等结果……");
             ajaxCall(url="/api/cfst/run/runLatency", sendData={}, callback=function(data, status) {
-                $btn.prop('disabled', false);
-                if (data['result'] === 'failed' || data['result'] === 'error') {
-                    $("#runResult").removeClass("hidden alert-info alert-success").addClass("alert-danger")
-                        .html("延迟轮失败：" + escHtml(data['error'] || '无输出'));
+                if (data['result'] === 'started') {
+                    pollRunResult(startTs, 'latency', $btn, $([]));
                 } else {
-                    $("#runResult").removeClass("hidden alert-info alert-danger").addClass("alert-success")
-                        .html("延迟轮完成：最低延迟 " + escHtml(data['best_ip'] || '—')
-                            + "（" + escHtml(String(data['best_latency'] == null ? '—' : data['best_latency'])) + " ms）。");
+                    $btn.prop('disabled', false);
+                    $("#runResult").removeClass("alert-info alert-success").addClass("alert-danger")
+                        .html("启动失败：" + escHtml(data['error'] || '无输出'));
+                    $("#grid-history").bootgrid("reload");
                 }
-                $("#grid-history").bootgrid("reload");
             });
         });
 
@@ -116,7 +164,7 @@
                             <button class="btn btn-primary" id="saveGeneralAct" type="button"><b>保存</b></button>
                             <button class="btn btn-default" id="runNowAct" type="button"><b>顺手测一轮</b> <i id="runNowAct_progress"></i></button>
                             <button class="btn btn-default" id="runLatencyAct" type="button"><b>只测延迟</b></button>
-                            <span class="text-muted" style="margin-left: 8px;">测一轮约 3–5 分钟；超时也别急，结果会写进下面历史记录。</span>
+                            <span class="text-muted" style="margin-left: 8px;">点完在后台跑约 3–5 分钟，页面会等结果出来；不等也没关系，结果会写进下方历史记录。</span>
                         </td>
                     </tr>
                     <tr><td><div id="runResult" class="alert hidden" role="alert"></div></td></tr>

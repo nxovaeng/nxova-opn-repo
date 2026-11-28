@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""os-cfst async starter: start one round detached, return immediately.
+
+Why this exists: configd (and therefore the UI/API) gives up on an
+action after ~120s ("error in configd communication"), while one
+cfst round takes 3-5 minutes (tcping ~200 candidates x 4 attempts
+at 6 concurrency, then up to 5 x 50MB downloads). The synchronous
+path left the round running detached anyway, but the UI showed an
+error. So the configd actions [run]/[run-latency] no longer run the
+round themselves: they call this starter, which spawns run_cfst.py
+detached (new session, stdout+stderr appended to
+/var/db/cfst/run.log) and prints exactly one JSON object:
+{"result": "started", "mode": ...}. The UI then polls the history
+API until the new row appears. Cron is unaffected: it calls
+run_cfst.py directly, not through configd.
+
+Locking: the starter takes the same run.lock non-blocking first and
+reports already_running immediately when another round is in
+flight. The runner re-checks the lock on start (the real guard);
+the tiny window between the starter releasing its test lock and the
+runner taking it can only produce a wasted "started" that the
+runner then refuses — the UI poll then simply sees no new row.
+"""
+import argparse
+import fcntl
+import json
+import os
+import subprocess
+import sys
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+STATE_DIR = "/var/db/cfst"
+LOCK_PATH = os.path.join(STATE_DIR, "run.lock")
+RUN_LOG = os.path.join(STATE_DIR, "run.log")
+
+
+def out(obj):
+    print(json.dumps(obj, ensure_ascii=False))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="os-cfst: start one round in background")
+    ap.add_argument("--mode", choices=["full", "latency"], default="full",
+                    help="full=完整轮, latency=只测延迟")
+    args = ap.parse_args()
+
+    os.makedirs(STATE_DIR, exist_ok=True)
+    lock_fd = os.open(LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(lock_fd)
+        return out({"result": "failed", "event": "already_running",
+                    "error": "另一轮测速正在执行中, 本轮跳过"})
+    # Test lock only; the runner takes the real lock on start.
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(lock_fd)
+
+    try:
+        logf = open(RUN_LOG, "ab")
+    except OSError as e:
+        return out({"result": "error", "event": "start_failed",
+                    "error": f"打不开运行日志 {RUN_LOG}: {e}"})
+    try:
+        subprocess.Popen(
+            [sys.executable, os.path.join(BASE, "run_cfst.py"),
+             "--mode", args.mode],
+            stdout=logf, stderr=subprocess.STDOUT,
+            start_new_session=True, close_fds=True)
+    except Exception as e:
+        return out({"result": "error", "event": "start_failed",
+                    "error": f"启动本轮失败: {e}"})
+    return out({"result": "started", "event": "started", "mode": args.mode})
+
+
+if __name__ == "__main__":
+    sys.exit(main())

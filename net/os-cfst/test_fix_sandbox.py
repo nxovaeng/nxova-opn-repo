@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Sandbox tests for the os-cfst async + per-IP cache fixes.
+Run from the scripts dir. Uses only /tmp state, no box paths.
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+os.chdir(HERE)
+
+import fcntl
+
+TMP = tempfile.mkdtemp(prefix="cfst-fix-test-")
+print("tmp:", TMP)
+
+# ---------- 1. run_async.py: started fast, detached process runs ----------
+import run_async
+run_async.STATE_DIR = TMP
+run_async.LOCK_PATH = os.path.join(TMP, "run.lock")
+run_async.RUN_LOG = os.path.join(TMP, "run.log")
+# stub runner: record invocation, sleep 2s, write a marker
+STUB = os.path.join(TMP, "run_cfst.py")
+with open(STUB, "w") as f:
+    f.write("import sys, time\n"
+            "open(%r, 'w').write('stub ran mode=' + sys.argv[-1])\n"
+            "time.sleep(2)\n" % os.path.join(TMP, "stub.out"))
+run_async.BASE = TMP
+sys.argv = ["run_async.py", "--mode", "latency"]
+t0 = time.time()
+rc = run_async.main()
+dt = time.time() - t0
+print(f"1a starter rc={rc} dt={dt:.2f}s (must be <1s, rc 0)")
+assert rc == 0 and dt < 1.0, "starter must return immediately"
+time.sleep(3)
+print("1b stub marker:", open(os.path.join(TMP, "stub.out")).read())
+assert "stub ran mode=latency" in open(os.path.join(TMP, "stub.out")).read()
+print("1c run.log exists:", os.path.exists(run_async.RUN_LOG))
+
+# ---------- 2. run_async.py: already_running when lock held ----------
+lock_fd = os.open(run_async.LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
+fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+sys.argv = ["run_async.py", "--mode", "full"]
+import io, contextlib
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    rc2 = run_async.main()
+print("2 already_running output:", buf.getvalue().strip(), "rc=", rc2)
+assert json.loads(buf.getvalue())["event"] == "already_running"
+fcntl.flock(lock_fd, fcntl.LOCK_UN)
+os.close(lock_fd)
+print("2 OK")
+
+# ---------- 3. per-IP cache: old-format migration + partial reuse ----------
+import run_cfst
+run_cfst.CACHE_PATH = os.path.join(TMP, "latency_cache.json")
+now = time.time()
+old_results = [
+    {"ip": "1.1.1.1", "sent": 4, "recv": 4, "loss": 0.0, "latency": 12.0},
+    {"ip": "2.2.2.2", "sent": 4, "recv": 4, "loss": 0.0, "latency": 300.0},  # over max
+    {"ip": "3.3.3.3", "sent": 4, "recv": 0, "loss": 1.0, "latency": 9999.0},  # dead
+]
+with open(run_cfst.CACHE_PATH, "w") as f:
+    json.dump({"ts": now, "candidates": ["1.1.1.1", "2.2.2.2", "3.3.3.3"],
+               "results": old_results}, f)
+cands = ["1.1.1.1", "2.2.2.2", "3.3.3.3", "4.4.4.4"]  # one new IP
+cached, to_probe = run_cfst.load_latency_cache(cands, 3600, 250, 0.2)
+print("3 cached:", [c["ip"] for c in cached], "to_probe:", to_probe)
+assert [c["ip"] for c in cached] == ["1.1.1.1"], "only the qualified IP is reused"
+assert to_probe == ["2.2.2.2", "3.3.3.3", "4.4.4.4"], "over-max/dead/new must be probed"
+
+# simulate probing to_probe, then save merged and reload
+fresh = [{"ip": "2.2.2.2", "sent": 4, "recv": 4, "loss": 0.0, "latency": 50.0},
+         {"ip": "4.4.4.4", "sent": 4, "recv": 4, "loss": 0.0, "latency": 20.0}]
+merged = sorted(cached + fresh, key=lambda x: x["latency"])
+run_cfst.save_latency_cache(merged)
+cached2, to_probe2 = run_cfst.load_latency_cache(cands, 3600, 250, 0.2)
+print("3b reload cached:", [c["ip"] for c in cached2], "to_probe:", to_probe2)
+assert to_probe2 == ["3.3.3.3"], "only the still-dead IP needs probing now"
+assert [c["ip"] for c in cached2] == ["1.1.1.1", "4.4.4.4", "2.2.2.2"]
+saved = json.load(open(run_cfst.CACHE_PATH))
+assert isinstance(saved["results"], dict), "new format stores results as dict"
+assert "candidates" not in saved, "new format drops the candidates list"
+
+# stale cache -> full re-probe
+with open(run_cfst.CACHE_PATH, "w") as f:
+    json.dump({"ts": now - 7200, "results": saved["results"]}, f)
+cached3, to_probe3 = run_cfst.load_latency_cache(cands, 3600, 250, 0.2)
+assert cached3 == [] and to_probe3 == cands, "stale cache must re-probe all"
+print("3c stale -> full re-probe OK")
+
+# threshold change -> previously-qualified IP no longer reused
+with open(run_cfst.CACHE_PATH, "w") as f:
+    json.dump({"ts": now, "results": saved["results"]}, f)
+cached4, to_probe4 = run_cfst.load_latency_cache(cands, 3600, 10, 0.2)
+assert "1.1.1.1" in to_probe4, "12ms entry must not be reused under a 10ms max"
+print("3d threshold re-filter OK")
+print("ALL SANDBOX TESTS PASSED")

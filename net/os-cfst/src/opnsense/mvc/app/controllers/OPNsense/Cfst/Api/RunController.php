@@ -12,11 +12,12 @@ use OPNsense\Core\Backend;
 class RunController extends ApiControllerBase
 {
     /**
-     * Run one full round now (candidates -> tcping -> speed probe ->
-     * decide -> optional DNS update -> history). The round takes a few
-     * minutes; the script prints exactly one JSON object on stdout and
-     * always exits 0, so the summary passes through here unchanged.
-     * POST /api/cfst/run/run
+     * Start one full round in the background (candidates -> tcping ->
+     * speed probe -> decide -> optional DNS update -> history). The
+     * round takes a few minutes, longer than configd's ~120s action
+     * timeout, so the configd action only starts it detached and
+     * returns {"result": "started"} at once; the UI polls the history
+     * API until the new row appears. POST /api/cfst/run/run
      */
     public function runAction()
     {
@@ -33,8 +34,9 @@ class RunController extends ApiControllerBase
     }
 
     /**
-     * Latency-only round (candidates -> tcping -> history, no speed
-     * probe, no DNS change). POST /api/cfst/run/runLatency
+     * Start a latency-only round in the background (candidates ->
+     * tcping -> history, no speed probe, no DNS change). Same async
+     * shape as runAction. POST /api/cfst/run/runLatency
      */
     public function runLatencyAction()
     {

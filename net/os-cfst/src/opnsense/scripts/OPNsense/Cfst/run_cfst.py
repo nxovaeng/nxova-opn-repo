@@ -86,27 +86,60 @@ def load_cnames(cfg):
     return domains
 
 
-def load_latency_cache(candidates, max_age_s):
+def load_latency_cache(candidates, max_age_s, latency_max, loss_max):
+    """Per-IP latency cache: return (cached, to_probe).
+
+    The old cache required the whole candidate SET to be identical
+    between runs, which almost never happens (CNAME answers and the
+    VPS789 API shift a few IPs every round: 204 -> 198 in 5 minutes
+    on the test box), so every round re-probed everything. Now each
+    IP's result is reused individually while the cache file is fresh,
+    re-filtered through the CURRENT thresholds; only new or
+    previously-unqualified IPs are probed. Old format (results as a
+    list, plus a candidates list) is migrated on read.
+    """
     try:
         with open(CACHE_PATH, "r", encoding="utf-8") as f:
             cache = json.load(f)
         if time.time() - float(cache.get("ts", 0)) > max_age_s:
-            return None
-        if sorted(cache.get("candidates", [])) != sorted(candidates):
-            return None
-        results = cache.get("results", [])
-        if not isinstance(results, list) or not results:
-            return None
-        return results
+            return [], list(candidates)
+        raw = cache.get("results", [])
+        by_ip = {}
+        if isinstance(raw, dict):
+            by_ip = raw
+        elif isinstance(raw, list):
+            for r in raw:
+                if isinstance(r, dict) and r.get("ip"):
+                    by_ip[r["ip"]] = r
+        cached, to_probe = [], []
+        for ip in candidates:
+            r = by_ip.get(ip)
+            if (isinstance(r, dict) and int(r.get("recv", 0)) > 0
+                    and float(r.get("latency", 9999.0)) <= latency_max
+                    and float(r.get("loss", 1.0)) <= loss_max):
+                cached.append({"ip": ip, "sent": int(r.get("sent", 0)),
+                               "recv": int(r.get("recv", 0)),
+                               "loss": float(r.get("loss", 0.0)),
+                               "latency": float(r.get("latency", 9999.0))})
+            else:
+                to_probe.append(ip)
+        cached.sort(key=lambda x: x["latency"])
+        return cached, to_probe
     except Exception:
-        return None
+        return [], list(candidates)
 
 
-def save_latency_cache(candidates, results):
+def save_latency_cache(results):
+    """Store per-IP results (only IPs in the current candidate set;
+    IPs that dropped out of the set are forgotten and re-probed if
+    they come back). `results` is the merged qualified list."""
     try:
+        by_ip = {}
+        for r in results:
+            if isinstance(r, dict) and r.get("ip"):
+                by_ip[r["ip"]] = r
         with open(CACHE_PATH, "w", encoding="utf-8") as f:
-            json.dump({"ts": time.time(), "candidates": sorted(candidates),
-                       "results": results}, f)
+            json.dump({"ts": time.time(), "results": by_ip}, f)
     except Exception as e:
         log(f"延迟缓存写入失败 (忽略): {e}")
 
@@ -222,14 +255,19 @@ def run_round(cfg, mode, dry_run_flag):
     latency_max = cfg_int(cfg, "latency_max", 250)
     loss_max = cfg_float(cfg, "loss_max", 0.2)
     cache_min = cfg_int(cfg, "latency_cache_minutes", 60)
-    latency_results = load_latency_cache(candidates, cache_min * 60)
-    if latency_results is not None:
-        log(f"复用延迟缓存 ({len(latency_results)} 个合格 IP, {cache_min} 分钟内)")
-    else:
-        latency_results = asyncio.run(tcping.run_probes(
-            candidates, 443, 4, concurrency, connect_timeout,
+    cached, to_probe = load_latency_cache(candidates, cache_min * 60,
+                                          latency_max, loss_max)
+    if to_probe:
+        fresh = asyncio.run(tcping.run_probes(
+            to_probe, 443, 4, concurrency, connect_timeout,
             latency_max, loss_max, 0.05))
-        save_latency_cache(candidates, latency_results)
+        latency_results = sorted(cached + fresh, key=lambda x: x["latency"])
+        save_latency_cache(latency_results)
+        log(f"延迟缓存：复用 {len(cached)} 个，实测 {len(to_probe)} 个，"
+            f"合格 {len(latency_results)} 个")
+    else:
+        latency_results = cached
+        log(f"复用延迟缓存 ({len(latency_results)} 个合格 IP, {cache_min} 分钟内，全部命中)")
     hist["candidates_tested"] = len(latency_results)
     summary["candidates_tested"] = len(latency_results)
     if not latency_results:
@@ -238,6 +276,7 @@ def run_round(cfg, mode, dry_run_flag):
 
     best_lat = latency_results[0]
     hist["best_ip"] = best_lat["ip"]
+    hist["best_latency"] = best_lat["latency"]
     summary["best_ip"] = best_lat["ip"]
     summary["best_latency"] = best_lat["latency"]
 
@@ -328,6 +367,7 @@ def run_round(cfg, mode, dry_run_flag):
     summary["speed_single"] = round(best["speed"], 2)
     summary["speed_multi"] = (round(best_multi, 2) if best_multi is not None else None)
     hist["best_ip"] = best["ip"]
+    hist["best_latency"] = best["latency"]
     hist["speed_single"] = round(best["speed"], 2)
     hist["speed_multi"] = (round(best_multi, 2) if best_multi is not None else None)
 

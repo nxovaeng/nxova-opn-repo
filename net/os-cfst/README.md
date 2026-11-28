@@ -44,12 +44,14 @@ OPNsense 插件，跑在盒子上。无守护进程、无 rc.d 服务：定时�
 - **服务 → Cfst → 优选 IP**：全部设置在一个表单（Cloudflare
   Token/域名/测速 URL/记录名、运营商、探测与防抖参数、定时）。
 - **保存**写模型，**应用**重新生成 `/usr/local/etc/cfst/config.json`
-  与 cron 文件。**顺手测一轮**立即跑一轮（约 3–5 分钟，超时也
-  别急，结果会写进历史）；**只测延迟**跑延迟轮。
+  与 cron 文件。**顺手测一轮**在后台跑一轮（约 3–5 分钟），
+  页面轮询历史等结果出来；**只测延迟**跑延迟轮。点完可以离开
+  页面，结果会写进历史。运行日志在 `/var/db/cfst/run.log`。
 - **历史记录**：每轮一行，存在 `/var/db/cfst/history.jsonl`
- （ts、isp、candidates_tested、best_ip、previous_ip、单流/多流
+ （ts、isp、candidates_tested、best_ip、best_latency、previous_ip、单流/多流
   速度、changed、error）。状态在 `/var/db/cfst/current.json` /
-  `previous.json`，延迟缓存在 `latency_cache.json`。
+  `previous.json`，延迟缓存在 `latency_cache.json`（按 IP 存，
+  60 分钟内只测新增/过期 IP，见下）。
 
 ## 定时机制（已在 cloudopn 验证）
 
@@ -82,7 +84,30 @@ OPNsense 插件，跑在盒子上。无守护进程、无 rc.d 服务：定时�
 `CFST_LOCK_HELD=1` 透传修掉。**插件 runner 不用 shell 脚本链，
 只在 `run_cfst.py` 入口处对 `/var/db/cfst/run.lock` 做一次
 fcntl 非阻塞加锁**，子步骤不加锁；定时与手动撞上时，后到的那
-轮直接返回 `already_running`，不等待、不跳过静默。
+轮直接返回 `already_running`，不等待、不跳过静默。`run_async.py`
+（configd 动作入口）先拿同一把锁探一下，探到已锁就直接报
+already_running，不起新进程。
+
+## 为什么手动跑是异步的（2026-11-28 cloudopn 实测）
+
+一轮要 3–5 分钟（tcping 约 200 候选 × 4 次、6 并发、3s 超时，
+再加 5 个 50MB 下载），而 configd 在约 120 秒就断开动作
+（`error in configd communication`），脚本虽然会脱离 configd
+继续跑完、历史照常落盘，UI 上却先看到报错。所以 configd 的
+[run]/[run-latency] 不再同步跑 `run_cfst.py`，而是调
+`run_async.py`：探锁 → 脱离会话起子进程（输出到
+`/var/db/cfst/run.log`）→ 立刻回 `{"result": "started"}`；
+页面每 15 秒轮询一次历史 API（最多 8 分钟），新行一出现就
+展示。cron 不走 configd，直接调 `run_cfst.py`，不受影响。
+
+## 延迟缓存：按 IP 复用（2026-11-28 cloudopn 实测）
+
+第一版要求候选集合完全相等才复用，可集合每轮都变（CNAME
+解析与 VPS789 API 每次差几个 IP：204 → 198），等于每轮都重测
+全部候选。现在缓存按 IP 存（`{"ts": ..., "results": {ip: {...}}}`），
+60 分钟内只测新增/过期 IP，其余直接复用（复用时仍按当前
+latency_max/loss_max 再过滤一次）。旧格式（results 是 list）
+读到时自动迁移。
 
 ## 前置条件（用户侧）
 
