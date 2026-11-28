@@ -143,7 +143,7 @@ def resolve_domain(domain):
     return found
 
 
-def fetch_vps789_ips(target_isp="all", timeout=4.0):
+def fetch_vps789_ips(target_isp="all", timeout=4.0, urls=None):
     """
     请求 VPS789 API 并结构化解析:
     支持按运营商类别提取 (CT=电信, CU=联通, CM=移动, all=全网).
@@ -151,14 +151,20 @@ def fetch_vps789_ips(target_isp="all", timeout=4.0):
     它来源的运营商 tag 集合, AllAvg -> "all"、CT -> "ct"、CU -> "cu"、
     CM -> "cm"; 一个 IP 在多个分类里出现时 tag 取并集。调用方用
     tags 按组过滤共享池 (见 run_cfst.filter_by_isp)。
+    urls: 自定义 API 地址列表 (界面 vps789_api_url), 优先尝试,
+    失败再回落内置 VPS789_API_URLS; 空则只用内置地址。
     """
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)",
         "Accept": "application/json, text/plain, */*",
     }
     target = target_isp.strip().upper()
+    api_urls = [u for u in (urls or []) if u]
+    for u in VPS789_API_URLS:
+        if u not in api_urls:
+            api_urls.append(u)
 
-    for api_url in VPS789_API_URLS:
+    for api_url in api_urls:
         try:
             req = urllib.request.Request(api_url, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -274,7 +280,8 @@ def build_exclude_nets(extra_cidrs="", skip_commercial=True):
 
 def build_candidates(cnames=None, isp="all", official_step=32,
                      exclude_cidrs=None, use_vps789=True, use_official=True,
-                     skip_commercial=True, cf_ranges=None, extra_ips=None):
+                     skip_commercial=True, cf_ranges=None, extra_ips=None,
+                     vps789_urls=None):
     """Build the merged candidate pool (library entry for run_cfst.py).
 
     Sources: CNAME domains, VPS789 API (ISP-directed, offline seeds on
@@ -359,7 +366,8 @@ def build_candidates(cnames=None, isp="all", official_step=32,
     # their tags. CNAME / official / offline-seed IPs get no tag
     # (absent from isp_tags = usable by every group).
     if use_vps789:
-        used_url, raw_ips, detail, vps789_tags = fetch_vps789_ips(target_isp=isp, timeout=3.5)
+        used_url, raw_ips, detail, vps789_tags = fetch_vps789_ips(
+            target_isp=isp, timeout=3.5, urls=vps789_urls)
         if raw_ips:
             for ip in raw_ips:
                 if check_and_add(ip, vps789_candidates, "VPS789_API"):

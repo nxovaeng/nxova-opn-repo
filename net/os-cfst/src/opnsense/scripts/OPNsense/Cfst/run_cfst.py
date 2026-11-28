@@ -396,13 +396,19 @@ def run_round(cfg, mode, dry_run_flag):
     # Always the full union (isp='all'); each group filters it by
     # its own isp afterwards (filter_by_isp).
     cnames = load_cnames(cfg)
+    # Third-party API toggle + URL come from the IP池 tab (probe
+    # model fields). The template renders use_vps789 as a JSON
+    # boolean; old configs without the key default to enabled.
+    use_vps789 = cfg.get("use_vps789", True) not in (
+        False, "0", 0, "false", "False", "")
     candidates, stats = resolve_candidates.build_candidates(
         cnames=cnames, isp="all",
         cf_ranges=cfg.get("official_ranges", ""),
         extra_ips=cfg.get("extra_ips", ""),
         official_step=32,
         exclude_cidrs=cfg.get("exclude_cidrs", ""),
-        use_vps789=True, use_official=True, skip_commercial=True)
+        use_vps789=use_vps789, use_official=True, skip_commercial=True,
+        vps789_urls=split_list(cfg.get("vps789_api_url", "")))
     isp_tags = stats.get("isp_tags", {}) or {}
     hist_base["candidates_total"] = len(candidates)
     log(f"候选池: {len(candidates)} 个 (CNAME {stats['cname']} / VPS789 {stats['vps789']} / "

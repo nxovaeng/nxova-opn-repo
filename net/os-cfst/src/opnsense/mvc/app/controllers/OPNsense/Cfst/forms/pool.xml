@@ -1,11 +1,5 @@
 <form>
     <field>
-        <id>cfst.probe.exclude_cidrs</id>
-        <label>额外排除网段</label>
-        <type>text</type>
-        <help>逗号分隔的 CIDR，留空表示只排除内置商用段。内置默认排除（始终生效）：162.159.0.0/16（Enterprise / 百度云加速 / Pages，普通域名报 HTTP 403 / Error 1034）、198.41.128.0/24、198.41.129.0/24、198.41.130.0/24（DNS 基础设施）。</help>
-    </field>
-    <field>
         <id>cfst.probe.official_ranges</id>
         <label>官方网段（白名单+抽样）</label>
         <type>textarea</type>
@@ -22,5 +16,23 @@
         <label>手填种子 IP</label>
         <type>textarea</type>
         <help>逗号分隔。随机抽样抽不到的 IP 可以直接填进来进池（仍过官方段白名单与商用排除，但不过 .1 过滤——手填的算明确要的）。</help>
+    </field>
+    <field>
+        <id>cfst.probe.use_vps789</id>
+        <label>启用第三方优选 API</label>
+        <type>checkbox</type>
+        <help>从 VPS789 云端优选 API 拉取按运营商分好的优选 IP 进池，并带运营商 tag（用于按组过滤）。关掉则只用 CNAME / 手填种子 / 官方抽样三个来源。</help>
+    </field>
+    <field>
+        <id>cfst.probe.vps789_api_url</id>
+        <label>第三方优选 API 地址（可选）</label>
+        <type>text</type>
+        <help>留空用内置的 VPS789 地址。填了先试这个地址，失败再回落内置地址；返回格式须与 VPS789 一致（data.CT/CU/CM/AllAvg 数组，每项含 ip）。</help>
+    </field>
+    <field>
+        <id>cfst.probe.exclude_cidrs</id>
+        <label>额外排除网段</label>
+        <type>text</type>
+        <help>逗号分隔的 CIDR，留空表示只排除内置商用段。内置默认排除（始终生效）：162.159.0.0/16（Enterprise / 百度云加速 / Pages，普通域名报 HTTP 403 / Error 1034）、198.41.128.0/24、198.41.129.0/24、198.41.130.0/24（DNS 基础设施）。</help>
     </field>
 </form>

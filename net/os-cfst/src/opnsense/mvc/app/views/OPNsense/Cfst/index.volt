@@ -241,25 +241,41 @@ function srcLabel(s) {
 var m = {'cname': 'CNAME', 'vps789': 'VPS789', 'seed': '种子', 'official': '官方抽样'};
 return m[s] || s || '—';
 }
-function loadPool() {
-var isp = $("#poolIsp").val();
-ajaxCall(url="/api/cfst/run/pool?isp=" + isp + "&rowCount=-1", sendData={}, callback=function(data, status) {
-var rows = (data && data.rows) || [];
+// 25 rows per page: the tab stays glanceable (no 200-row scroll),
+// the config above it stays visible.
+var poolRows = [], poolPage = 0, POOL_PAGE_SIZE = 25;
+function renderPoolPage() {
+var total = poolRows.length;
+var pages = Math.max(1, Math.ceil(total / POOL_PAGE_SIZE));
+if (poolPage >= pages) { poolPage = pages - 1; }
+if (poolPage < 0) { poolPage = 0; }
+var start = poolPage * POOL_PAGE_SIZE;
 var html = '';
-for (var i = 0; i < rows.length; i++) {
-var r = rows[i];
+for (var i = start; i < Math.min(start + POOL_PAGE_SIZE, total); i++) {
+var r = poolRows[i];
 html += '<tr><td>' + escHtml(r.ip) + '</td><td>'
 + (r.latency == null? '<span class="text-muted">—</span>': escHtml(String(r.latency)))
 + '</td><td>' + (r.loss == null? '<span class="text-muted">—</span>': escHtml(String(Math.round(r.loss * 100))) + '%')
 + '</td><td>' + escHtml(srcLabel(r.source)) + '</td><td>' + escHtml(ispLabel(r.isp)) + '</td></tr>';
 }
 $("#poolBody").html(html);
-$("#poolCount").text('共 ' + rows.length + ' 个'
-+ (data && data.ts? '（' + new Date(data.ts * 1000).toLocaleString() + ' 的池）': '（尚未跑过一轮）'));
+$("#poolPager").text('第 ' + (poolPage + 1) + ' / ' + pages + ' 页，共 ' + total + ' 个');
+$("#poolPrevAct").prop('disabled', poolPage <= 0);
+$("#poolNextAct").prop('disabled', poolPage >= pages - 1);
+}
+function loadPool() {
+var isp = $("#poolIsp").val();
+ajaxCall(url="/api/cfst/run/pool?isp=" + isp + "&rowCount=-1", sendData={}, callback=function(data, status) {
+poolRows = (data && data.rows) || [];
+poolPage = 0;
+renderPoolPage();
+$("#poolCount").text(data && data.ts? new Date(data.ts * 1000).toLocaleString() + ' 的池': '尚未跑过一轮');
 });
 }
 $("#poolIsp").change(loadPool);
 $("#poolRefreshAct").click(loadPool);
+$("#poolPrevAct").click(function() { if (poolPage > 0) { poolPage--; renderPoolPage(); } });
+$("#poolNextAct").click(function() { poolPage++; renderPoolPage(); });
 $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 });
 </script>
@@ -339,6 +355,11 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 </select>
 <button class="btn btn-default" id="poolRefreshAct" type="button">刷新</button>
 <span class="text-muted" id="poolCount" style="margin-left: 8px;"></span>
+<span style="margin-left: 16px;">
+<button class="btn btn-default btn-xs" id="poolPrevAct" type="button">上一页</button>
+<button class="btn btn-default btn-xs" id="poolNextAct" type="button">下一页</button>
+<span class="text-muted" id="poolPager" style="margin-left: 6px;"></span>
+</span>
 </div>
 <p class="text-muted">上轮扫出来的候选 IP 池（存在 /var/db/cfst/pool.json，每轮刷新；未跑过一轮时为空）。延迟为空表示该 IP 本轮未合格。同一接口也可直接调：GET /api/cfst/run/pool?isp=ct。</p>
 <table class="table table-condensed table-hover table-striped">

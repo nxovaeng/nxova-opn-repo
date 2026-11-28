@@ -111,6 +111,13 @@
             <extra_ips type="TextField">
                 <help>手填的种子 IP，逗号分隔。随机抽样抽不到的 IP 可以直接填进来进池（仍过官方段白名单与商用排除，但不过 .1 过滤——手填的算明确要的）。</help>
             </extra_ips>
+            <use_vps789 type="BooleanField">
+                <default>1</default>
+                <help>启用第三方优选 API（VPS789 云端优选）：每轮从该 API 拉取按运营商分好的优选 IP 进池，并带运营商 tag（用于按组过滤）。关掉则只用 CNAME / 手填种子 / 官方抽样三个来源。</help>
+            </use_vps789>
+            <vps789_api_url type="TextField">
+                <help>第三方优选 API 地址（可选，留空用内置的 VPS789 地址）。填了先试这个地址，失败再回落内置地址。返回格式须与 VPS789 一致（data.CT/CU/CM/AllAvg 数组，每项含 ip）。</help>
+            </vps789_api_url>
         </probe>
         <schedule>
             <sched_enabled type="BooleanField">

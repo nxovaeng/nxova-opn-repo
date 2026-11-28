@@ -552,4 +552,71 @@ assert pj["ips"][0] == {"ip": "104.16.0.10", "latency": 10.0, "loss": 0.0,
 assert pj["ips"][1]["ip"] == "104.16.0.11" and pj["ips"][1]["latency"] == 20.0
 print("14 OK")
 
+# ---------- 15. third-party API toggle + custom URL ----------
+import urllib.request as _urlreq
+class _FakeResp:
+    def __init__(self, text):
+        self.text = text
+        self.status = 200
+    def read(self):
+        return self.text.encode()
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return False
+_orig_urlopen = _urlreq.urlopen
+def _fake_urlopen(req, timeout=None):
+    assert "custom.example.com" in req.full_url, req.full_url
+    return _FakeResp(json.dumps({"data": {
+        "CT": [{"ip": "104.16.0.9"}],
+        "AllAvg": [{"ip": "104.16.0.8"}]}}))
+_urlreq.urlopen = _fake_urlopen
+try:
+    url, ips, detail, tags = _rc.fetch_vps789_ips(
+        urls=["https://custom.example.com/api"])
+finally:
+    _urlreq.urlopen = _orig_urlopen
+print("15 custom api url:", url, tags)
+assert url == "https://custom.example.com/api"
+# fetch_vps789_ips returns tag SETS; build_candidates sorts them
+# into lists for isp_tags.
+assert tags == {"104.16.0.9": {"ct"}, "104.16.0.8": {"all"}}, tags
+
+# use_vps789=False never touches the API (fake fetch would explode)
+_orig_fetch = _rc.fetch_vps789_ips
+def _boom_fetch(**k):
+    raise AssertionError("API must not be called when disabled")
+_rc.fetch_vps789_ips = _boom_fetch
+try:
+    ips, st = _rc.build_candidates(
+        cnames=[], isp="all", official_step=32,
+        cf_ranges="104.16.0.0/24", use_vps789=False, use_official=True)
+finally:
+    _rc.fetch_vps789_ips = _orig_fetch
+assert ips == ["104.16.0.2"], ips
+assert st["vps789"] == 0 and st["isp_tags"] == {}
+
+# run_round passes cfg use_vps789 through to build_candidates
+_seen = {}
+def _spy_build(**k):
+    _seen.update(k)
+    return (["104.16.0.10", "104.16.0.11"],
+            {"cname": 0, "vps789": 0, "seed": 0, "official": 0, "excluded": 0,
+             "isp_tags": {}})
+resolve_candidates.build_candidates = _spy_build
+_tcping.run_probes = _fake_probes
+try:
+    for flag in (False, True):
+        cfg = {"preferred_cnames": "", "use_vps789": flag,
+               "vps789_api_url": "https://custom.example.com/api",
+               "groups": [{"name": "tokyo", "test_url": "https://jp/x.bin",
+                           "record_names": "a.example.com", "isp": "ct"}]}
+        run_cfst.run_round(cfg, "latency", True)
+        assert _seen.get("use_vps789") is flag, (_seen, flag)
+        assert _seen.get("vps789_urls") == ["https://custom.example.com/api"], _seen
+finally:
+    resolve_candidates.build_candidates = _orig_build
+    _tcping.run_probes = _orig_probes
+print("15 OK")
+
 print("ALL SANDBOX TESTS PASSED")
