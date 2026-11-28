@@ -247,10 +247,12 @@ assert ips2 == [], "CNAME IP outside the custom range must be rejected"
 print("7 OK")
 
 # ---------- 8. load_cnames: config-driven, file fallback ----------
+# The old general.extra_cnames field was removed (probe.preferred_
+# cnames already covers it); a stale extra_cnames key is ignored.
 assert run_cfst.load_cnames({
     "preferred_cnames": "a.example.com, b.example.com",
     "extra_cnames": "c.example.com"}) == [
-        "a.example.com", "b.example.com", "c.example.com"]
+        "a.example.com", "b.example.com"]
 fallback = run_cfst.load_cnames({})
 assert "saas.sin.fan" in fallback and "speed.cloudflare.com" in fallback, fallback
 print("8 OK")
@@ -306,7 +308,7 @@ run_cfst.STATE_DIR = TMP
 run_cfst.HISTORY_PATH = os.path.join(TMP, "history.jsonl")
 run_cfst.CACHE_PATH = os.path.join(TMP, "latency_cache.json")
 try:
-    cfg = {"preferred_cnames": "", "extra_cnames": "",
+    cfg = {"preferred_cnames": "",
            "groups": [
                {"name": "tokyo", "test_url": "https://jp/x.bin",
                 "record_names": "a.example.com", "isp": "ct"},
@@ -476,5 +478,78 @@ code, entry = cf_update.decide(rows9, mode="speed", dry_run=True,
 print("13e decide:", entry.get("event"), entry.get("best_ip"))
 assert entry["event"] == "dry_run_would_update" and entry["best_ip"] == "2.2.2.2"
 print("13 OK")
+
+# ---------- 14. pool.json + pool.py: per-ISP pool API ----------
+import pool as _pool
+import resolve_candidates as _rc
+_orig_resolve2 = _rc.resolve_domain
+_rc.resolve_domain = lambda d: {"104.16.0.55"} if d == "x.example.com" else set()
+try:
+    ips, st = _rc.build_candidates(
+        cnames=["x.example.com"], isp="all", official_step=32,
+        cf_ranges="104.16.0.0/24", use_vps789=False, use_official=True)
+finally:
+    _rc.resolve_domain = _orig_resolve2
+print("14 build_candidates sources:", st["sources"])
+assert st["sources"]["104.16.0.55"] == "cname"
+assert st["sources"]["104.16.0.2"] == "official"
+assert "104.16.0.1" not in st["sources"], ".1 must be filtered"
+
+_pool.POOL_PATH = os.path.join(TMP, "pool.json")
+with open(_pool.POOL_PATH, "w") as f:
+    json.dump({"ts": 1700000000, "total": 4, "ips": [
+        {"ip": "1.1.1.1", "latency": 12.0, "loss": 0.0, "isp": ["all"], "source": "cname"},
+        {"ip": "2.2.2.2", "latency": 90.0, "loss": 0.0, "isp": ["ct"], "source": "vps789"},
+        {"ip": "3.3.3.3", "latency": 150.0, "loss": 0.1, "isp": ["cu"], "source": "vps789"},
+        {"ip": "4.4.4.4", "latency": None, "loss": None, "isp": ["cm"], "source": "official"},
+    ]}, f)
+# missing file -> empty
+_pool.POOL_PATH = os.path.join(TMP, "no-such-pool.json")
+buf = io.StringIO()
+sys.argv = ["pool.py"]
+with contextlib.redirect_stdout(buf):
+    _pool.main()
+assert json.loads(buf.getvalue()) == {"ts": 0, "total": 0, "ips": []}
+_pool.POOL_PATH = os.path.join(TMP, "pool.json")
+for isp, want in (("all", ["1.1.1.1", "2.2.2.2", "3.3.3.3", "4.4.4.4"]),
+                  ("ct", ["1.1.1.1", "2.2.2.2"]),
+                  ("cu", ["1.1.1.1", "3.3.3.3"]),
+                  ("cm", ["1.1.1.1", "4.4.4.4"])):
+    buf = io.StringIO()
+    sys.argv = ["pool.py", isp]
+    with contextlib.redirect_stdout(buf):
+        _pool.main()
+    res = json.loads(buf.getvalue())
+    got = [r["ip"] for r in res["ips"]]
+    print(f"14 pool isp={isp}:", got)
+    assert got == want, (isp, got)
+    assert res["total"] == len(want) and res["ts"] == 1700000000
+# unqualified (latency null) sorts last within its filter
+assert [r["ip"] for r in json.loads(buf.getvalue())["ips"]][-1] == "4.4.4.4"
+
+# run_round (latency mode, section-10 fakes) writes pool.json
+run_cfst.POOL_PATH = os.path.join(TMP, "pool.json")
+if os.path.exists(run_cfst.POOL_PATH):
+    os.remove(run_cfst.POOL_PATH)
+resolve_candidates.build_candidates = lambda **k: (
+    ["104.16.0.10", "104.16.0.11"],
+    {"cname": 0, "vps789": 2, "seed": 0, "official": 0, "excluded": 0,
+     "isp_tags": {}})
+_tcping.run_probes = _fake_probes
+try:
+    cfg = {"preferred_cnames": "",
+           "groups": [{"name": "tokyo", "test_url": "https://jp/x.bin",
+                       "record_names": "a.example.com", "isp": "ct"}]}
+    summary = run_cfst.run_round(cfg, "latency", True)
+finally:
+    resolve_candidates.build_candidates = _orig_build
+    _tcping.run_probes = _orig_probes
+pj = json.load(open(run_cfst.POOL_PATH))
+print("14 pool.json:", [(r["ip"], r["latency"], r["isp"], r["source"]) for r in pj["ips"]])
+assert pj["total"] == 2
+assert pj["ips"][0] == {"ip": "104.16.0.10", "latency": 10.0, "loss": 0.0,
+                        "isp": ["all"], "source": "official"}
+assert pj["ips"][1]["ip"] == "104.16.0.11" and pj["ips"][1]["latency"] == 20.0
+print("14 OK")
 
 print("ALL SANDBOX TESTS PASSED")

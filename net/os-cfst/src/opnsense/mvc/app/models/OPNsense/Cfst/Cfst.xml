@@ -40,9 +40,6 @@
                 </OptionValues>
                 <help>本地宽带运营商。选电信/联通/移动时，VPS789 云端优选 API 会按该运营商定向取 IP。</help>
             </isp>
-            <extra_cnames type="TextField">
-                <help>额外优选 CNAME 域名，逗号分隔，会追加到自带的 cnames.txt 一起解析（如 saas.sin.fan 这类）。</help>
-            </extra_cnames>
         </general>
         <probe>
             <tcping_concurrency type="IntegerField">

@@ -42,6 +42,7 @@ LOCK_PATH = os.path.join(STATE_DIR, "run.lock")
 CONFIG_PATH = "/usr/local/etc/cfst/config.json"
 CACHE_PATH = os.path.join(STATE_DIR, "latency_cache.json")
 HISTORY_PATH = os.path.join(STATE_DIR, "history.jsonl")
+POOL_PATH = os.path.join(STATE_DIR, "pool.json")
 
 
 def log(msg):
@@ -77,20 +78,17 @@ def split_list(text):
 def load_cnames(cfg):
     """Preferred CNAME domains: from the rendered config
     (probe.preferred_cnames, default = the shipped cnames.txt
-    contents) plus probe.extra_cnames. The cnames.txt file is only
-    read when the config predates the setting (key missing
-    entirely, i.e. config.json rendered before the upgrade)."""
+    contents). The cnames.txt file is only read when the config
+    predates the setting (key missing entirely, i.e. config.json
+    rendered before the upgrade). The old general.extra_cnames
+    field was removed (probe.preferred_cnames already covers it)."""
     if "preferred_cnames" in cfg:
-        domains = split_list(cfg.get("preferred_cnames", ""))
-    else:
-        domains = []
-        cname_file = os.path.join(BASE, "cnames.txt")
-        if os.path.exists(cname_file):
-            with open(cname_file, "r", encoding="utf-8") as f:
-                domains = [l.strip() for l in f if l.strip() and not l.startswith("#")]
-    for extra in split_list(cfg.get("extra_cnames", "")):
-        if extra not in domains:
-            domains.append(extra)
+        return split_list(cfg.get("preferred_cnames", ""))
+    domains = []
+    cname_file = os.path.join(BASE, "cnames.txt")
+    if os.path.exists(cname_file):
+        with open(cname_file, "r", encoding="utf-8") as f:
+            domains = [l.strip() for l in f if l.strip() and not l.startswith("#")]
     return domains
 
 
@@ -266,6 +264,31 @@ def filter_by_isp(rows, isp_tags, group_isp):
     return out
 
 
+def write_pool(candidates, latency_results, isp_tags, sources):
+    """Write pool.json: the current round's candidate pool with the
+    latest latency/loss (null when unqualified), ISP tags and source,
+    for the IP池 tab and the pool API. Untagged IPs are stored as
+    ["all"] (usable by every group), matching filter_by_isp."""
+    by_ip = {r["ip"]: r for r in latency_results}
+    ips = []
+    for ip in candidates:
+        r = by_ip.get(ip)
+        tags = (isp_tags or {}).get(ip)
+        ips.append({
+            "ip": ip,
+            "latency": (r["latency"] if r else None),
+            "loss": (r["loss"] if r else None),
+            "isp": sorted(tags) if tags else ["all"],
+            "source": (sources or {}).get(ip, "official"),
+        })
+    try:
+        with open(POOL_PATH, "w", encoding="utf-8") as f:
+            json.dump({"ts": int(time.time()), "total": len(ips), "ips": ips},
+                      f, ensure_ascii=False)
+    except OSError as e:
+        log(f"写 pool.json 失败: {e}")
+
+
 def sanitize_group_dir(name):
     """State-dir name for a group: alphanumerics + _ -, max 32 chars."""
     return "".join(c for c in (name or "") if c.isalnum() or c in "_-")[:32]
@@ -410,6 +433,16 @@ def run_round(cfg, mode, dry_run_flag):
         log(f"复用延迟缓存 ({len(latency_results)} 个合格 IP, {cache_min} 分钟内，全部命中)")
     hist_base["candidates_tested"] = len(latency_results)
     summary["candidates_tested"] = len(latency_results)
+    # Persist the pool for the IP池 tab + /api/cfst/run/pool: every
+    # candidate with its latest latency (null when unqualified),
+    # ISP tags (untagged = usable by every group) and source. The
+    # pool is built inside the runner each round; without this file
+    # there is no way to inspect it per ISP. Written before the
+    # empty-pool early return so a round with zero qualified IPs
+    # still refreshes the pool (all latencies null) instead of
+    # leaving a stale one behind.
+    write_pool(candidates, latency_results, isp_tags,
+               stats.get("sources", {}) or {})
     if not latency_results:
         summary["result"] = "error"
         return finish("no_candidates", "延迟轮无合格 IP (全部超时或超阈值)")
@@ -589,8 +622,10 @@ def run_round(cfg, mode, dry_run_flag):
         changed = entry.get("event") == "updated"
         gsum["changed"] = changed
         gsum["event"] = entry.get("event", "")
+        gsum["pick_rule"] = entry.get("pick_rule", "")
         hist["changed"] = changed
         hist["event"] = entry.get("event", "")
+        hist["pick_rule"] = entry.get("pick_rule", "")
         hist["current_speed"] = next(
             (r["speed"] for r in rows if r["ip"] == cur), None)
         write_hist(hist)

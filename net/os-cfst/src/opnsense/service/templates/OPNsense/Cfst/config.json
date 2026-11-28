@@ -34,7 +34,6 @@
   "test_url": {{ _g.test_url|default('')|tojson }},
   "record_name": {{ _g.record_name|default('')|tojson }},
   "isp": {{ _g.isp|default('all')|tojson }},
-  "extra_cnames": {{ _g.extra_cnames|default('')|tojson }},
   "tcping_concurrency": {{ (_p.tcping_concurrency|default('6') or '6')|int }},
   "connect_timeout": {{ (_p.connect_timeout|default('3') or '3')|float }},
   "file_size_mb": {{ (_p.file_size_mb|default('50') or '50')|int }},

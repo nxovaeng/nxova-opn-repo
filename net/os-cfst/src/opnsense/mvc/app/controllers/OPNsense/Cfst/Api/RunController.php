@@ -87,6 +87,60 @@ class RunController extends ApiControllerBase
     }
 
     /**
+     * Candidate pool for the IP池 tab, filtered by ISP.
+     * GET /api/cfst/run/pool?isp=ct&current=&rowCount=&searchPhrase=
+     * -> {"rows": [...], "total": N, "current": N, "ts": N}.
+     * Rows: {ip, latency, loss, isp[], source}, latency-ascending
+     * (unqualified last). The pool is persisted to pool.json by
+     * run_cfst.py each round; before the first round it is empty.
+     * Filter semantics = filter_by_isp: isp=all passes everything,
+     * otherwise IPs tagged 'all' or with the isp tag (untagged IPs
+     * are stored as ["all"]).
+     */
+    public function poolAction()
+    {
+        $isp = trim((string)$this->request->get('isp', 'string', 'all'));
+        if (!in_array($isp, ['all', 'ct', 'cu', 'cm'], true)) {
+            $isp = 'all';
+        }
+        $current = max(1, (int)$this->request->get('current', 'int', 1));
+        $rowCount = (int)$this->request->get('rowCount', 'int', 50);
+        $phrase = trim((string)$this->request->get('searchPhrase', 'string', ''));
+        $backend = new Backend();
+        $raw = trim($backend->configdpRun('cfst pool', [$isp]));
+        $data = json_decode($raw, true);
+        $rows = (is_array($data) && isset($data['ips'])) ? $data['ips'] : [];
+        $ts = (is_array($data) && isset($data['ts'])) ? (int)$data['ts'] : 0;
+        if ($phrase !== '') {
+            $tokens = array_filter(explode(' ', strtolower($phrase)));
+            $rows = array_values(array_filter($rows, function ($row) use ($tokens) {
+                $hay = strtolower(json_encode($row));
+                foreach ($tokens as $tok) {
+                    if (strpos($hay, $tok) === false) {
+                        return false;
+                    }
+                }
+                return true;
+            }));
+        }
+        $total = count($rows);
+        if ($rowCount === -1) {
+            $rowCount = $total > 0 ? $total : 1;
+        } else {
+            $rowCount = max(1, min(200, $rowCount));
+        }
+        $offset = ($current - 1) * $rowCount;
+        $page = array_slice($rows, $offset, $rowCount);
+        return [
+            'rows' => $page,
+            'rowCount' => count($page),
+            'total' => $total,
+            'current' => $current,
+            'ts' => $ts,
+        ];
+    }
+
+    /**
      * History for the bootgrid: last rows first, bootgrid paging shape.
      * GET /api/cfst/run/history?current=&rowCount=&searchPhrase=
      * (rowCount -1 = all, capped at 500).

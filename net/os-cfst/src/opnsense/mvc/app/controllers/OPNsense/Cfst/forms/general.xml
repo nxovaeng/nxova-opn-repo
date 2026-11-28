@@ -47,10 +47,4 @@
         <type>dropdown</type>
         <help>未配置分组时的运营商线路，用于在共享 IP 池里筛选候选。配置了分组后各组用自己的运营商设置。</help>
     </field>
-    <field>
-        <id>cfst.general.extra_cnames</id>
-        <label>额外优选 CNAME</label>
-        <type>text</type>
-        <help>逗号分隔，追加到自带的 cnames.txt 一起解析。</help>
-    </field>
 </form>

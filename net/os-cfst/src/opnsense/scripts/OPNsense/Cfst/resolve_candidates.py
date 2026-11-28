@@ -388,6 +388,19 @@ def build_candidates(cnames=None, isp="all", official_step=32,
 
     all_candidates = cname_candidates | vps789_candidates | seed_candidates | official_candidates
     sorted_ips = sorted(all_candidates, key=lambda x: [int(p) for p in x.split(".")])
+    # Per-IP source (first match wins: CNAME > VPS789 > seed > official).
+    # An IP can come from several sources (e.g. a CNAME answer that
+    # the official sampler also hits); the most curated one is shown.
+    sources = {}
+    for ip in sorted_ips:
+        if ip in cname_candidates:
+            sources[ip] = "cname"
+        elif ip in vps789_candidates:
+            sources[ip] = "vps789"
+        elif ip in seed_candidates:
+            sources[ip] = "seed"
+        else:
+            sources[ip] = "official"
     stats = {
         "cname": len(cname_candidates),
         "vps789": len(vps789_candidates),
@@ -402,6 +415,8 @@ def build_candidates(cnames=None, isp="all", official_step=32,
         # absent = no tag (CNAME / official / offline seeds), usable
         # by every group. JSON-serializable (sorted lists).
         "isp_tags": isp_tags,
+        # {ip: source} for the IP池 tab / pool API.
+        "sources": sources,
     }
     return sorted_ips, stats
 

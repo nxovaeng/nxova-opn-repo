@@ -1,0 +1,26 @@
+<form>
+    <field>
+        <id>cfst.probe.exclude_cidrs</id>
+        <label>额外排除网段</label>
+        <type>text</type>
+        <help>逗号分隔的 CIDR，留空表示只排除内置商用段。内置默认排除（始终生效）：162.159.0.0/16（Enterprise / 百度云加速 / Pages，普通域名报 HTTP 403 / Error 1034）、198.41.128.0/24、198.41.129.0/24、198.41.130.0/24（DNS 基础设施）。</help>
+    </field>
+    <field>
+        <id>cfst.probe.official_ranges</id>
+        <label>官方网段（白名单+抽样）</label>
+        <type>textarea</type>
+        <help>逗号分隔的 CIDR。既是候选 IP 的白名单（所有来源的 IP 都必须落在这张表里），也是官方抽样段。改小可以缩小抽样范围；清空则用内置默认的 15 个官方段。</help>
+    </field>
+    <field>
+        <id>cfst.probe.preferred_cnames</id>
+        <label>优选 CNAME 域名</label>
+        <type>textarea</type>
+        <help>逗号分隔。解析出的 A 记录进候选池（仍过官方段白名单与商用排除）。默认值即自带的 cnames.txt 内容；改了这里就不再读那个文件。</help>
+    </field>
+    <field>
+        <id>cfst.probe.extra_ips</id>
+        <label>手填种子 IP</label>
+        <type>textarea</type>
+        <help>逗号分隔。随机抽样抽不到的 IP 可以直接填进来进池（仍过官方段白名单与商用排除，但不过 .1 过滤——手填的算明确要的）。</help>
+    </field>
+</form>

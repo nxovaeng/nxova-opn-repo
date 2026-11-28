@@ -16,6 +16,9 @@ $('.selectpicker').selectpicker('refresh');
 mapDataToFormUI({'frm_ProbeSettings': "/api/cfst/settings/get"}).done(function() {
 $('.selectpicker').selectpicker('refresh');
 });
+mapDataToFormUI({'frm_PoolSettings': "/api/cfst/settings/get"}).done(function() {
+$('.selectpicker').selectpicker('refresh');
+});
 mapDataToFormUI({'frm_ScheduleSettings': "/api/cfst/settings/get"}).done(function() {
 $('.selectpicker').selectpicker('refresh');
 });
@@ -24,12 +27,13 @@ $(btnId).click(function() {
 saveFormToEndpoint(url="/api/cfst/settings/set", formid=formId,
 callback_ok=function() {
 $("#responseMsg").removeClass("hidden alert-danger alert-info").addClass("alert-success")
-.html("设置已保存，点底部「应用」生效。");
+.html("设置已保存，点右上角「应用」生效。");
 });
 });
 }
 bindSave("#saveGeneralAct", 'frm_GeneralSettings');
 bindSave("#saveProbeAct", 'frm_ProbeSettings');
+bindSave("#savePoolAct", 'frm_PoolSettings');
 bindSave("#saveScheduleAct", 'frm_ScheduleSettings');
 $("#applyAct").click(function() {
 $("#applyAct_progress").addClass("fa fa-spinner fa-pulse");
@@ -189,6 +193,8 @@ $("#grid-history").bootgrid("reload");
 });
 
 // ---- history grid ----
+// The grid is built while its tab is hidden; reload it when the
+// tab is opened so the first paint happens there.
 $("#grid-history").UIBootgrid({
 search: '/api/cfst/run/history',
 options: {
@@ -218,19 +224,61 @@ return '<span class="label label-default">' + escHtml(row.event || '') + '</span
 }
 }
 });
+$('a[href="#tab-history"]').on('shown.bs.tab', function() {
+$("#grid-history").bootgrid("reload");
+});
+
+// ---- IP pool (IP池 tab): plain table, not bootgrid, so the ISP
+// filter can just re-fetch /api/cfst/run/pool?isp=... and re-render.
+function ispLabel(tags) {
+if (!tags || tags.length === 0 || tags.indexOf('all') >= 0) { return '全部'; }
+var m = {'ct': '电信', 'cu': '联通', 'cm': '移动'};
+var out = [];
+for (var i = 0; i < tags.length; i++) { out.push(m[tags[i]] || tags[i]); }
+return out.join('、');
+}
+function srcLabel(s) {
+var m = {'cname': 'CNAME', 'vps789': 'VPS789', 'seed': '种子', 'official': '官方抽样'};
+return m[s] || s || '—';
+}
+function loadPool() {
+var isp = $("#poolIsp").val();
+ajaxCall(url="/api/cfst/run/pool?isp=" + isp + "&rowCount=-1", sendData={}, callback=function(data, status) {
+var rows = (data && data.rows) || [];
+var html = '';
+for (var i = 0; i < rows.length; i++) {
+var r = rows[i];
+html += '<tr><td>' + escHtml(r.ip) + '</td><td>'
++ (r.latency == null? '<span class="text-muted">—</span>': escHtml(String(r.latency)))
++ '</td><td>' + (r.loss == null? '<span class="text-muted">—</span>': escHtml(String(Math.round(r.loss * 100))) + '%')
++ '</td><td>' + escHtml(srcLabel(r.source)) + '</td><td>' + escHtml(ispLabel(r.isp)) + '</td></tr>';
+}
+$("#poolBody").html(html);
+$("#poolCount").text('共 ' + rows.length + ' 个'
++ (data && data.ts? '（' + new Date(data.ts * 1000).toLocaleString() + ' 的池）': '（尚未跑过一轮）'));
+});
+}
+$("#poolIsp").change(loadPool);
+$("#poolRefreshAct").click(loadPool);
+$('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 });
 </script>
 
 <div class="content-box">
 <div class="col-md-12">
 <div class="panel panel-default">
-<div class="panel-heading"><b>Cloudflare 优选 IP</b> <span class="text-muted">— 纯 Python 探测，定时跑 + 手动跑，无守护进程；先影子模式跑几天，稳定再开「实际更新 DNS」</span></div>
+<div class="panel-heading"><b>Cloudflare 优选 IP</b> <span class="text-muted">— 纯 Python 探测，定时跑 + 手动跑，无守护进程；先影子模式跑几天，稳定再开「实际更新 DNS」</span>
+<span class="pull-right"><button class="btn btn-primary btn-xs" id="applyAct" type="button"><b>应用</b> <i id="applyAct_progress"></i></button></span>
+</div>
 <div class="panel-body">
+<div id="responseMsg" class="alert hidden" role="alert"></div>
 <ul class="nav nav-tabs" role="tablist">
 <li class="active"><a href="#tab-general" data-toggle="tab">通用</a></li>
 <li><a href="#tab-groups" data-toggle="tab">分组</a></li>
 <li><a href="#tab-probe" data-toggle="tab">探测</a></li>
+<li><a href="#tab-pool" data-toggle="tab">IP池</a></li>
 <li><a href="#tab-schedule" data-toggle="tab">定时</a></li>
+<li><a href="#tab-history" data-toggle="tab">历史记录</a></li>
 </ul>
 <div class="tab-content" style="margin-top: 15px;">
 <div class="tab-pane fade in active" id="tab-general">
@@ -238,7 +286,7 @@ return '<span class="label label-default">' + escHtml(row.event || '') + '</span
 <button class="btn btn-primary" id="saveGeneralAct" type="button"><b>保存</b></button>
 </div>
 <div class="tab-pane fade" id="tab-groups">
-<p class="text-muted">每行一个分组（地区）：各组共享前期扫出来的候选 IP 池，分别测速、分别更新自己的灰云 A 记录。未配置任何分组时，本轮用「通用」页里的默认测速 URL / 记录名 / 运营商跑单组（老行为）。分组改动后点下方「应用」再生配置。</p>
+<p class="text-muted">每行一个分组（地区）：各组共享前期扫出来的候选 IP 池，分别测速、分别更新自己的灰云 A 记录。未配置任何分组时，本轮用「通用」页里的默认测速 URL / 记录名 / 运营商跑单组（老行为）。分组改动后点右上角「应用」再生配置。</p>
 <table id="grid-groups" class="table table-condensed table-hover table-striped" data-editDialog="DialogGroup">
 <thead>
 <tr>
@@ -261,37 +309,51 @@ return '<span class="label label-default">' + escHtml(row.event || '') + '</span
 </tr>
 </tfoot>
 </table>
-</div>
-<div class="tab-pane fade" id="tab-probe">
-{{ partial("layout_partials/base_form",['fields':probeForm,'id':'frm_ProbeSettings'])}}
-<button class="btn btn-primary" id="saveProbeAct" type="button"><b>保存</b></button>
-</div>
-<div class="tab-pane fade" id="tab-schedule">
-{{ partial("layout_partials/base_form",['fields':scheduleForm,'id':'frm_ScheduleSettings'])}}
-<button class="btn btn-primary" id="saveScheduleAct" type="button"><b>保存</b></button>
-</div>
-</div>
 <table class="table table-condensed" style="margin-top: 15px;">
 <tr>
 <td>
 <button class="btn btn-default" id="runNowAct" type="button"><b>顺手测一轮</b> <i id="runNowAct_progress"></i></button>
 <button class="btn btn-default" id="runLatencyAct" type="button"><b>只测延迟</b></button>
-<span class="text-muted" style="margin-left: 8px;">点完在后台跑几分钟（分组越多越久），页面会等结果出来；不等也没关系，结果会写进下方历史记录。</span>
+<span class="text-muted" style="margin-left: 8px;">点完在后台跑几分钟（分组越多越久），页面会等结果出来；不等也没关系，结果会写进「历史记录」页。</span>
 </td>
 </tr>
 <tr><td><div id="runResult" class="alert hidden" role="alert"></div></td></tr>
 <tr><td><pre id="runLog" class="hidden" style="max-height: 300px; overflow-y: auto; margin-bottom: 0;"></pre></td></tr>
 </table>
 </div>
+<div class="tab-pane fade" id="tab-probe">
+{{ partial("layout_partials/base_form",['fields':probeForm,'id':'frm_ProbeSettings'])}}
+<button class="btn btn-primary" id="saveProbeAct" type="button"><b>保存</b></button>
 </div>
+<div class="tab-pane fade" id="tab-pool">
+{{ partial("layout_partials/base_form",['fields':poolForm,'id':'frm_PoolSettings'])}}
+<button class="btn btn-primary" id="savePoolAct" type="button"><b>保存</b></button>
+<hr>
+<div class="form-inline" style="margin-bottom: 10px;">
+<label for="poolIsp">按运营商筛选：</label>
+<select id="poolIsp" class="form-control">
+<option value="all">全部（全网综合）</option>
+<option value="ct">电信</option>
+<option value="cu">联通</option>
+<option value="cm">移动</option>
+</select>
+<button class="btn btn-default" id="poolRefreshAct" type="button">刷新</button>
+<span class="text-muted" id="poolCount" style="margin-left: 8px;"></span>
 </div>
+<p class="text-muted">上轮扫出来的候选 IP 池（存在 /var/db/cfst/pool.json，每轮刷新；未跑过一轮时为空）。延迟为空表示该 IP 本轮未合格。同一接口也可直接调：GET /api/cfst/run/pool?isp=ct。</p>
+<table class="table table-condensed table-hover table-striped">
+<thead>
+<tr><th>IP</th><th>延迟（ms）</th><th>丢包</th><th>来源</th><th>运营商</th></tr>
+</thead>
+<tbody id="poolBody"></tbody>
+</table>
 </div>
-
-<div class="content-box" style="margin-top: 20px;">
-<div class="col-md-12">
-<div class="panel panel-default">
-<div class="panel-heading"><b>历史记录</b> <span class="text-muted">— 每轮每组一行，存在 /var/db/cfst/history.jsonl</span></div>
-<div class="panel-body">
+<div class="tab-pane fade" id="tab-schedule">
+{{ partial("layout_partials/base_form",['fields':scheduleForm,'id':'frm_ScheduleSettings'])}}
+<button class="btn btn-primary" id="saveScheduleAct" type="button"><b>保存</b></button>
+</div>
+<div class="tab-pane fade" id="tab-history">
+<p class="text-muted">每轮每组一行，存在 /var/db/cfst/history.jsonl。</p>
 <table id="grid-history" class="table table-condensed table-hover table-striped">
 <thead>
 <tr>
@@ -311,15 +373,6 @@ return '<span class="label label-default">' + escHtml(row.event || '') + '</span
 </div>
 </div>
 </div>
-
-<div class="content-box" style="margin-top: 20px; padding: 15px 0;">
-<div class="col-md-12">
-<button class="btn btn-primary" id="applyAct" type="button">
-<b>应用</b> <i id="applyAct_progress"></i>
-</button>
-</div>
-<div class="col-md-12" style="margin-top: 10px;">
-<div id="responseMsg" class="alert hidden" role="alert"></div>
 </div>
 </div>
 
