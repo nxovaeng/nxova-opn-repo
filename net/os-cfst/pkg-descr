@@ -1,0 +1,10 @@
+Cloudflare preferred-IP prober with web UI manager
+
+Native OPNsense MVC plugin for the pure-Python Cloudflare
+preferred-IP tool: candidate pool (CNAME + VPS789 API + official
+range sampling), low-concurrency TCPing, fixed-file speed probe
+(single- and multi-stream), debounce decision and Cloudflare DNS
+update. Runs on a UI-configured schedule via cron and on demand
+from the UI; every run is recorded in /var/db/cfst/history.jsonl.
+
+WWW: https://github.com/nxovaeng/nxova-opn-repo

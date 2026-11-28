@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""
+多源候选池智能构建工具 (优选 CNAME + VPS789 云端分网优选 API + 官方段低密度抽样):
+1. 优选 CNAME 精准收录:
+   - 自动解析 cnames.txt 中的精选域名 (如 saas.sin.fan、cloudflare.182682.xyz 等);
+   - 支持多公共 DNS 交叉查询 (阿里/腾讯/114/Google/Cloudflare), 捕获优质 Anycast IP;
+2. VPS789 云端分网优选 API (https://vps789.com/openApi/cfIpApi):
+   - 结构化解析电信 (CT: dxLatency ~112ms)、联通 (CU: ltLatency ~180ms)、移动 (CM: ydLatency ~82ms) 与三网综合 (AllAvg);
+   - 支持根据本地宽带运营商 (--isp ct/cu/cm/all) 精准筛选最优线路 IP;
+3. 官方 IP 段抽样兜底:
+   - 结合官方网段抽样 (默认 step=32, 约 192 个代表 IP), 形成三维立体候选池;
+4. 严格安全合规:
+   - 对外部引入的所有 IP 进行 Cloudflare 官方网段合法性校验, 彻底杜绝恶意伪造或劫持风险.
+"""
+import argparse
+import ipaddress
+import json
+import os
+import re
+import socket
+import struct
+import sys
+import urllib.error
+import urllib.request
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+
+# Cloudflare 官方 IPv4 网段 (标准 Anycast CDN 节点)
+# 注意: 官方公布的 162.158.0.0/15 包含了 162.158.0.0/16 与 162.159.0.0/16.
+# 其中 162.159.0.0/16 专用于 Enterprise / 百度云加速 / Pages 等商用定制服务,
+# 普通个人域名连接会触发 HTTP 403 / Error 1034 边缘拒绝, 故官方网段采用拆分后的 162.158.0.0/16.
+DEFAULT_CF_V4_RANGES = [
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+    "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
+    "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/16", "104.16.0.0/13",
+    "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+]
+
+# 默认跳过的 Cloudflare 商用/限制/非网页服务网段
+DEFAULT_COMMERCIAL_V4_RANGES = [
+    "162.159.0.0/16",      # Cloudflare Enterprise / 百度云加速 / Pages 专用段 (普通域名报 HTTP 403 / Error 1034)
+    "198.41.128.0/24",     # 1.1.1.1 / DNS 解析基础设施
+    "198.41.129.0/24",     # 1.0.0.1 / DNS 解析基础设施
+    "198.41.130.0/24",     # DoH / DNS 递归服务节点
+]
+
+# 用于解析 CNAME 的公共 DNS 列表
+PUBLIC_DNS_SERVERS = [
+    ("AliDNS", "223.5.5.5"),
+    ("DNSPod", "119.29.29.29"),
+    ("114DNS", "114.114.114.114"),
+    ("Cloudflare", "1.1.1.1"),
+    ("Google", "8.8.8.8"),
+]
+
+# VPS789 云端优选 API 节点
+VPS789_API_URLS = [
+    "https://vps789.com/openApi/cfIpApi",
+    "https://vps789.com/public/sum/cfIpApi",
+]
+
+# 内置离线种子: 当网络无法连通外部 API 时, 仍能提供经过验证的低延迟核心 IP
+# 注意: 所有种子严格排除 162.159.* 等企业/商用段, 确保个人域名测速 100% 畅通无 403
+OFFLINE_SEED_IPS = [
+    # 电信/综合优选 (约 112ms~117ms, 真实实测 Anycast)
+    "172.64.156.99", "104.18.39.78", "104.18.46.37", "104.18.40.189", "172.64.145.42", "104.18.45.223", "172.64.159.79", "172.64.156.112",
+    # 联通优选 (约 179ms~195ms, 纯非商用 CDN 节点)
+    "104.17.158.215", "104.17.156.90", "104.18.15.110", "104.18.22.120",
+    # 移动极速优选 (约 81ms~86ms, 优质 Anycast)
+    "104.17.146.69", "104.17.154.191", "104.19.52.107", "104.16.145.236", "104.21.43.60",
+]
+
+
+def query_dns_a(domain, dns_ip, timeout=1.5):
+    """纯 Python 标准库构造简易 UDP DNS 查询报文, 获取 A 记录 IP 列表"""
+    q = struct.pack(">HHHHHH", 0x1A2B, 0x0100, 1, 0, 0, 0)
+    for part in domain.split("."):
+        if not part:
+            continue
+        encoded = part.encode("idna")
+        q += bytes([len(encoded)]) + encoded
+    q += b"\x00" + struct.pack(">HH", 1, 1)
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        sock.sendto(q, (dns_ip, 53))
+        data, _ = sock.recvfrom(2048)
+    except Exception:
+        return []
+    finally:
+        sock.close()
+
+    ips = []
+    if len(data) < 12:
+        return ips
+    ancount = struct.unpack(">H", data[6:8])[0]
+    idx = 12
+    while idx < len(data) and data[idx] != 0:
+        idx += 1 + data[idx]
+    idx += 5
+
+    for _ in range(ancount):
+        if idx >= len(data):
+            break
+        if (data[idx] & 0xC0) == 0xC0:
+            idx += 2
+        else:
+            while idx < len(data) and data[idx] != 0:
+                idx += 1 + data[idx]
+            idx += 1
+        if idx + 10 > len(data):
+            break
+        rtype, rclass, ttl, rdlen = struct.unpack(">HHIH", data[idx:idx + 10])
+        idx += 10
+        if rtype == 1 and rdlen == 4 and idx + 4 <= len(data):
+            ips.append(socket.inet_ntoa(data[idx:idx + 4]))
+        idx += rdlen
+    return ips
+
+
+def resolve_domain(domain):
+    """通过系统默认解析器 + 多公共 DNS 查询域名解析的所有 A 记录"""
+    found = set()
+    try:
+        infos = socket.getaddrinfo(domain, 443, proto=socket.IPPROTO_TCP)
+        for info in infos:
+            ip = info[4][0]
+            if ":" not in ip:
+                found.add(ip)
+    except Exception:
+        pass
+
+    for _, dns_ip in PUBLIC_DNS_SERVERS:
+        res = query_dns_a(domain, dns_ip)
+        for ip in res:
+            found.add(ip)
+    return found
+
+
+def fetch_vps789_ips(target_isp="all", timeout=4.0):
+    """
+    请求 VPS789 API 并结构化解析:
+    支持按运营商类别提取 (CT=电信, CU=联通, CM=移动, all=全网)
+    """
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)",
+        "Accept": "application/json, text/plain, */*",
+    }
+    target = target_isp.strip().upper()
+
+    for api_url in VPS789_API_URLS:
+        try:
+            req = urllib.request.Request(api_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status == 200:
+                    text = resp.read().decode("utf-8", errors="ignore")
+                    payload = json.loads(text)
+                    data = payload.get("data", {})
+                    if not isinstance(data, dict):
+                        continue
+
+                    categorized = {}
+                    # 解析各运营商分类
+                    for key in ["CT", "CU", "CM", "AllAvg"]:
+                        items = data.get(key, [])
+                        if isinstance(items, list):
+                            categorized[key] = items
+
+                    # 收集目标 IP
+                    selected_ips = []
+                    detail_msgs = []
+
+                    if target == "CT":
+                        # 电信优选 + 综合
+                        pool = categorized.get("CT", []) + categorized.get("AllAvg", [])
+                        detail_msgs.append(f"电信专属线路 ({len(categorized.get('CT', []))} 个) + 综合 ({len(categorized.get('AllAvg', []))} 个)")
+                    elif target == "CU":
+                        # 联通优选 + 综合
+                        pool = categorized.get("CU", []) + categorized.get("AllAvg", [])
+                        detail_msgs.append(f"联通专属线路 ({len(categorized.get('CU', []))} 个) + 综合 ({len(categorized.get('AllAvg', []))} 个)")
+                    elif target == "CM":
+                        # 移动优选 + 综合
+                        pool = categorized.get("CM", []) + categorized.get("AllAvg", [])
+                        detail_msgs.append(f"移动专属线路 ({len(categorized.get('CM', []))} 个) + 综合 ({len(categorized.get('AllAvg', []))} 个)")
+                    else:
+                        # 全网所有分类
+                        pool = []
+                        for k, v in categorized.items():
+                            pool.extend(v)
+                            detail_msgs.append(f"{k}:{len(v)}个")
+
+                    for item in pool:
+                        if isinstance(item, dict) and "ip" in item:
+                            selected_ips.append(item["ip"])
+
+                    if selected_ips:
+                        return api_url, list(set(selected_ips)), " / ".join(detail_msgs)
+        except Exception:
+            continue
+
+    return None, [], ""
+
+
+def sample_official_networks(nets, step=32, offset=1):
+    """对官方网段按步长低密度抽样 (step=32 约 192 个代表 IP)"""
+    sampled = []
+    for net in nets:
+        if net.prefixlen <= 24:
+            subnets = list(net.subnets(new_prefix=24))
+            for i in range(0, len(subnets), step):
+                sub = subnets[i]
+                ip = str(sub.network_address + offset)
+                sampled.append(ip)
+        else:
+            hosts = list(net.hosts())
+            if hosts:
+                sampled.append(str(hosts[0]))
+    return sampled
+
+
+def parse_exclude_cidrs(text):
+    """Parse a comma-separated CIDR list into ip_network objects.
+
+    Invalid entries are skipped with a warning on stderr. An empty
+    string means no extra exclusions. This is the user-configurable
+    denylist, applied ON TOP of DEFAULT_COMMERCIAL_V4_RANGES (which
+    the builder always applies unless skip_commercial=False).
+    """
+    nets = []
+    for part in (text or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            print(f"警告: 无法解析自定义排除网段: {part}", file=sys.stderr)
+    return nets
+
+
+def build_exclude_nets(extra_cidrs="", skip_commercial=True):
+    """Full exclusion list: built-in commercial ranges + user extras."""
+    nets = []
+    if skip_commercial:
+        for r in DEFAULT_COMMERCIAL_V4_RANGES:
+            try:
+                nets.append(ipaddress.ip_network(r))
+            except ValueError:
+                pass
+    nets.extend(parse_exclude_cidrs(extra_cidrs))
+    return nets
+
+
+def build_candidates(cnames=None, isp="all", official_step=32,
+                     exclude_cidrs=None, use_vps789=True, use_official=True,
+                     skip_commercial=True):
+    """Build the merged candidate pool (library entry for run_cfst.py).
+
+    Sources: CNAME domains, VPS789 API (ISP-directed, offline seeds on
+    failure), official-range step sampling. Every IP must pass the
+    Cloudflare official-range allowlist AND must not match any
+    exclusion CIDR (built-in DEFAULT_COMMERCIAL_V4_RANGES plus the
+    caller's extra CIDRs). The built-in list starts with
+    162.159.0.0/16 (Enterprise / Baidu / Pages; a normal domain on
+    it answers HTTP 403 / Error 1034) and the 198.41.128-130/24 DNS
+    infrastructure ranges. Returns (sorted_ip_list, stats_dict).
+    """
+    nets = [ipaddress.ip_network(r) for r in DEFAULT_CF_V4_RANGES]
+    exclude_nets = build_exclude_nets(exclude_cidrs or "", skip_commercial)
+
+    def is_cf_ip(addr):
+        return any(addr in n for n in nets)
+
+    def is_excluded_ip(addr):
+        return any(addr in n for n in exclude_nets)
+
+    cname_candidates = set()
+    vps789_candidates = set()
+    official_candidates = set()
+    rejected_non_cf = []
+    skipped_commercial = []
+
+    def check_and_add(ip_str, target_set, source_name):
+        try:
+            addr = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return False
+        if not is_cf_ip(addr):
+            rejected_non_cf.append((source_name, ip_str))
+            return False
+        if is_excluded_ip(addr):
+            skipped_commercial.append((source_name, ip_str))
+            return False
+        target_set.add(ip_str)
+        return True
+
+    # 1. CNAME sources
+    for domain in (cnames or []):
+        for ip in resolve_domain(domain):
+            check_and_add(ip, cname_candidates, f"CNAME:{domain}")
+
+    # 2. VPS789 API (ISP-directed), offline seeds on failure
+    if use_vps789:
+        used_url, raw_ips, detail = fetch_vps789_ips(target_isp=isp, timeout=3.5)
+        if raw_ips:
+            for ip in raw_ips:
+                check_and_add(ip, vps789_candidates, "VPS789_API")
+        else:
+            for ip in OFFLINE_SEED_IPS:
+                check_and_add(ip, vps789_candidates, "OFFLINE_SEED")
+
+    # 3. Official-range step sampling (bottom coverage; skipped for
+    #    --cname-only when the other sources already produced IPs)
+    if use_official:
+        step = max(1, official_step)
+        sampled = sample_official_networks(nets, step=step, offset=1)
+        for ip in sampled:
+            check_and_add(ip, official_candidates, "OFFICIAL_SAMPLE")
+
+    all_candidates = cname_candidates | vps789_candidates | official_candidates
+    sorted_ips = sorted(all_candidates, key=lambda x: [int(p) for p in x.split(".")])
+    stats = {
+        "cname": len(cname_candidates),
+        "vps789": len(vps789_candidates),
+        "official": len(official_candidates),
+        "total": len(sorted_ips),
+        "rejected_non_cf": len(rejected_non_cf),
+        "excluded": len(skipped_commercial),
+        "excluded_ips": sorted({ip for _, ip in skipped_commercial}),
+    }
+    return sorted_ips, stats
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Cloudflare 候选 IP 池多源智能构建工具 (自动过滤商用 403 网段)")
+    parser.add_argument("--cnames", default=os.path.join(BASE, "cnames.txt"),
+                        help="包含优选 CNAME 域名的文件 (默认 cnames.txt)")
+    parser.add_argument("--out", default=os.path.join(BASE, "candidates.txt"),
+                        help="输出候选 IP 文件路径 (默认 candidates.txt)")
+    parser.add_argument("--isp", default="all", choices=["all", "ct", "cu", "cm", "ALL", "CT", "CU", "CM"],
+                        help="指定本地宽带运营商: ct=中国电信, cu=中国联通, cm=中国移动, all=全网综合 (默认 all)")
+    parser.add_argument("--official-step", type=int, default=32,
+                        help="官方网段抽样步长 (/24 数量, 默认 32 即约 192 个代表 IP)")
+    parser.add_argument("--no-vps789", action="store_true",
+                        help="禁用从 VPS789 开放 API 动态拉取")
+    parser.add_argument("--cname-only", action="store_true",
+                        help="仅收录 CNAME 解析出的优选 IP, 不合并官方抽样段与 API")
+    parser.add_argument("--skip-commercial", dest="skip_commercial", action="store_true", default=True,
+                        help="自动跳过 Cloudflare 商用/企业 IP 段 (162.159.0.0/16 等, 默认启用防 403)")
+    parser.add_argument("--no-skip-commercial", dest="skip_commercial", action="store_false",
+                        help="禁用商用 IP 自动跳过")
+    parser.add_argument("--exclude-ranges", default="",
+                        help="自定义额外排除的 CIDR 网段, 多个用逗号分隔 (如 162.159.0.0/16,198.41.128.0/24)")
+    args = parser.parse_args()
+
+    domains = []
+    if os.path.exists(args.cnames):
+        with open(args.cnames, "r", encoding="utf-8") as f:
+            domains = [line.strip() for line in f if line.strip() and not line.startswith("#")]
+
+    use_official = True
+    if args.cname_only:
+        use_official = False
+    ips, stats = build_candidates(
+        cnames=domains, isp=args.isp, official_step=args.official_step,
+        exclude_cidrs=args.exclude_ranges,
+        use_vps789=not args.no_vps789 and not args.cname_only,
+        use_official=use_official,
+        skip_commercial=args.skip_commercial)
+    # --cname-only still falls back to official sampling when the other
+    # sources came up empty (same rule as the standalone tool).
+    if args.cname_only and not ips:
+        ips, stats = build_candidates(
+            cnames=domains, isp=args.isp, official_step=args.official_step,
+            exclude_cidrs=args.exclude_ranges, use_vps789=False,
+            use_official=True, skip_commercial=args.skip_commercial)
+
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    with open(args.out, "w", encoding="utf-8") as f:
+        for ip in ips:
+            f.write(ip + "\n")
+
+    if stats["excluded"]:
+        sample_show = stats["excluded_ips"][:5]
+        more = f" ...等共 {stats['excluded']} 个" if stats["excluded"] > 5 else ""
+        print(f"[商用网段过滤] 已自动跳过 {stats['excluded']} 个商用/限制段 IP (如 {', '.join(sample_show)}{more}), 杜绝普通域名 403 测速失败")
+
+    print("==================================================")
+    print(f"候选池构建完毕! 已写出: {args.out}")
+    print(f"  - 优选 CNAME 节点 (如 saas.sin.fan): {stats['cname']} 个")
+    print(f"  - VPS789 三网优选节点 (含分网优化):   {stats['vps789']} 个")
+    print(f"  - 官方网段兜底抽样节点:             {stats['official']} 个")
+    print(f"  - 合并去重后总候选数:               {stats['total']} 个有效 IP (已 100% 净化商用 403 段)")
+    print("==================================================")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

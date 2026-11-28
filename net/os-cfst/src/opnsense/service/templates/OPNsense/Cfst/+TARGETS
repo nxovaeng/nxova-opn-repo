@@ -1,0 +1,2 @@
+config.json:/usr/local/etc/cfst/config.json
+cfst.cron:/usr/local/etc/cron.d/cfst

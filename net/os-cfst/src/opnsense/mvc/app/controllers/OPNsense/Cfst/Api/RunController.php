@@ -1,0 +1,96 @@
+<?php
+
+/* Copyright (C) 2026 nxovaeng
+ * All rights reserved.
+ */
+
+namespace OPNsense\Cfst\Api;
+
+use OPNsense\Base\ApiControllerBase;
+use OPNsense\Core\Backend;
+
+class RunController extends ApiControllerBase
+{
+    /**
+     * Run one full round now (candidates -> tcping -> speed probe ->
+     * decide -> optional DNS update -> history). The round takes a few
+     * minutes; the script prints exactly one JSON object on stdout and
+     * always exits 0, so the summary passes through here unchanged.
+     * POST /api/cfst/run/run
+     */
+    public function runAction()
+    {
+        if (!$this->request->isPost()) {
+            return ['result' => 'failed', 'error' => '需要 POST'];
+        }
+        $backend = new Backend();
+        $raw = trim($backend->configdRun('cfst run'));
+        $data = json_decode($raw, true);
+        if (!is_array($data)) {
+            return ['result' => 'failed', 'error' => $raw !== '' ? $raw : '本轮无输出'];
+        }
+        return $data;
+    }
+
+    /**
+     * Latency-only round (candidates -> tcping -> history, no speed
+     * probe, no DNS change). POST /api/cfst/run/runLatency
+     */
+    public function runLatencyAction()
+    {
+        if (!$this->request->isPost()) {
+            return ['result' => 'failed', 'error' => '需要 POST'];
+        }
+        $backend = new Backend();
+        $raw = trim($backend->configdRun('cfst run-latency'));
+        $data = json_decode($raw, true);
+        if (!is_array($data)) {
+            return ['result' => 'failed', 'error' => $raw !== '' ? $raw : '本轮无输出'];
+        }
+        return $data;
+    }
+
+    /**
+     * History for the bootgrid: last rows first, bootgrid paging shape.
+     * GET /api/cfst/run/history?current=&rowCount=&searchPhrase=
+     * (rowCount -1 = all, capped at 500).
+     */
+    public function historyAction()
+    {
+        $current = max(1, (int)$this->request->get('current', 'int', 1));
+        $rowCount = (int)$this->request->get('rowCount', 'int', 50);
+        $phrase = trim((string)$this->request->get('searchPhrase', 'string', ''));
+        $backend = new Backend();
+        $raw = trim($backend->configdpRun('cfst history', ['500']));
+        $rows = json_decode($raw, true);
+        if (!is_array($rows)) {
+            $rows = [];
+        }
+        if ($phrase !== '') {
+            $tokens = array_filter(explode(' ', strtolower($phrase)));
+            $rows = array_values(array_filter($rows, function ($row) use ($tokens) {
+                $hay = strtolower(json_encode($row));
+                foreach ($tokens as $tok) {
+                    if (strpos($hay, $tok) === false) {
+                        return false;
+                    }
+                }
+                return true;
+            }));
+        }
+        $total = count($rows);
+        if ($rowCount === -1) {
+            $rowCount = $total > 0 ? $total : 1;
+        } else {
+            $rowCount = max(1, min(100, $rowCount));
+        }
+        $offset = ($current - 1) * $rowCount;
+        $page = array_slice($rows, $offset, $rowCount);
+        return [
+            'rows' => $page,
+            'rowCount' => count($page),
+            'total' => $total,
+            'current' => $current,
+        ];
+    }
+}

@@ -1,0 +1,15 @@
+# OPNsense auto-generated file - os-cfst, do not edit.
+# Rendered from the Cfst model (schedule section) on Apply.
+# FreeBSD cron reads /etc/cron.d (system crontab format, user field
+# included); it re-checks mtimes every minute, so no restart is needed.
+SHELL=/bin/sh
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
+{% set _m = OPNsense.cfst|default({}) %}
+{% set _g = _m.general|default({}) %}
+{% set _s = _m.schedule|default({}) %}
+{% if _g.enabled|default('0') == '1' and _s.sched_enabled|default('0') == '1' %}
+{% for _t in [_s.run_time_1|default('04:00'), _s.run_time_2|default('20:15')] %}
+{% if _t and ':' in _t %}{{ _t.split(':')[1].strip() }} {{ _t.split(':')[0].strip() }} * * * root /usr/local/bin/python3 /usr/local/opnsense/scripts/OPNsense/Cfst/run_cfst.py --scheduled >> /var/log/cfst-cron.log 2>&1
+{% endif %}
+{% endfor %}
+{% endif %}

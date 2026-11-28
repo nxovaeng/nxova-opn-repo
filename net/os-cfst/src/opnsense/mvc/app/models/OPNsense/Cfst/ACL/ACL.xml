@@ -1,0 +1,10 @@
+<acl>
+    <page-services-cfst>
+        <name>Services: Cfst</name>
+        <patterns>
+            <pattern>ui/cfst/*</pattern>
+            <pattern>ui/cfst</pattern>
+            <pattern>api/cfst/*</pattern>
+        </patterns>
+    </page-services-cfst>
+</acl>

@@ -1,0 +1,31 @@
+{% set _m = OPNsense.cfst|default({}) %}
+{% set _g = _m.general|default({}) %}
+{% set _p = _m.probe|default({}) %}
+{% set _s = _m.schedule|default({}) %}
+{
+  "enabled": {{ 'true' if _g.enabled|default('0') == '1' else 'false' }},
+  "update_enabled": {{ 'true' if _g.update_enabled|default('0') == '1' else 'false' }},
+  "cf_api_token": {{ _g.cf_api_token|default('')|tojson }},
+  "cf_zone_name": {{ _g.cf_zone_name|default('')|tojson }},
+  "cf_zone_id": {{ _g.cf_zone_id|default('')|tojson }},
+  "test_url": {{ _g.test_url|default('')|tojson }},
+  "record_name": {{ _g.record_name|default('')|tojson }},
+  "isp": {{ _g.isp|default('all')|tojson }},
+  "extra_cnames": {{ _g.extra_cnames|default('')|tojson }},
+  "tcping_concurrency": {{ (_p.tcping_concurrency|default('6') or '6')|int }},
+  "connect_timeout": {{ (_p.connect_timeout|default('3') or '3')|float }},
+  "file_size_mb": {{ (_p.file_size_mb|default('50') or '50')|int }},
+  "max_time": {{ (_p.max_time|default('10') or '10')|float }},
+  "download_count": {{ (_p.download_count|default('5') or '5')|int }},
+  "latency_max": {{ (_p.latency_max|default('250') or '250')|int }},
+  "loss_max": {{ (_p.loss_max|default('0.2') or '0.2')|float }},
+  "min_improve_ratio": {{ (_p.min_improve_ratio|default('0.20') or '0.20')|float }},
+  "cooldown_seconds": {{ (_p.cooldown_seconds|default('3600') or '3600')|int }},
+  "speed_min": {{ (_p.speed_min|default('2.0') or '2.0')|float }},
+  "latency_cache_minutes": {{ (_p.latency_cache_minutes|default('60') or '60')|int }},
+  "speed_streams": {{ (_p.speed_streams|default('1') or '1')|int }},
+  "exclude_cidrs": {{ _p.exclude_cidrs|default('')|tojson }},
+  "sched_enabled": {{ 'true' if _s.sched_enabled|default('0') == '1' else 'false' }},
+  "run_time_1": {{ _s.run_time_1|default('04:00')|tojson }},
+  "run_time_2": {{ _s.run_time_2|default('20:15')|tojson }}
+}

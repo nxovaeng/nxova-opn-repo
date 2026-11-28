@@ -1,0 +1,130 @@
+<model>
+    <mount>//OPNsense/cfst</mount>
+    <version>1.0.0</version>
+    <description>Cloudflare preferred-IP prober (cron-driven, no daemon)</description>
+    <items>
+        <general>
+            <enabled type="BooleanField">
+                <default>0</default>
+                <Required>Y</Required>
+                <help>主开关。关闭时定时任务不写 cron，手动运行也直接拒绝。</help>
+            </enabled>
+            <update_enabled type="BooleanField">
+                <default>0</default>
+                <Required>Y</Required>
+                <help>是否真的改 DNS。关闭 = 影子模式：只测速、只记历史，不调用 Cloudflare API；先跑几天确认稳定再打开。</help>
+            </update_enabled>
+            <cf_api_token type="TextField">
+                <help>Cloudflare API Token（不要用 Global API Key）：控制台 -&gt; 我的个人资料 -&gt; API 令牌 -&gt; 自定义令牌，权限：区域 DNS 编辑 + 区域读取，只选这一个域名。影子模式下可留空。</help>
+            </cf_api_token>
+            <cf_zone_name type="TextField">
+                <help>托管在 Cloudflare 的域名，如 example.com。zone_id 为空时按这个名字自动查 zone。</help>
+            </cf_zone_name>
+            <cf_zone_id type="TextField">
+                <help>Zone ID（可选）。填了就不再按域名查 zone。</help>
+            </cf_zone_id>
+            <test_url type="TextField">
+                <help>源站测速文件 URL，如 https://jp-speed.example.com/speedtest/50mb.bin。文件在每台 VPS 上各放一份（见 cfst-preferred-ip/server-side/setup.sh），该路径要在 Cloudflare 配 Bypass Cache。</help>
+            </test_url>
+            <record_name type="TextField">
+                <help>要更新的灰云 A 记录名，如 best-jp.example.com。内容会被换成最优的 CF 边缘 IP，proxied=false。</help>
+            </record_name>
+            <isp type="OptionField">
+                <default>all</default>
+                <Required>Y</Required>
+                <OptionValues>
+                    <all>全部（全网综合）</all>
+                    <ct>电信</ct>
+                    <cu>联通</cu>
+                    <cm>移动</cm>
+                </OptionValues>
+                <help>本地宽带运营商。选电信/联通/移动时，VPS789 云端优选 API 会按该运营商定向取 IP。</help>
+            </isp>
+            <extra_cnames type="TextField">
+                <help>额外优选 CNAME 域名，逗号分隔，会追加到自带的 cnames.txt 一起解析（如 saas.sin.fan 这类）。</help>
+            </extra_cnames>
+        </general>
+        <probe>
+            <tcping_concurrency type="IntegerField">
+                <default>6</default>
+                <Required>Y</Required>
+                <help>边缘延迟探测并发协程数，默认 6。建议 4~8，太高会被运营商当成 SYN 扫描风控。</help>
+            </tcping_concurrency>
+            <connect_timeout type="NumericField">
+                <default>3</default>
+                <Required>Y</Required>
+                <help>单次连接建立超时（秒），TCPing 握手与 curl 连接共用。</help>
+            </connect_timeout>
+            <file_size_mb type="IntegerField">
+                <default>50</default>
+                <Required>Y</Required>
+                <help>测速文件大小（MB），须与源站上放的文件一致。</help>
+            </file_size_mb>
+            <max_time type="NumericField">
+                <default>10</default>
+                <Required>Y</Required>
+                <help>单个 IP 下载限时（秒）：超时未下完直接截断，按已下字节折算等效速度参与排名。</help>
+            </max_time>
+            <download_count type="IntegerField">
+                <default>5</default>
+                <Required>Y</Required>
+                <help>每轮取延迟最低的前 N 个候选进下载测速。</help>
+            </download_count>
+            <latency_max type="IntegerField">
+                <default>250</default>
+                <Required>Y</Required>
+                <help>延迟筛选阈值（毫秒），超过的不进测速。</help>
+            </latency_max>
+            <loss_max type="NumericField">
+                <default>0.2</default>
+                <Required>Y</Required>
+                <help>丢包率上限（0.2 = 20%），超过的不进测速。</help>
+            </loss_max>
+            <min_improve_ratio type="NumericField">
+                <default>0.20</default>
+                <Required>Y</Required>
+                <help>新 IP 至少比当前 IP 快这个比例才换（0.20 = 20%），防抖动。</help>
+            </min_improve_ratio>
+            <cooldown_seconds type="IntegerField">
+                <default>3600</default>
+                <Required>Y</Required>
+                <help>更新冷却时间（秒），期间当前 IP 健康则不换。</help>
+            </cooldown_seconds>
+            <speed_min type="NumericField">
+                <default>2.0</default>
+                <Required>Y</Required>
+                <help>劣化逃生速度底线（MB/s，约 16 Mbps）：当前 IP 速度跌破此值时绕过冷却期强行切走。</help>
+            </speed_min>
+            <latency_cache_minutes type="IntegerField">
+                <default>60</default>
+                <Required>Y</Required>
+                <help>共享延迟缓存有效期（分钟）：有效期内复用上轮延迟结果，不再重复 TCPing。</help>
+            </latency_cache_minutes>
+            <speed_streams type="IntegerField">
+                <default>1</default>
+                <Required>Y</Required>
+                <help>下载测速并行流数。1 = 单流（与原来一致）；&gt;1 时对最优 IP 和当前 IP 再做并行多流测速，历史里同时记单流/多流速度，看测出来的速度兑不兑现。</help>
+            </speed_streams>
+            <exclude_cidrs type="TextField">
+                <help>额外排除网段，逗号分隔的 CIDR，留空表示只排除下面内置的商用段。内置默认排除（始终生效，不可关闭）：162.159.0.0/16（Enterprise / 百度云加速 / Pages 专用段，普通域名会报 HTTP 403 / Error 1034）、198.41.128.0/24、198.41.129.0/24、198.41.130.0/24（1.1.1.1 / 1.0.0.1 / DoH 等 DNS 基础设施）。候选 IP 先过 Cloudflare 官方网段白名单（已拆分为 162.158.0.0/16，不含 162.159 段），再过这张排除表。</help>
+            </exclude_cidrs>
+        </probe>
+        <schedule>
+            <sched_enabled type="BooleanField">
+                <default>0</default>
+                <Required>Y</Required>
+                <help>是否按下面两个时间定时跑。打开后「应用」会生成 /usr/local/etc/cron.d/cfst。</help>
+            </sched_enabled>
+            <run_time_1 type="TextField">
+                <default>04:00</default>
+                <Mask>/^([01][0-9]|2[0-3]):[0-5][0-9]$/</Mask>
+                <help>每天第一场运行时间（24 小时制 HH:MM），默认低峰 04:00。</help>
+            </run_time_1>
+            <run_time_2 type="TextField">
+                <default>20:15</default>
+                <Mask>/^([01][0-9]|2[0-3]):[0-5][0-9]$/</Mask>
+                <help>每天第二场运行时间（24 小时制 HH:MM），默认晚高峰 20:15。</help>
+            </run_time_2>
+        </schedule>
+    </items>
+</model>

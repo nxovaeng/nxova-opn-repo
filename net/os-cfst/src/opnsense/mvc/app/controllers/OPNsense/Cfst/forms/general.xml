@@ -1,0 +1,152 @@
+<form>
+    <field>
+        <id>cfst.general.enabled</id>
+        <label>启用</label>
+        <type>checkbox</type>
+        <help>主开关。关闭时定时任务不写 cron，手动运行也直接拒绝。</help>
+    </field>
+    <field>
+        <id>cfst.general.update_enabled</id>
+        <label>实际更新 DNS</label>
+        <type>checkbox</type>
+        <help>关闭 = 影子模式：只测速、只记历史，不调用 Cloudflare API。先跑几天确认稳定再打开。</help>
+    </field>
+    <field>
+        <id>cfst.general.cf_api_token</id>
+        <label>Cloudflare API Token</label>
+        <type>text</type>
+        <help>自定义令牌，权限：区域 DNS 编辑 + 区域读取，只选这一个域名。影子模式下可留空。</help>
+    </field>
+    <field>
+        <id>cfst.general.cf_zone_name</id>
+        <label>域名（Zone）</label>
+        <type>text</type>
+        <help>托管在 Cloudflare 的域名，如 example.com。zone_id 为空时按这个名字自动查 zone。</help>
+    </field>
+    <field>
+        <id>cfst.general.cf_zone_id</id>
+        <label>Zone ID（可选）</label>
+        <type>text</type>
+        <help>填了就不再按域名查 zone。</help>
+    </field>
+    <field>
+        <id>cfst.general.test_url</id>
+        <label>测速文件 URL</label>
+        <type>text</type>
+        <help>源站测速文件，如 https://jp-speed.example.com/speedtest/50mb.bin。文件在 VPS 上放一份，该路径要在 Cloudflare 配 Bypass Cache。</help>
+    </field>
+    <field>
+        <id>cfst.general.record_name</id>
+        <label>要更新的记录名</label>
+        <type>text</type>
+        <help>灰云 A 记录名，如 best-jp.example.com。内容会被换成最优的 CF 边缘 IP，proxied=false。</help>
+    </field>
+    <field>
+        <id>cfst.general.isp</id>
+        <label>本地运营商</label>
+        <type>dropdown</type>
+        <help>选电信/联通/移动时，VPS789 云端优选 API 会按该运营商定向取 IP。</help>
+    </field>
+    <field>
+        <id>cfst.general.extra_cnames</id>
+        <label>额外优选 CNAME</label>
+        <type>text</type>
+        <help>逗号分隔，追加到自带的 cnames.txt 一起解析。</help>
+    </field>
+    <field>
+        <id>cfst.probe.tcping_concurrency</id>
+        <label>TCPing 并发数</label>
+        <type>text</type>
+        <help>边缘延迟探测并发协程数，默认 6。建议 4~8，太高会被运营商当成 SYN 扫描风控。</help>
+    </field>
+    <field>
+        <id>cfst.probe.connect_timeout</id>
+        <label>连接超时（秒）</label>
+        <type>text</type>
+        <help>单次连接建立超时，TCPing 握手与 curl 连接共用。</help>
+    </field>
+    <field>
+        <id>cfst.probe.file_size_mb</id>
+        <label>测速文件大小（MB）</label>
+        <type>text</type>
+        <help>须与源站上放的文件一致。</help>
+    </field>
+    <field>
+        <id>cfst.probe.max_time</id>
+        <label>单 IP 下载限时（秒）</label>
+        <type>text</type>
+        <help>超时未下完直接截断，按已下字节折算等效速度参与排名。</help>
+    </field>
+    <field>
+        <id>cfst.probe.download_count</id>
+        <label>进测速的候选数</label>
+        <type>text</type>
+        <help>每轮取延迟最低的前 N 个候选进下载测速。</help>
+    </field>
+    <field>
+        <id>cfst.probe.latency_max</id>
+        <label>延迟上限（毫秒）</label>
+        <type>text</type>
+        <help>超过的不进测速。</help>
+    </field>
+    <field>
+        <id>cfst.probe.loss_max</id>
+        <label>丢包率上限</label>
+        <type>text</type>
+        <help>0.2 = 20%，超过的不进测速。</help>
+    </field>
+    <field>
+        <id>cfst.probe.min_improve_ratio</id>
+        <label>换 IP 的提速比例</label>
+        <type>text</type>
+        <help>新 IP 至少比当前 IP 快这个比例才换（0.20 = 20%），防抖动。</help>
+    </field>
+    <field>
+        <id>cfst.probe.cooldown_seconds</id>
+        <label>更新冷却（秒）</label>
+        <type>text</type>
+        <help>期间当前 IP 健康则不换。</help>
+    </field>
+    <field>
+        <id>cfst.probe.speed_min</id>
+        <label>逃生速度底线（MB/s）</label>
+        <type>text</type>
+        <help>当前 IP 速度跌破此值时绕过冷却期强行切走。</help>
+    </field>
+    <field>
+        <id>cfst.probe.latency_cache_minutes</id>
+        <label>延迟缓存（分钟）</label>
+        <type>text</type>
+        <help>有效期内复用上轮延迟结果，不再重复 TCPing。</help>
+    </field>
+    <field>
+        <id>cfst.probe.speed_streams</id>
+        <label>测速并行流数</label>
+        <type>text</type>
+        <help>1 = 单流；&gt;1 时对最优 IP 和当前 IP 再做并行多流测速，历史里同时记单流/多流速度。</help>
+    </field>
+    <field>
+        <id>cfst.probe.exclude_cidrs</id>
+        <label>额外排除网段</label>
+        <type>text</type>
+        <help>逗号分隔的 CIDR，留空表示只排除内置商用段。内置默认排除（始终生效）：162.159.0.0/16（Enterprise / 百度云加速 / Pages，普通域名报 HTTP 403 / Error 1034）、198.41.128.0/24、198.41.129.0/24、198.41.130.0/24（DNS 基础设施）。</help>
+    </field>
+    <field>
+        <id>cfst.schedule.sched_enabled</id>
+        <label>启用定时</label>
+        <type>checkbox</type>
+        <help>打开后「应用」会生成 /usr/local/etc/cron.d/cfst。</help>
+    </field>
+    <field>
+        <id>cfst.schedule.run_time_1</id>
+        <label>每天第一场</label>
+        <type>text</type>
+        <help>24 小时制 HH:MM，默认低峰 04:00。</help>
+    </field>
+    <field>
+        <id>cfst.schedule.run_time_2</id>
+        <label>每天第二场</label>
+        <type>text</type>
+        <help>24 小时制 HH:MM，默认晚高峰 20:15。</help>
+    </field>
+</form>

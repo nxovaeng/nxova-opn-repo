@@ -1,0 +1,7 @@
+<menu>
+    <Services>
+        <Cfst VisibleName="Cfst" cssClass="fa fa-cloud fa-fw" Order="310">
+            <Settings VisibleName="优选 IP" url="/ui/cfst" Order="10"/>
+        </Cfst>
+    </Services>
+</menu>

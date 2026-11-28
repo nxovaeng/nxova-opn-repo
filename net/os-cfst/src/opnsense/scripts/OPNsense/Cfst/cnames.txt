@@ -1,0 +1,16 @@
+# Cloudflare 优质优选 CNAME 列表
+# 用于 resolve_candidates.py 自动解析并提取高质量边缘 Anycast IP
+# 脚本会使用多公共 DNS (阿里/腾讯/114/Google/CF) 进行解析并严格校验官方网段
+
+# 1. 用户推荐: 延迟稳定 ~100ms 的高质量 SaaS 优选节点
+saas.sin.fan
+
+# 2. 社区知名自适应优选节点 (针对电信/联通/移动分流优化)
+cloudflare.182682.xyz
+cf.090227.xyz
+cf.anycast.eu.org
+bestcf.onecf.eu.org
+
+# 3. Cloudflare 官方测速边缘节点
+speed.cloudflare.com
+

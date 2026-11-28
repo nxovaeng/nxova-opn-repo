@@ -114,6 +114,7 @@ build_plugin() {
 build_plugin "dns/os-mosdns" "mosdns pf-aliasd"
 build_plugin "net/os-xray" "xray-os" "${DIST_DIR}/share/xray-os"
 build_plugin "net/os-tun2socks" "tun2socks"
+build_plugin "net/os-cfst" ""
 
 # --- 4. pkg repo ----------------------------------------------------------
 if [ -f "${WORKSPACE_DIR}/autobuild/index.html" ]; then

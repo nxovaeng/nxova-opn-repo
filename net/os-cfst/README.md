@@ -1,0 +1,119 @@
+# os-cfst — Cloudflare 优选 IP 插件
+
+把 `~/workspace/cfst-preferred-ip/` 那套纯 Python 优选工具做成
+OPNsense 插件，跑在盒子上。无守护进程、无 rc.d 服务：定时跑 +
+界面一键跑，每轮结果写历史记录。
+
+## 它做什么
+
+一轮 = 候选池构建 → 低并发 TCPing → 固定文件测速（单流 +
+可选多流）→ 防抖决策 → 需要时更新 Cloudflare DNS：
+
+1. **候选池**（`resolve_candidates.py`）：优选 CNAME 解析 +
+   VPS789 云端 24h 优选 API（按运营商定向）+ 官方网段步长抽样
+   兜底；离线种子做 API 不可达时的 fallback。
+2. **TCPing**（`tcping.py`）：纯 Python asyncio，默认 6 协程，
+   443 端口握手 RTT + 丢包率，延迟/丢包阈值过滤。
+3. **测速**（`speed_probe.py`）：curl `--resolve` 直连候选 IP，
+   下源站 50MB 文件计时，`--max-time` 截断折算；`speed_streams`
+   &gt; 1 时对最优 IP 和当前 IP 再做并行多流测速，历史里同时记
+   单流/多流速度。
+4. **决策**（`cf_update.py`）：提速不足 20% 不换、1 小时冷却、
+   当前 IP 跌破速度底线（默认 2.0 MB/s）时绕过冷却强行切走、
+   多流否决（单流最优但多流不如当前 IP 时不换）。
+
+## 商用网段排除（重点）
+
+候选 IP 先过 Cloudflare 官方网段白名单（官方公布的网段已拆分
+为 `162.158.0.0/16`，不含 162.159 段），再过排除表。**内置默
+认排除始终生效**（`DEFAULT_COMMERCIAL_V4_RANGES`，与独立工具
+同源，模型里改不掉）：
+
+- `162.159.0.0/16` — Enterprise / 百度云加速 / Pages 专用段。
+  普通域名走这个段会报 **HTTP 403 / Error 1034**（边缘拒绝），
+  它落在官方公布的 `162.158.0.0/15` 内，光靠白名单拦不住。
+- `198.41.128.0/24`、`198.41.129.0/24`、`198.41.130.0/24` —
+  1.1.1.1 / 1.0.0.1 / DoH 等 DNS 基础设施。
+
+模型里的 `exclude_cidrs` 字段是**额外**排除（逗号分隔 CIDR），
+叠加在内置表之上。官方抽样也不再采样 162.159 段；离线种子
+里原有的 4 个 162.159.* 地址在新版工具里已被清掉。
+
+## 界面与配置
+
+- **服务 → Cfst → 优选 IP**：全部设置在一个表单（Cloudflare
+  Token/域名/测速 URL/记录名、运营商、探测与防抖参数、定时）。
+- **保存**写模型，**应用**重新生成 `/usr/local/etc/cfst/config.json`
+  与 cron 文件。**顺手测一轮**立即跑一轮（约 3–5 分钟，超时也
+  别急，结果会写进历史）；**只测延迟**跑延迟轮。
+- **历史记录**：每轮一行，存在 `/var/db/cfst/history.jsonl`
+ （ts、isp、candidates_tested、best_ip、previous_ip、单流/多流
+  速度、changed、error）。状态在 `/var/db/cfst/current.json` /
+  `previous.json`，延迟缓存在 `latency_cache.json`。
+
+## 定时机制（已在 cloudopn 验证）
+
+定时由 configd 模板渲染 `/usr/local/etc/cron.d/cfst` 实现。
+2026-11-28 在 cloudopn（OPNsense 26.7.7 / FreeBSD 15.1）上只读
+核实：
+
+- `man cron` 明确写着 cron 会读 `/etc/crontab` **和
+  `/etc/cron.d` 及 `/usr/local/etc/cron.d` 的文件**（系统 crontab
+  格式，含 user 字段）；`strings /usr/sbin/cron` 同时包含这两
+  个路径；cron 每分钟检查 mtime 变化自动重载，改文件不用重启。
+- OPNsense 自己就是这么用的：`Cron/at.cron` 模板目标就是
+  `/etc/cron.d/at`，`user.cron` 模板头注释也写着自定义 crontab
+  可经 `/etc/cron.d` 或 `/usr/local/etc/cron.d` 加载。
+- 因此插件模板目标选 `/usr/local/etc/cron.d/cfst`（man 手册里
+  注明这是“第三方包提供的 crontab 文件”目录；与 OPNsense 自
+  己的 `/etc/cron.d/at` 不冲突）。
+
+模型里两个运行时间（默认 04:00 低峰 + 20:15 晚高峰）各生成一
+行 cron；主开关或定时开关关掉时文件只剩注释头，不产生任务。
+卸载时 `+POST_DEINSTALL.post` 会删掉该 cron 文件与 config.json，
+不留残余定时任务。
+
+## 锁：单层加锁，不复现独立工具的嵌套锁 bug
+
+独立工具新版有个实测 bug（2026-11-28）：`run_all.sh` 全程持有
+`state/.cfst.lock`，调 `run_instance.sh` 时子进程复开同一文件
+再 flock，必与父进程持有的锁冲突，等 120 秒后整轮跳过（延迟
+轮正常 43 个合格 IP，新加坡实例被跳过）。本地工具已用
+`CFST_LOCK_HELD=1` 透传修掉。**插件 runner 不用 shell 脚本链，
+只在 `run_cfst.py` 入口处对 `/var/db/cfst/run.lock` 做一次
+fcntl 非阻塞加锁**，子步骤不加锁；定时与手动撞上时，后到的那
+轮直接返回 `already_running`，不等待、不跳过静默。
+
+## 前置条件（用户侧）
+
+- 源站测速文件：每台 VPS 上放 50MB 文件并配 nginx 反代
+  （`cfst-preferred-ip/server-side/setup.sh`），`/speedtest/*`
+  在 Cloudflare 配 Bypass Cache。runner 会先校验 URL 可达，
+  不可达时本轮记 `url_unreachable`，不崩。
+- 先影子模式（`update_enabled` 关闭）跑几天，确认稳定再开
+  真实 DNS 更新。Token 权限：区域 DNS 编辑 + 区域读取。
+
+## 回滚 / 卸载
+
+- 卸载插件：`pkg remove os-cfst`。cron 文件与 config.json 由
+  `+POST_DEINSTALL.post` 删除；`/var/db/cfst/` 下的历史与状态
+  保留备查，手动删。
+- 某次 DNS 更新想回滚：把记录名在 Cloudflare 控制台改回
+  `previous.json` 里的 IP，或等下一轮防抖决策自动切回。
+
+## 移植说明
+
+- 来源：`~/workspace/cfst-preferred-ip/`（2026-11-22 版，已同步
+  `DEFAULT_COMMERCIAL_V4_RANGES` 与 `--skip-commercial` 语义）。
+- `cf-opt.py`（交互式向导/统一 CLI）**没有**移植：插件 UI
+  替代了向导，`run_cfst.py` 替代了一键流水线。
+- `check.py`、`web_ui.py` 没有移植：前者是部署自检，后者是独
+  立 Web 控制台，插件 UI 覆盖了对应功能。
+- 改动点：`resolve_candidates.py` 抽出 `build_candidates()` 库
+  函数；`speed_probe.py` 加 `probe_multi()`；`cf_update.py` 抽
+  出 `decide()` 库函数（配置改由 `set_config()` 注入，不读
+  config.env；加 `audit=False` 让调用方写唯一一条历史记录；
+  加多流否决）；`tcping.py` 只加移植注释。
+- 未在真机上跑过完整轮次：沙箱里跑通过延迟轮（199 候选、
+  199 合格）与锁冲突、历史读写；完整轮次（下载测速 + DNS 更
+  新）须上盒实测。
