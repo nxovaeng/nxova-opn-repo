@@ -2,7 +2,9 @@
 """
 优选 IP 决策引擎 + Cloudflare DNS 智能更新 (防抖、容灾、告警增强版):
 1. 结果解析与防抖决策:
-   - 速度与延迟综合决策, 必须满足显著提速比例 (默认比当前快 20%) 才允许触发切换;
+   - 速度达标后取最低延迟: 测速轮先在速度 >= SPEED_MIN 的里面取
+     延迟最低者, 延迟优势须达到阈值 (默认比当前低 20%) 才允许触发
+     切换; 无人达标时仍取最快 (靠劣化逃生兜底);
    - 冷却时间保护 (默认 1 小时), 避免频繁 DNS 震荡;
    - 劣化逃生通道: 当检测到当前 IP 丢包超标、连接中断或速度跌破最低底线 (SPEED_MIN) 时, 立即绕过冷却期强行切到最优 IP;
    - 多流否决: 单流最优但多流反而不如当前 IP 时拒绝切换 (单流测速与真实多连接体验脱节时以多流为准);
@@ -220,6 +222,43 @@ def create_record(zone_id, name, ip):
     return cf_api("POST", f"/zones/{zone_id}/dns_records", body)
 
 
+# 延迟分档抽查 (与 run_cfst.py 的测速选人配套):
+# 免费节点最低延迟基本在 70ms 以上, 延迟最低的 IP 大家都挑, 晚上
+# 高峰带宽被挤低, 所以测速不再只取延迟最低的前 N 个。按延迟分档
+# 抽查: <100ms 抽 3 个, 100~160ms 抽 2 个, 160~300ms 抽 1 个。
+SPEED_BANDS = ((100, 3), (160, 2), (300, 1))
+
+
+def select_bands(rows, bands=SPEED_BANDS):
+    """From latency-ascending rows, take the lowest-latency `quota`
+    from each band. A band that cannot fill its quota passes the
+    shortfall to the next band (higher latency); the last band's
+    shortfall is simply dropped. Returns the selected rows, still
+    latency-ascending."""
+    selected = []
+    carry = 0
+    for i, (upper, quota) in enumerate(bands):
+        lower = bands[i - 1][0] if i else 0
+        in_band = [r for r in rows if lower <= r["latency"] < upper]
+        need = quota + carry
+        take = in_band[:need]
+        selected.extend(take)
+        carry = need - len(take)
+    return selected
+
+
+def pick_best(rows, speed_min=2.0):
+    """Speed-qualified first, then lowest latency (not fastest):
+    among rows with speed >= speed_min take the lowest latency.
+    If nobody meets the floor, fall back to the fastest row so the
+    round still tries to improve on a bad path. Returns
+    (best_row, speed_qualified_bool)."""
+    qualified = [r for r in rows if (r.get("speed") or 0.0) >= speed_min]
+    if qualified:
+        return min(qualified, key=lambda r: r["latency"]), True
+    return max(rows, key=lambda r: r["speed"]), False
+
+
 def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
              audit=True, record_names=None):
     """Decision engine (library entry).
@@ -314,9 +353,13 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
         return 0, entry
 
     # === 测速轮 (mode=speed) ===
-    best = max(rows, key=lambda r: r["speed"])
+    # 选优: 速度达标 (>= SPEED_MIN) 的里面取延迟最低; 无人达标时仍取
+    # 最快 (靠劣化逃生/防抖兜底, 不让一轮白跑)。
+    speed_min = float(env("SPEED_MIN", "2.0"))  # 速度达标底线 MB/s
+    best, speed_qualified = pick_best(rows, speed_min)
     entry.update({"best_ip": best["ip"], "best_speed": best["speed"], "best_latency": best["latency"],
-                  "records": names})
+                  "records": names,
+                  "pick_rule": "latency_among_qualified" if speed_qualified else "fastest_fallback"})
 
     if best["speed"] <= 0:
         entry["event"] = "best_speed_zero"
@@ -354,7 +397,6 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
 
     # 2. 判断当前 IP 是否发生明显劣化
     loss_max = float(env("LOSS_MAX", "0.2"))
-    speed_min = float(env("SPEED_MIN", "2.0"))  # 最低带宽底线 MB/s, 默认 2MB/s (16Mbps)
     degraded = False
     degrade_reason = ""
 
@@ -368,19 +410,24 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
         elif cur_row["speed"] <= 0:
             degraded = True
             degrade_reason = f"当前在用 IP {cur_ip} 下载失败 (速度=0)"
-        elif cur_row["speed"] < speed_min and best["speed"] >= speed_min * 2:
+        elif cur_row["speed"] < speed_min and (
+                speed_qualified or best["speed"] >= speed_min * 2):
+            # 速度已达标的 best 一定 >= SPEED_MIN, 逃生条件直接成立;
+            # 无人达标时仍沿用旧条件 (最快者须 >= 2 倍底线才值得逃生)。
             degraded = True
             degrade_reason = f"当前在用 IP {cur_ip} 速度发生断崖式下跌 ({cur_row['speed']:.2f} < {speed_min:.1f} MB/s)"
 
-    # 3. 防抖检查: 若当前 IP 健康且新 IP 优势未达到阈值, 拒绝更新
+    # 3. 防抖检查: 若当前 IP 健康且新 IP 延迟优势未达到阈值, 拒绝更新。
+    # 选优已改为“速度达标后取最低延迟”, 防抖比较延迟而非速度。
+    # 当前 IP 延迟未知 (latency=0, 未进延迟轮) 时跳过本步。
     ratio = float(env("MIN_IMPROVE_RATIO", "0.20"))
-    if not degraded and cur_row and cur_row["speed"] > 0:
-        if best["speed"] < cur_row["speed"] * (1.0 + ratio):
+    if not degraded and cur_row and cur_row["latency"] > 0:
+        if best["latency"] >= cur_row["latency"] * (1.0 - ratio):
             entry["event"] = "improve_below_threshold"
-            entry["current_speed"] = cur_row["speed"]
+            entry["current_latency"] = cur_row["latency"]
             _audit(entry)
-            log(f"新最优 {best['ip']} ({best['speed']:.2f} MB/s) 对比当前在用 {cur_ip} "
-                f"({cur_row['speed']:.2f} MB/s) 提速不足 {ratio:.0%}, 保持当前解析避免抖动")
+            log(f"新最优 {best['ip']} ({best['latency']:.1f}ms) 对比当前在用 {cur_ip} "
+                f"({cur_row['latency']:.1f}ms) 延迟优势不足 {ratio:.0%}, 保持当前解析避免抖动")
             return 0, entry
 
     # 3b. 多流否决: 单流最优, 但多流下当前 IP 反而明显更快时拒绝切换。

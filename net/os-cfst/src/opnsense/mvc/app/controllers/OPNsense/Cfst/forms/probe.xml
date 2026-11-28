@@ -24,16 +24,10 @@
         <help>超时未下完直接截断，按已下字节折算等效速度参与排名。</help>
     </field>
     <field>
-        <id>cfst.probe.download_count</id>
-        <label>进测速的候选数</label>
-        <type>text</type>
-        <help>每轮取延迟最低的前 N 个候选进下载测速。</help>
-    </field>
-    <field>
         <id>cfst.probe.latency_max</id>
         <label>延迟上限（毫秒）</label>
         <type>text</type>
-        <help>超过的不进测速。</help>
+        <help>超过的不进测速。分档抽查第三档到 300ms，默认 300。</help>
     </field>
     <field>
         <id>cfst.probe.loss_max</id>
@@ -43,9 +37,9 @@
     </field>
     <field>
         <id>cfst.probe.min_improve_ratio</id>
-        <label>换 IP 的提速比例</label>
+        <label>换 IP 的延迟优势</label>
         <type>text</type>
-        <help>新 IP 至少比当前 IP 快这个比例才换（0.20 = 20%），防抖动。</help>
+        <help>新 IP 延迟至少比当前 IP 低这个比例才换（0.20 = 20%），防抖动。</help>
     </field>
     <field>
         <id>cfst.probe.cooldown_seconds</id>
@@ -55,9 +49,9 @@
     </field>
     <field>
         <id>cfst.probe.speed_min</id>
-        <label>逃生速度底线（MB/s）</label>
+        <label>速度达标底线（MB/s）</label>
         <type>text</type>
-        <help>当前 IP 速度跌破此值时绕过冷却期强行切走。</help>
+        <help>测速轮先在速度达标的里面取延迟最低；当前 IP 速度跌破此值时绕过冷却期强行切走。</help>
     </field>
     <field>
         <id>cfst.probe.latency_cache_minutes</id>

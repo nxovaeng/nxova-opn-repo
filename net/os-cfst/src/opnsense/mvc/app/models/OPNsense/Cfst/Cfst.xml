@@ -65,15 +65,10 @@
                 <Required>Y</Required>
                 <help>单个 IP 下载限时（秒）：超时未下完直接截断，按已下字节折算等效速度参与排名。</help>
             </max_time>
-            <download_count type="IntegerField">
-                <default>5</default>
-                <Required>Y</Required>
-                <help>每轮取延迟最低的前 N 个候选进下载测速。</help>
-            </download_count>
             <latency_max type="IntegerField">
-                <default>250</default>
+                <default>300</default>
                 <Required>Y</Required>
-                <help>延迟筛选阈值（毫秒），超过的不进测速。</help>
+                <help>延迟筛选阈值（毫秒），超过的不进测速。分档抽查第三档到 300ms，默认 300。</help>
             </latency_max>
             <loss_max type="NumericField">
                 <default>0.2</default>
@@ -83,7 +78,7 @@
             <min_improve_ratio type="NumericField">
                 <default>0.20</default>
                 <Required>Y</Required>
-                <help>新 IP 至少比当前 IP 快这个比例才换（0.20 = 20%），防抖动。</help>
+                <help>新 IP 延迟至少比当前 IP 低这个比例才换（0.20 = 20%），防抖动。</help>
             </min_improve_ratio>
             <cooldown_seconds type="IntegerField">
                 <default>3600</default>
@@ -93,7 +88,7 @@
             <speed_min type="NumericField">
                 <default>2.0</default>
                 <Required>Y</Required>
-                <help>劣化逃生速度底线（MB/s，约 16 Mbps）：当前 IP 速度跌破此值时绕过冷却期强行切走。</help>
+                <help>速度达标底线（MB/s，约 16 Mbps）：测速轮先在速度达标的里面取延迟最低；当前 IP 速度跌破此值时绕过冷却期强行切走。</help>
             </speed_min>
             <latency_cache_minutes type="IntegerField">
                 <default>60</default>

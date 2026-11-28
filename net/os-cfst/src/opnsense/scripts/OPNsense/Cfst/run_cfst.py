@@ -392,7 +392,7 @@ def run_round(cfg, mode, dry_run_flag):
     # --- 2. latency round (cached when fresh) ---
     concurrency = cfg_int(cfg, "tcping_concurrency", 6)
     connect_timeout = cfg_float(cfg, "connect_timeout", 3)
-    latency_max = cfg_int(cfg, "latency_max", 250)
+    latency_max = cfg_int(cfg, "latency_max", 300)
     loss_max = cfg_float(cfg, "loss_max", 0.2)
     cache_min = cfg_int(cfg, "latency_cache_minutes", 60)
     cached, to_probe = load_latency_cache(candidates, cache_min * 60,
@@ -452,9 +452,9 @@ def run_round(cfg, mode, dry_run_flag):
 
     # --- full mode: per-group speed probe + decide ---
     max_time = cfg_float(cfg, "max_time", 10)
-    download_count = cfg_int(cfg, "download_count", 5)
     file_size_mb = cfg_float(cfg, "file_size_mb", 50)
     streams = cfg_int(cfg, "speed_streams", 1)
+    speed_min = cfg_float(cfg, "speed_min", 2.0)
 
     for idx, group in enumerate(groups):
         gdir = group_dirs[idx]
@@ -494,12 +494,18 @@ def run_round(cfg, mode, dry_run_flag):
             write_hist(hist)
             continue
 
-        # --- 4. single-stream speed probe (top N + current IP forced in) ---
+        # --- 4. single-stream speed probe (latency-banded sample +
+        # current IP forced in). No longer "lowest-latency top N":
+        # the lowest-latency IPs are the most crowded ones at peak
+        # hours, so sample across bands (<100ms x3, 100-160ms x2,
+        # 160-300ms x1, shortfall cascades to the next band).
         parsed = urllib.parse.urlparse(test_url)
         host = parsed.hostname
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
 
-        selected = list(rows_f[:download_count])
+        selected = cf_update.select_bands(rows_f)
+        log(f"  [{group['name']}] 分档抽查 {len(selected)} 个: " +
+            ", ".join(f"{c['ip']}({c['latency']:.0f}ms)" for c in selected))
         cur = current_ip(gdir)
         if cur and not any(c["ip"] == cur for c in selected):
             cur_info = next((r for r in rows_f if r["ip"] == cur), None)
@@ -521,8 +527,9 @@ def run_round(cfg, mode, dry_run_flag):
                 log(f"  [{group['name']}] {c['ip']}: 测速失败 ({r['err'] or 'code=' + str(r['code'])}){tag}")
             rows.append({"ip": c["ip"], "loss": c["loss"], "latency": c["latency"],
                          "speed": r["speed"]})
-        rows.sort(key=lambda x: x["speed"], reverse=True)
-        best = rows[0] if rows else None
+        # 选优与 decide() 同规则: 速度达标的里面取延迟最低, 无人达标
+        # 时取最快 (多流测速与历史都以这个 best 为准)。
+        best, _q = cf_update.pick_best(rows, speed_min)
         if not best or best["speed"] <= 0:
             gsum["result"] = "error"
             gsum["event"] = "best_speed_zero"

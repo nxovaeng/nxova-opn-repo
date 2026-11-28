@@ -408,4 +408,73 @@ res = json.loads(buf.getvalue())
 assert res["lines"] == [f"line {i}" for i in range(110, 120)] and res["total"] == 120
 print("12 OK")
 
+# ---------- 13. latency-banded sampling + pick_best ----------
+rows = [{"ip": f"10.0.0.{i}", "latency": lat, "loss": 0.0, "speed": 0.0}
+        for i, lat in enumerate([75, 80, 90, 95, 110, 130, 170, 200])]
+sel = cf_update.select_bands(rows)
+assert [r["latency"] for r in sel] == [75, 80, 90, 110, 130, 170], sel
+# shortfall cascades to the next band
+rows2 = [{"ip": f"10.0.1.{i}", "latency": lat, "loss": 0.0, "speed": 0.0}
+         for i, lat in enumerate([75, 110, 130, 170])]
+sel2 = cf_update.select_bands(rows2)
+assert [r["latency"] for r in sel2] == [75, 110, 130, 170], sel2
+# empty first band: shortfall cascades down
+rows3 = [{"ip": "10.0.2.1", "latency": 110.0, "loss": 0.0, "speed": 0.0},
+         {"ip": "10.0.2.2", "latency": 170.0, "loss": 0.0, "speed": 0.0}]
+sel3 = cf_update.select_bands(rows3)
+assert [r["latency"] for r in sel3] == [110, 170], sel3
+# all in band 1: only quota 3 taken
+rows4 = [{"ip": f"10.0.3.{i}", "latency": lat, "loss": 0.0, "speed": 0.0}
+         for i, lat in enumerate([70, 75, 80, 85, 90, 95])]
+sel4 = cf_update.select_bands(rows4)
+assert [r["latency"] for r in sel4] == [70, 75, 80], sel4
+print("13a select_bands OK")
+
+# pick_best: qualified -> lowest latency, not fastest
+rows5 = [{"ip": "1.1.1.1", "latency": 80.0, "speed": 5.0},
+         {"ip": "2.2.2.2", "latency": 60.0, "speed": 3.0},
+         {"ip": "3.3.3.3", "latency": 50.0, "speed": 1.0}]
+best, q = cf_update.pick_best(rows5, 2.0)
+assert best["ip"] == "2.2.2.2" and q is True
+# nobody qualified -> fastest fallback
+rows6 = [{"ip": "1.1.1.1", "latency": 50.0, "speed": 1.5},
+         {"ip": "2.2.2.2", "latency": 80.0, "speed": 1.0}]
+best, q = cf_update.pick_best(rows6, 2.0)
+assert best["ip"] == "1.1.1.1" and q is False
+print("13b pick_best OK")
+
+# decide() speed mode: dry-run, current IP healthy
+gdir = os.path.join(TMP, "groups", "bandtest")
+os.makedirs(gdir, exist_ok=True)
+cf_update.save_json(os.path.join(gdir, "current.json"),
+                    {"ip": "9.9.9.9", "speed": 5.0, "latency": 100.0,
+                     "updated_at": int(time.time()) - 7200})
+cf_update.set_config({"SPEED_MIN": "2.0", "MIN_IMPROVE_RATIO": "0.20",
+                      "UPDATE_COOLDOWN_SECONDS": "3600", "LOSS_MAX": "0.2",
+                      "UPDATE_ENABLED": "false", "CF_RECORD_NAME": "t.example.com"})
+# candidate 70ms/3.0 beats current 100ms/5.0 on latency (30% lower) -> switch
+rows7 = [{"ip": "9.9.9.9", "loss": 0.0, "latency": 100.0, "speed": 5.0},
+         {"ip": "2.2.2.2", "loss": 0.0, "latency": 70.0, "speed": 3.0},
+         {"ip": "4.4.4.4", "loss": 0.0, "latency": 90.0, "speed": 4.0}]
+code, entry = cf_update.decide(rows7, mode="speed", dry_run=True,
+                               state_dir=gdir, audit=False)
+print("13c decide:", entry.get("event"), entry.get("best_ip"), entry.get("pick_rule"))
+assert entry["event"] == "dry_run_would_update" and entry["best_ip"] == "2.2.2.2"
+assert entry["pick_rule"] == "latency_among_qualified"
+# best only 5% lower latency -> below threshold, no switch
+rows8 = [{"ip": "9.9.9.9", "loss": 0.0, "latency": 100.0, "speed": 5.0},
+         {"ip": "3.3.3.3", "loss": 0.0, "latency": 95.0, "speed": 4.0}]
+code, entry = cf_update.decide(rows8, mode="speed", dry_run=True,
+                               state_dir=gdir, audit=False)
+print("13d decide:", entry.get("event"), entry.get("best_ip"))
+assert entry["event"] == "improve_below_threshold" and entry["best_ip"] == "3.3.3.3"
+# current IP collapsed below floor -> degrade escape to the qualified best
+rows9 = [{"ip": "9.9.9.9", "loss": 0.0, "latency": 100.0, "speed": 1.0},
+         {"ip": "2.2.2.2", "loss": 0.0, "latency": 70.0, "speed": 5.0}]
+code, entry = cf_update.decide(rows9, mode="speed", dry_run=True,
+                               state_dir=gdir, audit=False)
+print("13e decide:", entry.get("event"), entry.get("best_ip"))
+assert entry["event"] == "dry_run_would_update" and entry["best_ip"] == "2.2.2.2"
+print("13 OK")
+
 print("ALL SANDBOX TESTS PASSED")
