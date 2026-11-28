@@ -334,7 +334,7 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 </td>
 </tr>
 <tr><td><div id="runResult" class="alert hidden" role="alert"></div></td></tr>
-<tr><td><pre id="runLog" class="hidden" style="max-height: 300px; overflow-y: auto; margin-bottom: 0;"></pre></td></tr>
+<tr><td><pre id="runLog" class="hidden" style="max-height: 300px; overflow-y: auto; margin-bottom: 0; white-space: pre-wrap; word-break: break-all;"></pre></td></tr>
 </table>
 </div>
 <div class="tab-pane fade" id="tab-probe">
