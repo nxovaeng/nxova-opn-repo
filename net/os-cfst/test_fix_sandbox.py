@@ -73,35 +73,68 @@ with open(run_cfst.CACHE_PATH, "w") as f:
     json.dump({"ts": now, "candidates": ["1.1.1.1", "2.2.2.2", "3.3.3.3"],
                "results": old_results}, f)
 cands = ["1.1.1.1", "2.2.2.2", "3.3.3.3", "4.4.4.4"]  # one new IP
-cached, to_probe = run_cfst.load_latency_cache(cands, 3600, 250, 0.2)
-print("3 cached:", [c["ip"] for c in cached], "to_probe:", to_probe)
+cached, to_probe, dead = run_cfst.load_latency_cache(cands, 3600, 250, 0.2)
+print("3 cached:", [c["ip"] for c in cached], "to_probe:", to_probe, "dead:", dead)
 assert [c["ip"] for c in cached] == ["1.1.1.1"], "only the qualified IP is reused"
 assert to_probe == ["2.2.2.2", "3.3.3.3", "4.4.4.4"], "over-max/dead/new must be probed"
+assert dead == {}, "old-format cache without a dead key behaves as dead={}"
 
 # simulate probing to_probe, then save merged and reload
 fresh = [{"ip": "2.2.2.2", "sent": 4, "recv": 4, "loss": 0.0, "latency": 50.0},
          {"ip": "4.4.4.4", "sent": 4, "recv": 4, "loss": 0.0, "latency": 20.0}]
 merged = sorted(cached + fresh, key=lambda x: x["latency"])
 run_cfst.save_latency_cache(merged)
-cached2, to_probe2 = run_cfst.load_latency_cache(cands, 3600, 250, 0.2)
+cached2, to_probe2, dead2 = run_cfst.load_latency_cache(cands, 3600, 250, 0.2)
 print("3b reload cached:", [c["ip"] for c in cached2], "to_probe:", to_probe2)
 assert to_probe2 == ["3.3.3.3"], "only the still-dead IP needs probing now"
 assert [c["ip"] for c in cached2] == ["1.1.1.1", "4.4.4.4", "2.2.2.2"]
 saved = json.load(open(run_cfst.CACHE_PATH))
 assert isinstance(saved["results"], dict), "new format stores results as dict"
 assert "candidates" not in saved, "new format drops the candidates list"
+assert saved.get("dead") == {}, "save without dead writes an empty dead section"
 
 # stale cache -> full re-probe
 with open(run_cfst.CACHE_PATH, "w") as f:
     json.dump({"ts": now - 7200, "results": saved["results"]}, f)
-cached3, to_probe3 = run_cfst.load_latency_cache(cands, 3600, 250, 0.2)
-assert cached3 == [] and to_probe3 == cands, "stale cache must re-probe all"
+cached3, to_probe3, dead3 = run_cfst.load_latency_cache(cands, 3600, 250, 0.2)
+assert cached3 == [] and to_probe3 == cands and dead3 == {}, "stale cache must re-probe all"
 print("3c stale -> full re-probe OK")
 
 # threshold change -> previously-qualified IP no longer reused
 with open(run_cfst.CACHE_PATH, "w") as f:
     json.dump({"ts": now, "results": saved["results"]}, f)
-cached4, to_probe4 = run_cfst.load_latency_cache(cands, 3600, 10, 0.2)
+cached4, to_probe4, dead4 = run_cfst.load_latency_cache(cands, 3600, 10, 0.2)
 assert "1.1.1.1" in to_probe4, "12ms entry must not be reused under a 10ms max"
 print("3d threshold re-filter OK")
+
+# ---------- 3e. dead marks: in-cooldown skipped, expired re-probed ----------
+# 5.5.5.5 failed just now (still in its 24h cooldown), 6.6.6.6 failed
+# 25h ago (expired). Both must be handled by the cooldown, not by the
+# results-cache freshness window.
+with open(run_cfst.CACHE_PATH, "w") as f:
+    json.dump({"ts": now, "results": saved["results"],
+               "dead": {"5.5.5.5": now, "6.6.6.6": now - 90000}}, f)
+cands5 = ["1.1.1.1", "5.5.5.5", "6.6.6.6"]
+cached5, to_probe5, dead5 = run_cfst.load_latency_cache(cands5, 3600, 250, 0.2)
+print("3e cached:", [c["ip"] for c in cached5], "to_probe:", to_probe5, "dead:", dead5)
+assert "5.5.5.5" in dead5 and "6.6.6.6" not in dead5, "expired dead entry must be pruned"
+assert "5.5.5.5" not in to_probe5 and "5.5.5.5" not in [c["ip"] for c in cached5], \
+    "in-cooldown dead IP is neither probed nor reused"
+assert "6.6.6.6" in to_probe5, "expired dead IP re-enters to_probe"
+assert [c["ip"] for c in cached5] == ["1.1.1.1"]
+
+# save round-trips dead marks
+run_cfst.save_latency_cache(cached5, dead5)
+saved5 = json.load(open(run_cfst.CACHE_PATH))
+assert saved5["dead"] == dead5, "dead section must survive a save/load round-trip"
+# stale results file still honors dead marks (dead has its own 24h
+# cooldown, independent of the 60-minute results window; otherwise
+# scheduled rounds 16h apart would drop every dead mark).
+with open(run_cfst.CACHE_PATH, "w") as f:
+    json.dump({"ts": now - 7200, "results": saved["results"],
+               "dead": {"5.5.5.5": now}}, f)
+cached6, to_probe6, dead6 = run_cfst.load_latency_cache(cands5, 3600, 250, 0.2)
+assert cached6 == [] and "5.5.5.5" not in to_probe6 and "5.5.5.5" in dead6, \
+    "stale file discards results but keeps in-cooldown dead marks"
+print("3e dead cooldown OK")
 print("ALL SANDBOX TESTS PASSED")

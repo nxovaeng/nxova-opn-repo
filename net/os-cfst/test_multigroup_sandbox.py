@@ -214,7 +214,8 @@ print("5 OK")
 ips, stats = resolve_candidates.build_candidates(
     cnames=[], use_vps789=False, use_official=False, extra_ips="104.16.0.5")
 assert ips == ["104.16.0.5"] and stats["seed"] == 1, (ips, stats)
-# 104.16.0.5 is not sampled (offset=2 picks .2 of every 32nd /24)
+# 104.16.0.5 is not sampled (deterministic random host per /24;
+# 104.16.0.0/24 samples .111, not .5)
 ips2, _ = resolve_candidates.build_candidates(
     cnames=[], use_vps789=False, use_official=True, official_step=32)
 assert "104.16.0.5" not in ips2, "104.16.0.5 must come from the seed, not sampling"
@@ -235,7 +236,16 @@ ips, stats = resolve_candidates.build_candidates(
     cnames=[], use_vps789=False, use_official=True,
     cf_ranges="104.16.0.0/24", official_step=1)
 print("7 custom range pool:", ips)
-assert ips == ["104.16.0.2"], "only the .2 of the single /24 is sampled"
+assert len(ips) == 1, "only one IP is sampled from the single /24"
+last = int(ips[0].rsplit(".", 1)[1])
+assert 2 <= last <= 254 and not ips[0].endswith(".1"), \
+    "sampled host must be a deterministic random 2..254, never .1"
+assert ips[0].startswith("104.16.0."), ips
+# determinism: the same /24 samples the same IP every round
+ips_again, _ = resolve_candidates.build_candidates(
+    cnames=[], use_vps789=False, use_official=True,
+    cf_ranges="104.16.0.0/24", official_step=1)
+assert ips_again == ips, "same /24 must sample the same IP every round"
 resolve_candidates.resolve_domain = lambda d: {"104.18.0.5"}
 try:
     ips2, _ = resolve_candidates.build_candidates(
@@ -492,7 +502,10 @@ finally:
     _rc.resolve_domain = _orig_resolve2
 print("14 build_candidates sources:", st["sources"])
 assert st["sources"]["104.16.0.55"] == "cname"
-assert st["sources"]["104.16.0.2"] == "official"
+official_ips = [ip for ip, s in st["sources"].items() if s == "official"]
+assert len(official_ips) == 1, official_ips
+last14 = int(official_ips[0].rsplit(".", 1)[1])
+assert 2 <= last14 <= 254 and official_ips[0].startswith("104.16.0."), official_ips
 assert "104.16.0.1" not in st["sources"], ".1 must be filtered"
 
 _pool.POOL_PATH = os.path.join(TMP, "pool.json")
@@ -593,7 +606,8 @@ try:
         cf_ranges="104.16.0.0/24", use_vps789=False, use_official=True)
 finally:
     _rc.fetch_vps789_ips = _orig_fetch
-assert ips == ["104.16.0.2"], ips
+assert len(ips) == 1 and ips[0].startswith("104.16.0.") \
+    and 2 <= int(ips[0].rsplit(".", 1)[1]) <= 254, ips
 assert st["vps789"] == 0 and st["isp_tags"] == {}
 
 # run_round passes cfg use_vps789 through to build_candidates
@@ -618,5 +632,65 @@ finally:
     resolve_candidates.build_candidates = _orig_build
     _tcping.run_probes = _orig_probes
 print("15 OK")
+
+# ---------- 16. dead IPs: 24h cooldown, only actually-probed failures marked ----------
+# Round 1: .12 fails probing -> marked dead in the cache file.
+# Round 2: .12 is skipped (never handed to run_probes), cached .10/.11
+# are NOT marked dead (they were never probed); the skip is logged.
+# Round 3: dead entry aged 25h -> expired, .12 re-enters to_probe.
+_probed16 = []
+async def _probes16(ips, *a, **k):
+    _probed16.append(list(ips))
+    return [{"ip": ip, "sent": 4, "recv": 4, "loss": 0.0, "latency": 10.0}
+            for ip in ips if not ip.endswith(".12")]
+resolve_candidates.build_candidates = lambda **k: (
+    ["104.16.0.10", "104.16.0.11", "104.16.0.12"],
+    {"cname": 0, "vps789": 0, "seed": 0, "official": 0, "excluded": 0,
+     "isp_tags": {}})
+_tcping.run_probes = _probes16
+run_cfst.STATE_DIR = TMP
+run_cfst.HISTORY_PATH = os.path.join(TMP, "history16.jsonl")
+run_cfst.CACHE_PATH = os.path.join(TMP, "latency_cache16.json")
+run_cfst.POOL_PATH = os.path.join(TMP, "pool16.json")
+for _p in (run_cfst.CACHE_PATH, run_cfst.HISTORY_PATH, run_cfst.POOL_PATH):
+    if os.path.exists(_p):
+        os.remove(_p)
+_cfg16 = {"preferred_cnames": "",
+          "groups": [{"name": "tokyo", "test_url": "https://jp/x.bin",
+                      "record_names": "a.example.com", "isp": "ct"}]}
+try:
+    run_cfst.run_round(_cfg16, "latency", True)
+    cache16 = json.load(open(run_cfst.CACHE_PATH))
+    print("16 after round 1 dead:", cache16.get("dead"))
+    assert set(cache16.get("dead", {})) == {"104.16.0.12"}, cache16.get("dead")
+    assert _probed16[0] == ["104.16.0.10", "104.16.0.11", "104.16.0.12"]
+    # round 2: .12 skipped, .10/.11 reused from cache (not probed,
+    # not marked); the skip is logged
+    _probed16.clear()
+    buf16 = io.StringIO()
+    with contextlib.redirect_stdout(buf16):
+        run_cfst.run_round(_cfg16, "latency", True)
+    print("16 round 2 probed:", _probed16,
+          "skip logged:", "跳过冷却期内死 IP" in buf16.getvalue())
+    assert _probed16 == [], "in-cooldown dead IP must not be probed"
+    assert "跳过冷却期内死 IP 1 个" in buf16.getvalue()
+    cache16b = json.load(open(run_cfst.CACHE_PATH))
+    assert set(cache16b.get("dead", {})) == {"104.16.0.12"}, \
+        "cached-qualified IPs must never be marked dead"
+    # round 3: age the dead entry past the 24h cooldown -> .12 probed again
+    cache16b["dead"]["104.16.0.12"] = time.time() - 25 * 3600
+    with open(run_cfst.CACHE_PATH, "w") as f:
+        json.dump(cache16b, f)
+    _probed16.clear()
+    run_cfst.run_round(_cfg16, "latency", True)
+    print("16 round 3 probed:", _probed16)
+    assert _probed16 == [["104.16.0.12"]], "expired dead IP must re-enter to_probe"
+    cache16c = json.load(open(run_cfst.CACHE_PATH))
+    assert set(cache16c.get("dead", {})) == {"104.16.0.12"}, \
+        "re-probed failure is marked dead again with a fresh timestamp"
+finally:
+    resolve_candidates.build_candidates = _orig_build
+    _tcping.run_probes = _orig_probes
+print("16 OK")
 
 print("ALL SANDBOX TESTS PASSED")

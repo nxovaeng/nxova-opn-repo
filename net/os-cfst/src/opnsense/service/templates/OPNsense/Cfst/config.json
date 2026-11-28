@@ -44,6 +44,7 @@
   "cooldown_seconds": {{ (_p.cooldown_seconds|default('3600') or '3600')|int }},
   "speed_min": {{ (_p.speed_min|default('2.0') or '2.0')|float }},
   "latency_cache_minutes": {{ (_p.latency_cache_minutes|default('60') or '60')|int }},
+  "dead_cooldown_hours": {{ (_p.dead_cooldown_hours|default('24') or '24')|int }},
   "speed_streams": {{ (_p.speed_streams|default('1') or '1')|int }},
   "exclude_cidrs": {{ _p.exclude_cidrs|default('')|tojson }},
   "official_ranges": {{ _p.official_ranges|default('')|tojson }},

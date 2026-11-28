@@ -13,7 +13,7 @@
    - 界面 extra_ips 直接进池 (仍过白名单与商用排除, 但不过 .1 过滤);
 5. .1 过滤:
    - x.x.x.1 在国内部分网络不可用/被 ban, 候选池一律跳过 (手填种子除外);
-   官方抽样每个 /24 取 .2 而不是 .1;
+   官方抽样每个 /24 取一个确定性随机主机位（2..254），不再全是 .2;
 6. 严格安全合规:
    - 对外部引入的所有 IP 进行 Cloudflare 官方网段合法性校验, 彻底杜绝恶意伪造或劫持风险.
 """
@@ -21,6 +21,7 @@ import argparse
 import ipaddress
 import json
 import os
+import random
 import re
 import socket
 import struct
@@ -225,23 +226,32 @@ def fetch_vps789_ips(target_isp="all", timeout=4.0, urls=None):
     return None, [], "", {}
 
 
-def sample_official_networks(nets, step=32, offset=2):
+def sample_official_networks(nets, step=32):
     """对官方网段按步长低密度抽样 (step=32 约 192 个代表 IP)。
 
-    offset=2: 每个 /24 取 .2 地址，不取 .1（国内部分网络对
-    x.x.x.1 有 ban/不可用，见 check_and_add 的 .1 过滤）。"""
+    每个被抽到的 /24 取一个确定性随机主机位（2..254）：随机数
+    按 /24 网段地址做种子（random.Random(int(网段地址))），同一
+    /24 每轮抽到同一个 IP，池子才稳定、延迟缓存才有效——如果每
+    轮重新随机，池子每轮都变，缓存基本失效，每轮都要全量重测。
+    排除 .0（网络地址）、.1（国内部分网络对 x.x.x.1 有 ban/
+    不可用，见 check_and_add 的 .1 过滤）、.255（广播）。小网段
+    （prefixlen > 24）同样在主机里随机挑一个，排除 .1 结尾的。
+    注意：从全 .2 换成随机尾数后，升级后第一轮池子会变，延迟
+    缓存基本失效，会全量重测一轮，之后就稳了。"""
     sampled = []
     for net in nets:
         if net.prefixlen <= 24:
             subnets = list(net.subnets(new_prefix=24))
             for i in range(0, len(subnets), step):
                 sub = subnets[i]
-                ip = str(sub.network_address + offset)
-                sampled.append(ip)
+                host = random.Random(int(sub.network_address)).randint(2, 254)
+                sampled.append(str(sub.network_address + host))
         else:
-            hosts = list(net.hosts())
+            hosts = [h for h in net.hosts()
+                     if not str(h).endswith(".1")]
             if hosts:
-                sampled.append(str(hosts[0]))
+                pick = random.Random(int(net.network_address)).choice(hosts)
+                sampled.append(str(pick))
     return sampled
 
 
@@ -390,7 +400,7 @@ def build_candidates(cnames=None, isp="all", official_step=32,
     #    --cname-only when the other sources already produced IPs)
     if use_official:
         step = max(1, official_step)
-        sampled = sample_official_networks(nets, step=step, offset=2)
+        sampled = sample_official_networks(nets, step=step)
         for ip in sampled:
             check_and_add(ip, official_candidates, "OFFICIAL_SAMPLE")
 

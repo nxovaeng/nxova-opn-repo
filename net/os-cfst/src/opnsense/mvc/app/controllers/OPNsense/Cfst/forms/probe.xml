@@ -60,6 +60,12 @@
         <help>有效期内复用上轮延迟结果，不再重复 TCPing。</help>
     </field>
     <field>
+        <id>cfst.probe.dead_cooldown_hours</id>
+        <label>死 IP 冷却（小时）</label>
+        <type>text</type>
+        <help>超时或超门限的 IP 标死后这么久内不再探测，到期自动重测，默认 24。</help>
+    </field>
+    <field>
         <id>cfst.probe.speed_streams</id>
         <label>测速并行流数</label>
         <type>text</type>

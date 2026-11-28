@@ -92,8 +92,9 @@ def load_cnames(cfg):
     return domains
 
 
-def load_latency_cache(candidates, max_age_s, latency_max, loss_max):
-    """Per-IP latency cache: return (cached, to_probe).
+def load_latency_cache(candidates, max_age_s, latency_max, loss_max,
+                       dead_cooldown_s=86400):
+    """Per-IP latency cache: return (cached, to_probe, dead).
 
     The old cache required the whole candidate SET to be identical
     between runs, which almost never happens (CNAME answers and the
@@ -103,49 +104,88 @@ def load_latency_cache(candidates, max_age_s, latency_max, loss_max):
     re-filtered through the CURRENT thresholds; only new or
     previously-unqualified IPs are probed. Old format (results as a
     list, plus a candidates list) is migrated on read.
+
+    dead is {ip: fail_epoch} for IPs that failed probing in an
+    earlier round (all handshakes timed out, or latency/loss over
+    the thresholds) and are still inside their cooldown: they are
+    neither reused nor re-probed until the cooldown expires, then
+    they re-enter to_probe automatically. Dead marks live in the
+    same file but are judged by their own cooldown, NOT by the
+    results-cache freshness window: the file can be stale (results
+    discarded, full re-probe of the live IPs) while a dead mark is
+    still valid — otherwise scheduled rounds 16h apart would drop
+    every dead mark, since the results window is only 60 minutes.
+    A cache file without a "dead" key (pre-upgrade) behaves as
+    dead={}.
     """
+    now = time.time()
     try:
         with open(CACHE_PATH, "r", encoding="utf-8") as f:
             cache = json.load(f)
-        if time.time() - float(cache.get("ts", 0)) > max_age_s:
-            return [], list(candidates)
-        raw = cache.get("results", [])
-        by_ip = {}
-        if isinstance(raw, dict):
-            by_ip = raw
-        elif isinstance(raw, list):
-            for r in raw:
-                if isinstance(r, dict) and r.get("ip"):
-                    by_ip[r["ip"]] = r
-        cached, to_probe = [], []
-        for ip in candidates:
-            r = by_ip.get(ip)
-            if (isinstance(r, dict) and int(r.get("recv", 0)) > 0
-                    and float(r.get("latency", 9999.0)) <= latency_max
-                    and float(r.get("loss", 1.0)) <= loss_max):
-                cached.append({"ip": ip, "sent": int(r.get("sent", 0)),
-                               "recv": int(r.get("recv", 0)),
-                               "loss": float(r.get("loss", 0.0)),
-                               "latency": float(r.get("latency", 9999.0))})
-            else:
-                to_probe.append(ip)
-        cached.sort(key=lambda x: x["latency"])
-        return cached, to_probe
+        if not isinstance(cache, dict):
+            raise ValueError("cache is not an object")
     except Exception:
-        return [], list(candidates)
+        return [], list(candidates), {}
+    # Dead marks: prune expired + IPs no longer in the candidate set.
+    dead = {}
+    raw_dead = cache.get("dead", {})
+    if isinstance(raw_dead, dict):
+        cand_set = set(candidates)
+        for ip, fail_ts in raw_dead.items():
+            try:
+                fail_ts = float(fail_ts)
+            except (TypeError, ValueError):
+                continue
+            if ip in cand_set and now - fail_ts <= dead_cooldown_s:
+                dead[ip] = fail_ts
+    # Results: reuse only while the file itself is fresh. Dead IPs
+    # never enter cached or to_probe either way.
+    try:
+        file_ts = float(cache.get("ts", 0))
+    except (TypeError, ValueError):
+        file_ts = 0
+    if now - file_ts > max_age_s:
+        return [], [ip for ip in candidates if ip not in dead], dead
+    raw = cache.get("results", [])
+    by_ip = {}
+    if isinstance(raw, dict):
+        by_ip = raw
+    elif isinstance(raw, list):
+        for r in raw:
+            if isinstance(r, dict) and r.get("ip"):
+                by_ip[r["ip"]] = r
+    cached, to_probe = [], []
+    for ip in candidates:
+        if ip in dead:
+            continue
+        r = by_ip.get(ip)
+        if (isinstance(r, dict) and int(r.get("recv", 0)) > 0
+                and float(r.get("latency", 9999.0)) <= latency_max
+                and float(r.get("loss", 1.0)) <= loss_max):
+            cached.append({"ip": ip, "sent": int(r.get("sent", 0)),
+                           "recv": int(r.get("recv", 0)),
+                           "loss": float(r.get("loss", 0.0)),
+                           "latency": float(r.get("latency", 9999.0))})
+        else:
+            to_probe.append(ip)
+    cached.sort(key=lambda x: x["latency"])
+    return cached, to_probe, dead
 
 
-def save_latency_cache(results):
+def save_latency_cache(results, dead=None):
     """Store per-IP results (only IPs in the current candidate set;
     IPs that dropped out of the set are forgotten and re-probed if
-    they come back). `results` is the merged qualified list."""
+    they come back). `results` is the merged qualified list; `dead`
+    is the merged dead dict {ip: fail_epoch}, already pruned to the
+    current candidate set by the caller."""
     try:
         by_ip = {}
         for r in results:
             if isinstance(r, dict) and r.get("ip"):
                 by_ip[r["ip"]] = r
         with open(CACHE_PATH, "w", encoding="utf-8") as f:
-            json.dump({"ts": time.time(), "results": by_ip}, f)
+            json.dump({"ts": time.time(), "results": by_ip,
+                       "dead": dead or {}}, f)
     except Exception as e:
         log(f"延迟缓存写入失败 (忽略): {e}")
 
@@ -424,14 +464,26 @@ def run_round(cfg, mode, dry_run_flag):
     latency_max = cfg_int(cfg, "latency_max", 300)
     loss_max = cfg_float(cfg, "loss_max", 0.2)
     cache_min = cfg_int(cfg, "latency_cache_minutes", 60)
-    cached, to_probe = load_latency_cache(candidates, cache_min * 60,
-                                          latency_max, loss_max)
+    dead_cooldown_s = cfg_int(cfg, "dead_cooldown_hours", 24) * 3600
+    cached, to_probe, dead = load_latency_cache(
+        candidates, cache_min * 60, latency_max, loss_max, dead_cooldown_s)
+    if dead:
+        log(f"跳过冷却期内死 IP {len(dead)} 个")
     if to_probe:
         fresh = asyncio.run(tcping.run_probes(
             to_probe, 443, 4, concurrency, connect_timeout,
             latency_max, loss_max, 0.05))
+        # Only IPs actually probed this round can be marked dead:
+        # probed but not qualified (timeout or over threshold).
+        # Cached-qualified IPs were never probed and must not be
+        # marked, nor may a candidate that never entered to_probe.
+        qualified = {r["ip"] for r in fresh}
+        now = time.time()
+        for ip in to_probe:
+            if ip not in qualified:
+                dead[ip] = now
         latency_results = sorted(cached + fresh, key=lambda x: x["latency"])
-        save_latency_cache(latency_results)
+        save_latency_cache(latency_results, dead)
         log(f"延迟缓存：复用 {len(cached)} 个，实测 {len(to_probe)} 个，"
             f"合格 {len(latency_results)} 个")
     else:

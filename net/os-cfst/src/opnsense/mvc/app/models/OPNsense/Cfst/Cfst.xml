@@ -92,6 +92,11 @@
                 <Required>Y</Required>
                 <help>共享延迟缓存有效期（分钟）：有效期内复用上轮延迟结果，不再重复 TCPing。</help>
             </latency_cache_minutes>
+            <dead_cooldown_hours type="IntegerField">
+                <default>24</default>
+                <Required>Y</Required>
+                <help>死 IP 冷却期（小时）：超时或超门限（延迟/丢包）的 IP 标死后这么久内不再探测，到期自动重测。默认 24。</help>
+            </dead_cooldown_hours>
             <speed_streams type="IntegerField">
                 <default>1</default>
                 <Required>Y</Required>
