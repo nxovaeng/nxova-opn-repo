@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.join(HERE, "src", "opnsense", "scripts", "OPNsense", "Cfst")
@@ -327,5 +328,50 @@ for gname in ("tokyo", "singapore"):
     assert not os.path.exists(os.path.join(TMP, "groups", gname, "history.jsonl")), \
         f"history must not leak into groups/{gname}/"
 print("10 OK")
+
+# ---------- 11. run_async refuses immediately when disabled ----------
+# (home-box report 2026-11-28: plugin not enabled, clicked full round,
+# UI polled history for 8 min and found nothing, because the starter
+# returned "started" while the runner exited at once with the
+# disabled message only in run.log.)
+run_async.CONFIG_PATH = os.path.join(TMP, "config.json")
+run_async.BASE = TMP
+if os.path.exists(run_async.LOCK_PATH):
+    os.unlink(run_async.LOCK_PATH)
+_marker = os.path.join(TMP, "stub.out")
+if os.path.exists(_marker):
+    os.unlink(_marker)
+with open(os.path.join(TMP, "run_cfst.py"), "w") as f:
+    f.write("import sys\nopen(%r, 'w').write('stub ran mode=' + sys.argv[-1])\n" % _marker)
+with open(run_async.CONFIG_PATH, "w") as f:
+    json.dump({"enabled": False}, f)
+buf = io.StringIO()
+sys.argv = ["run_async.py", "--mode", "full"]
+with contextlib.redirect_stdout(buf):
+    rc = run_async.main()
+res = json.loads(buf.getvalue())
+print("11 disabled:", res)
+assert res["result"] == "failed" and res["event"] == "disabled"
+assert not os.path.exists(_marker), "disabled must not spawn the runner"
+os.unlink(run_async.CONFIG_PATH)
+buf = io.StringIO()
+sys.argv = ["run_async.py", "--mode", "full"]
+with contextlib.redirect_stdout(buf):
+    rc = run_async.main()
+res = json.loads(buf.getvalue())
+print("11 missing config:", res)
+assert res["result"] == "failed" and res["event"] == "config_error"
+with open(run_async.CONFIG_PATH, "w") as f:
+    json.dump({"enabled": True}, f)
+buf = io.StringIO()
+sys.argv = ["run_async.py", "--mode", "latency"]
+with contextlib.redirect_stdout(buf):
+    rc = run_async.main()
+res = json.loads(buf.getvalue())
+print("11 enabled:", res)
+assert res["result"] == "started"
+time.sleep(2)
+assert open(_marker).read() == "stub ran mode=latency"
+print("11 OK")
 
 print("ALL SANDBOX TESTS PASSED")

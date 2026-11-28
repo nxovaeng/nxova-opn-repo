@@ -23,6 +23,11 @@ import run_async
 run_async.STATE_DIR = TMP
 run_async.LOCK_PATH = os.path.join(TMP, "run.lock")
 run_async.RUN_LOG = os.path.join(TMP, "run.log")
+# run_async pre-flight reads the rendered config.json: point it at a
+# temp enabled config, otherwise it refuses with config_error.
+run_async.CONFIG_PATH = os.path.join(TMP, "config.json")
+with open(run_async.CONFIG_PATH, "w") as f:
+    json.dump({"enabled": True}, f)
 # stub runner: record invocation, sleep 2s, write a marker
 STUB = os.path.join(TMP, "run_cfst.py")
 with open(STUB, "w") as f:

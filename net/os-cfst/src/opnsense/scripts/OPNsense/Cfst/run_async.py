@@ -32,6 +32,7 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 STATE_DIR = "/var/db/cfst"
 LOCK_PATH = os.path.join(STATE_DIR, "run.lock")
 RUN_LOG = os.path.join(STATE_DIR, "run.log")
+CONFIG_PATH = "/usr/local/etc/cfst/config.json"
 
 
 def out(obj):
@@ -67,6 +68,24 @@ def main():
 
     if args.status:
         return out({"running": is_running()})
+
+    # Pre-flight: refuse immediately when the plugin is disabled (or
+    # the rendered config is missing/unreadable) instead of spawning
+    # a runner that exits at once while the UI polls history for
+    # 8 minutes waiting for a row that never comes. The runner's own
+    # disabled check prints to run.log, which the UI never sees; the
+    # volt's run buttons already show a non-"started" result as
+    # "启动失败: <error>" at once, so this is the message the user
+    # actually reads.
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            _cfg = json.load(f)
+    except Exception as e:
+        return out({"result": "failed", "event": "config_error",
+                    "error": f"读取配置失败 ({CONFIG_PATH}): {e}（先点应用生成配置）"})
+    if not _cfg.get("enabled"):
+        return out({"result": "failed", "event": "disabled",
+                    "error": "插件未启用: 先在通用页勾选启用并点应用"})
 
     os.makedirs(STATE_DIR, exist_ok=True)
     lock_fd = os.open(LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
