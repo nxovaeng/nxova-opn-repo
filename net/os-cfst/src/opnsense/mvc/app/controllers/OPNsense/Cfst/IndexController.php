@@ -13,6 +13,9 @@ class IndexController extends BaseIndexController
     public function indexAction()
     {
         $this->view->generalForm = $this->getForm('general');
+        $this->view->groupsForm = $this->getForm('groups');
+        $this->view->probeForm = $this->getForm('probe');
+        $this->view->scheduleForm = $this->getForm('schedule');
         $this->view->pick('OPNsense/Cfst/index');
     }
 }

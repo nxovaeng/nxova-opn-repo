@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""Sandbox tests for the os-cfst multi-group work + configurable
+candidate sources + the .1 filter.
+Run from the plugin dir (net/os-cfst). Uses only /tmp state, no box
+paths, no network (VPS789 API and DNS are monkeypatched).
+"""
+import json
+import os
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPTS = os.path.join(HERE, "src", "opnsense", "scripts", "OPNsense", "Cfst")
+sys.path.insert(0, SCRIPTS)
+os.chdir(SCRIPTS)
+
+import fcntl
+import io
+import contextlib
+
+TMP = tempfile.mkdtemp(prefix="cfst-multigroup-test-")
+print("tmp:", TMP)
+
+import resolve_candidates
+import run_cfst
+import cf_update
+import run_async
+
+# ---------- helpers ----------
+class FakeResp:
+    def __init__(self, payload):
+        self.payload = payload
+        self.status = 200
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return False
+    def read(self):
+        return json.dumps(self.payload).encode("utf-8")
+
+
+VPS789_PAYLOAD = {"data": {
+    "AllAvg": [{"ip": "104.16.0.10"}, {"ip": "104.16.0.14"}],
+    "CT": [{"ip": "104.16.0.11"}, {"ip": "104.16.0.14"}],
+    "CU": [{"ip": "104.16.0.12"}],
+    "CM": [{"ip": "104.16.0.13"}],
+}}
+
+
+def fake_urlopen(req, timeout=None):
+    return FakeResp(VPS789_PAYLOAD)
+
+
+# ---------- 1. ISP tags: fetch + build_candidates stats ----------
+orig_urlopen = resolve_candidates.urllib.request.urlopen
+resolve_candidates.urllib.request.urlopen = fake_urlopen
+try:
+    url, ips, detail, tags = resolve_candidates.fetch_vps789_ips("all")
+    print("1a fetch tags:", {k: sorted(v) for k, v in tags.items()})
+    assert tags["104.16.0.10"] == {"all"}, "AllAvg IP must be tagged all"
+    assert tags["104.16.0.11"] == {"ct"}, "CT IP must be tagged ct"
+    assert tags["104.16.0.14"] == {"all", "ct"}, "IP in two categories gets the union"
+    assert tags["104.16.0.12"] == {"cu"} and tags["104.16.0.13"] == {"cm"}
+
+    ips, stats = resolve_candidates.build_candidates(
+        cnames=[], use_vps789=True, use_official=False)
+    print("1b stats isp_tags:", stats["isp_tags"])
+    assert stats["isp_tags"] == {
+        "104.16.0.10": ["all"], "104.16.0.11": ["ct"],
+        "104.16.0.12": ["cu"], "104.16.0.13": ["cm"],
+        "104.16.0.14": ["all", "ct"]}, "stats must carry per-IP tags as sorted lists"
+    assert sorted(ips) == ["104.16.0.10", "104.16.0.11", "104.16.0.12",
+                           "104.16.0.13", "104.16.0.14"]
+finally:
+    resolve_candidates.urllib.request.urlopen = orig_urlopen
+
+# ---------- 2. filter_by_isp ----------
+rows = [{"ip": ip, "loss": 0.0, "latency": 10.0} for ip in
+        ["104.16.0.10", "104.16.0.11", "104.16.0.12", "104.16.0.14", "104.16.0.99"]]
+tags = stats["isp_tags"]  # .99 is untagged (not in the dict)
+got_all = [r["ip"] for r in run_cfst.filter_by_isp(rows, tags, "all")]
+assert got_all == [r["ip"] for r in rows], "all group passes everything"
+got_ct = [r["ip"] for r in run_cfst.filter_by_isp(rows, tags, "ct")]
+print("2 ct filter:", got_ct)
+assert got_ct == ["104.16.0.10", "104.16.0.11", "104.16.0.14", "104.16.0.99"], \
+    "ct group: AllAvg + CT + untagged, no CU-only IP"
+got_cu = [r["ip"] for r in run_cfst.filter_by_isp(rows, tags, "cu")]
+print("2 cu filter:", got_cu)
+assert got_cu == ["104.16.0.10", "104.16.0.12", "104.16.0.14", "104.16.0.99"], \
+    "cu group: AllAvg + CU + untagged, no CT-only IP"
+print("2 OK")
+
+# ---------- 3. load_groups: legacy fallback + parsing ----------
+assert run_cfst.load_groups({}) == [
+    {"name": "default", "test_url": "", "record_names": [], "isp": "all"}]
+legacy = run_cfst.load_groups({"test_url": "https://x.example.com/f.bin",
+                               "record_name": "best.example.com", "isp": "ct"})
+assert legacy == [{"name": "default", "test_url": "https://x.example.com/f.bin",
+                   "record_names": ["best.example.com"], "isp": "ct"}], legacy
+two = run_cfst.load_groups({"groups": [
+    {"name": "tokyo", "test_url": "https://jp/x.bin",
+     "record_names": "a.example.com, b.example.com", "isp": "ct"},
+    {"name": "singapore", "test_url": "https://sg/x.bin",
+     "record_names": "c.example.com", "isp": "all"}]})
+assert [g["name"] for g in two] == ["tokyo", "singapore"]
+assert two[0]["record_names"] == ["a.example.com", "b.example.com"]
+assert two[1]["isp"] == "all"
+# single {uuid: {...}} wrapper dict form
+wrapped = run_cfst.load_groups({"groups": {"u1": {
+    "name": "tokyo", "test_url": "https://jp/x.bin",
+    "record_names": "a.example.com", "isp": "ct"}}})
+assert [g["name"] for g in wrapped] == ["tokyo"]
+# group dir sanitization + collision handling
+dirs = run_cfst.resolve_group_dirs(
+    [{"name": "Tokyo/West 1"}, {"name": "Tokyo West 1"}, {"name": ""}])
+print("3 group dirs:", [os.path.basename(d) for d in dirs])
+assert [os.path.basename(d) for d in dirs] == ["TokyoWest1", "TokyoWest1-1", "2"]
+print("3 OK")
+
+# ---------- 4. multi-record decide (mocked CF API, no network) ----------
+calls = []
+
+
+def fake_cf_api(method, path, body=None, max_retries=3):
+    calls.append((method, path, body))
+    if method == "GET" and path.startswith("/zones?name="):
+        return [{"id": "zone-1"}]
+    if method == "GET" and "/dns_records" in path:
+        if "name=a.example.com" in path:
+            return [{"id": "rec-a", "content": "1.2.3.4"}]
+        return []
+    if method == "PATCH":
+        return {"id": "rec-a"}
+    if method == "POST":
+        return {"id": "rec-new"}
+    raise AssertionError(f"unexpected CF call {method} {path}")
+
+
+orig_cf_api = cf_update.cf_api
+cf_update.cf_api = fake_cf_api
+try:
+    state1 = os.path.join(TMP, "state1")
+    cf_update.set_config({
+        "CF_API_TOKEN": "test-token", "CF_ZONE_NAME": "example.com",
+        "CF_ZONE_ID": "", "CF_RECORD_NAME": "",
+        "CF_RECORD_TTL": "1", "UPDATE_ENABLED": "true",
+        "MIN_IMPROVE_RATIO": "0.20", "UPDATE_COOLDOWN_SECONDS": "3600",
+        "SPEED_MIN": "2.0", "LOSS_MAX": "0.2", "NOTIFY_URL": "",
+    })
+    rows = [{"ip": "104.16.0.10", "loss": 0.0, "latency": 10.0, "speed": 10.0},
+            {"ip": "104.16.0.11", "loss": 0.0, "latency": 20.0, "speed": 5.0}]
+    code, entry = cf_update.decide(rows, mode="speed", dry_run=False,
+                                   state_dir=state1, audit=False,
+                                   record_names=["a.example.com", "b.example.com"])
+    print("4 decide entry:", entry["event"], "calls:", [(m, p) for m, p, _ in calls])
+    assert entry["event"] == "updated", entry
+    patches = [c for c in calls if c[0] == "PATCH"]
+    creates = [c for c in calls if c[0] == "POST"]
+    assert len(patches) == 1 and len(creates) == 1, "one patch + one create"
+    assert "rec-a" in patches[0][1] and patches[0][2]["name"] == "a.example.com"
+    assert patches[0][2]["content"] == "104.16.0.10" and patches[0][2]["proxied"] is False
+    assert creates[0][2]["name"] == "b.example.com"
+    assert creates[0][2]["content"] == "104.16.0.10" and creates[0][2]["proxied"] is False
+    assert json.load(open(os.path.join(state1, "current.json")))["ip"] == "104.16.0.10"
+    assert json.load(open(os.path.join(state1, "previous.json")))["ip"] == "1.2.3.4"
+
+    # 4b dry-run: no PATCH/POST at all
+    calls.clear()
+    state2 = os.path.join(TMP, "state2")
+    code, entry = cf_update.decide(rows, mode="speed", dry_run=True,
+                                   state_dir=state2, audit=False,
+                                   record_names=["a.example.com", "b.example.com"])
+    assert entry["event"] == "dry_run_would_update", entry
+    assert not [c for c in calls if c[0] in ("PATCH", "POST")], "dry-run must not call the API"
+
+    # 4c legacy single-record path (record_names=None -> CF_RECORD_NAME)
+    calls.clear()
+    state3 = os.path.join(TMP, "state3")
+    cf_update.set_config({
+        "CF_API_TOKEN": "test-token", "CF_ZONE_NAME": "example.com",
+        "CF_ZONE_ID": "", "CF_RECORD_NAME": "c.example.com",
+        "CF_RECORD_TTL": "1", "UPDATE_ENABLED": "true",
+        "MIN_IMPROVE_RATIO": "0.20", "UPDATE_COOLDOWN_SECONDS": "3600",
+        "SPEED_MIN": "2.0", "LOSS_MAX": "0.2", "NOTIFY_URL": "",
+    })
+    code, entry = cf_update.decide(rows, mode="speed", dry_run=False,
+                                   state_dir=state3, audit=False)
+    assert entry["event"] == "updated", entry
+    assert len([c for c in calls if c[0] == "PATCH"]) == 0
+    creates = [c for c in calls if c[0] == "POST"]
+    assert len(creates) == 1 and creates[0][2]["name"] == "c.example.com"
+    print("4 OK")
+finally:
+    cf_update.cf_api = orig_cf_api
+
+# ---------- 5. .1 filter ----------
+orig_resolve = resolve_candidates.resolve_domain
+resolve_candidates.resolve_domain = lambda d: {"104.16.0.1", "104.16.0.2"}
+try:
+    ips, stats = resolve_candidates.build_candidates(
+        cnames=["x.example.com"], use_vps789=False, use_official=True,
+        official_step=32)
+finally:
+    resolve_candidates.resolve_domain = orig_resolve
+print("5 pool size:", len(ips), "skipped_dot1:", stats["skipped_dot1"])
+assert "104.16.0.1" not in ips, "CNAME .1 IP must not enter the pool"
+assert "104.16.0.2" in ips
+assert stats["skipped_dot1"] >= 1, "the dropped .1 must be counted"
+assert not any(ip.endswith(".1") for ip in ips), "no sampled IP may end with .1"
+print("5 OK")
+
+# ---------- 6. extra_ips ----------
+ips, stats = resolve_candidates.build_candidates(
+    cnames=[], use_vps789=False, use_official=False, extra_ips="104.16.0.5")
+assert ips == ["104.16.0.5"] and stats["seed"] == 1, (ips, stats)
+# 104.16.0.5 is not sampled (offset=2 picks .2 of every 32nd /24)
+ips2, _ = resolve_candidates.build_candidates(
+    cnames=[], use_vps789=False, use_official=True, official_step=32)
+assert "104.16.0.5" not in ips2, "104.16.0.5 must come from the seed, not sampling"
+# hand-filled .1 bypasses the filter
+ips3, stats3 = resolve_candidates.build_candidates(
+    cnames=[], use_vps789=False, use_official=False, extra_ips="104.16.0.1")
+assert ips3 == ["104.16.0.1"] and stats3["seed"] == 1
+assert stats3["skipped_dot1"] == 0, "seed .1 must not be counted as skipped"
+# non-CF / commercial seeds are still rejected by allowlist + exclusion
+ips4, stats4 = resolve_candidates.build_candidates(
+    cnames=[], use_vps789=False, use_official=False,
+    extra_ips="8.8.8.8, 162.159.0.5")
+assert ips4 == [] and stats4["seed"] == 0, (ips4, stats4)
+print("6 OK")
+
+# ---------- 7. custom official_ranges ----------
+ips, stats = resolve_candidates.build_candidates(
+    cnames=[], use_vps789=False, use_official=True,
+    cf_ranges="104.16.0.0/24", official_step=1)
+print("7 custom range pool:", ips)
+assert ips == ["104.16.0.2"], "only the .2 of the single /24 is sampled"
+resolve_candidates.resolve_domain = lambda d: {"104.18.0.5"}
+try:
+    ips2, _ = resolve_candidates.build_candidates(
+        cnames=["x.example.com"], use_vps789=False, use_official=False,
+        cf_ranges="104.16.0.0/24")
+finally:
+    resolve_candidates.resolve_domain = orig_resolve
+assert ips2 == [], "CNAME IP outside the custom range must be rejected"
+print("7 OK")
+
+# ---------- 8. load_cnames: config-driven, file fallback ----------
+assert run_cfst.load_cnames({
+    "preferred_cnames": "a.example.com, b.example.com",
+    "extra_cnames": "c.example.com"}) == [
+        "a.example.com", "b.example.com", "c.example.com"]
+fallback = run_cfst.load_cnames({})
+assert "saas.sin.fan" in fallback and "speed.cloudflare.com" in fallback, fallback
+print("8 OK")
+
+# ---------- 9. run_async --status ----------
+run_async.STATE_DIR = TMP
+run_async.LOCK_PATH = os.path.join(TMP, "run.lock")
+run_async.RUN_LOG = os.path.join(TMP, "run.log")
+buf = io.StringIO()
+sys.argv = ["run_async.py", "--status"]
+with contextlib.redirect_stdout(buf):
+    rc = run_async.main()
+print("9 no lock file:", buf.getvalue().strip(), "rc=", rc)
+assert json.loads(buf.getvalue())["running"] is False
+lock_fd = os.open(run_async.LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
+fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+buf = io.StringIO()
+sys.argv = ["run_async.py", "--status"]
+with contextlib.redirect_stdout(buf):
+    rc = run_async.main()
+print("9 lock held:", buf.getvalue().strip(), "rc=", rc)
+assert json.loads(buf.getvalue())["running"] is True
+fcntl.flock(lock_fd, fcntl.LOCK_UN)
+os.close(lock_fd)
+buf = io.StringIO()
+sys.argv = ["run_async.py", "--status"]
+with contextlib.redirect_stdout(buf):
+    rc = run_async.main()
+assert json.loads(buf.getvalue())["running"] is False
+print("9 OK")
+
+# ---------- 10. run_round latency: history rows land in the top-level
+# history.jsonl even though decide() repoints cf_update.STATE_DIR
+# at each group dir (regression: shared append_history would have
+# written them into groups/<name>/history.jsonl) ----------
+import asyncio as _asyncio
+import tcping as _tcping
+
+
+async def _fake_probes(ips, *a, **k):
+    return [{"ip": ip, "sent": 4, "recv": 4, "loss": 0.0,
+             "latency": 10.0 if ip.endswith(".10") else 20.0} for ip in ips]
+
+
+_orig_build = resolve_candidates.build_candidates
+_orig_probes = _tcping.run_probes
+resolve_candidates.build_candidates = lambda **k: (
+    ["104.16.0.10", "104.16.0.11"],
+    {"cname": 0, "vps789": 2, "seed": 0, "official": 0, "excluded": 0,
+     "isp_tags": {}})
+_tcping.run_probes = _fake_probes
+run_cfst.STATE_DIR = TMP
+run_cfst.HISTORY_PATH = os.path.join(TMP, "history.jsonl")
+run_cfst.CACHE_PATH = os.path.join(TMP, "latency_cache.json")
+try:
+    cfg = {"preferred_cnames": "", "extra_cnames": "",
+           "groups": [
+               {"name": "tokyo", "test_url": "https://jp/x.bin",
+                "record_names": "a.example.com", "isp": "ct"},
+               {"name": "singapore", "test_url": "https://sg/x.bin",
+                "record_names": "c.example.com", "isp": "all"}]}
+    summary = run_cfst.run_round(cfg, "latency", True)
+finally:
+    resolve_candidates.build_candidates = _orig_build
+    _tcping.run_probes = _orig_probes
+print("10 summary groups:", [(g["name"], g["event"]) for g in summary["groups"]])
+assert [g["name"] for g in summary["groups"]] == ["tokyo", "singapore"]
+assert all(g["event"] == "latency_round" for g in summary["groups"])
+top_hist = [json.loads(l) for l in open(run_cfst.HISTORY_PATH) if l.strip()]
+print("10 top-level history rows:", [(r["group"], r["best_ip"]) for r in top_hist])
+assert len(top_hist) == 2
+assert {r["group"] for r in top_hist} == {"tokyo", "singapore"}
+assert all(r["best_ip"] == "104.16.0.10" for r in top_hist)
+for gname in ("tokyo", "singapore"):
+    assert not os.path.exists(os.path.join(TMP, "groups", gname, "history.jsonl")), \
+        f"history must not leak into groups/{gname}/"
+print("10 OK")
+
+print("ALL SANDBOX TESTS PASSED")

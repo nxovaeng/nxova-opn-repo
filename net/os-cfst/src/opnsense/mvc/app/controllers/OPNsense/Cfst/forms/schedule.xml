@@ -1,0 +1,20 @@
+<form>
+    <field>
+        <id>cfst.schedule.sched_enabled</id>
+        <label>启用定时</label>
+        <type>checkbox</type>
+        <help>打开后「应用」会生成 /usr/local/etc/cron.d/cfst。</help>
+    </field>
+    <field>
+        <id>cfst.schedule.run_time_1</id>
+        <label>每天第一场</label>
+        <type>text</type>
+        <help>24 小时制 HH:MM，默认低峰 04:00。</help>
+    </field>
+    <field>
+        <id>cfst.schedule.run_time_2</id>
+        <label>每天第二场</label>
+        <type>text</type>
+        <help>24 小时制 HH:MM，默认晚高峰 20:15。</help>
+    </field>
+</form>

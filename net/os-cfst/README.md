@@ -10,8 +10,10 @@ OPNsense 插件，跑在盒子上。无守护进程、无 rc.d 服务：定时�
 可选多流）→ 防抖决策 → 需要时更新 Cloudflare DNS：
 
 1. **候选池**（`resolve_candidates.py`）：优选 CNAME 解析 +
-   VPS789 云端 24h 优选 API（按运营商定向）+ 官方网段步长抽样
-   兜底；离线种子做 API 不可达时的 fallback。
+   VPS789 云端 24h 优选 API（按运营商定向）+ 手填种子 IP +
+   官方网段步长抽样兜底；离线种子做 API 不可达时的 fallback。
+   四个来源的输入都在「探测」页可配（官方网段、优选 CNAME、
+   手填种子 IP，见下），结构本身不动。
 2. **TCPing**（`tcping.py`）：纯 Python asyncio，默认 6 协程，
    443 端口握手 RTT + 丢包率，延迟/丢包阈值过滤。
 3. **测速**（`speed_probe.py`）：curl `--resolve` 直连候选 IP，
@@ -39,19 +41,95 @@ OPNsense 插件，跑在盒子上。无守护进程、无 rc.d 服务：定时�
 叠加在内置表之上。官方抽样也不再采样 162.159 段；离线种子
 里原有的 4 个 162.159.* 地址在新版工具里已被清掉。
 
+## 多分组（模型 1.1.0）
+
+单目标不够用时配多个分组：每组一个地区（东京/新加坡/美西
+等），各组有自己的测速文件 URL、多个灰云 A 记录名、运营商
+线路。**候选池与延迟轮全组共享**（池子只建一次，永远取全网
+并集；延迟轮只跑一次，沿用按 IP 缓存）；每组测速前按组 isp
+过滤合格 IP（组 isp 为 all 则全过；否则只留无 tag、tag 含
+all、或 tag 含该组 isp 的 IP——tag 来自 VPS789 分类的
+AllAvg/CT/CU/CM，CNAME 与官方抽样、离线种子的 IP 无 tag，全组
+可用）。过滤后为空时该组记一条 `no_candidates` 历史行，不中断
+整轮。
+
+- 每组独立测速与决策：check_test_url（该组 URL）→ 取延迟最低
+  前 N 个（过滤后）+ 该组当前 IP 强制加入 → 单流/多流测速 →
+  `decide`。决策只跑一次，更新步骤对该组的每个记录名各做一次
+  get_records → patch 或 create（均为 proxied=false 的灰云 A
+  记录）。防抖/冷却/劣化逃生/多流否决逻辑不动。
+- 各组状态分开：`/var/db/cfst/groups/<组名>/current.json` 与
+  `previous.json`（组名只留字母数字 `_` `-`，最长 32 字符；空
+  则用组序号；重名加 `-序号` 后缀）。**升级后旧的顶层
+  `/var/db/cfst/current.json` 不再用**，首轮按组重建状态（非影
+  子模式下会从 Cloudflare 同步一次当前 IP）。
+- 未配任何分组时走 legacy 回退：用「通用」页里的默认测速 URL /
+  记录名 / 运营商合成一个 `default` 组，行为与单目标版完全一
+  致，老用户升级后不用改配置。
+- 历史每轮每组一行（新增 `group` 字段）；手动跑的轮询改为每
+  15 秒同时取历史与 `cfst status`（run.lock 探锁），有本轮新行
+  **且** status 报 not running 才算完成（最多 8 分钟），结果横
+  幅按组逐行展示。
+
+两处与原设计不同的地方（均已核对 core master 源码）：
+
+- 分组 tab 不是 base_form + 保存按钮，而是 UIBootgrid 表格 +
+  base_dialog 对话框（与 os-xray 节点表同一写法）——`base_form.volt`
+  对每个字段调 `form_input_tr`，而 `form_input_tr.volt` 没有
+  array 分支，ArrayField 在 base_form 里渲染不出来；标准做法
+  就是 grid + dialog。其它三个 tab 仍是 base_form + 各自保存按钮。
+- 16 组上限没写进模型：core 的 ArrayField 没有 MaximumItems
+  机制（`ArrayField.php` 与 `BaseField.php` 里都没有），模型里
+  加未知子元素有破坏模型加载的风险；上限改在
+  `SettingsController::addGroupAction()` 里数现有行数 enforcing，
+  满 16 组时返回 `最多 16 个分组`。
+
 ## 界面与配置
 
-- **服务 → Cfst → 优选 IP**：全部设置在一个表单（Cloudflare
-  Token/域名/测速 URL/记录名、运营商、探测与防抖参数、定时）。
+- **服务 → Cfst → 优选 IP**：4 个 tab——**通用**（启用、实际更
+  新 DNS、Token、域名、默认测速 URL/记录名/运营商、额外 CNAME）、
+  **分组**（grid 增删行，点行进对话框编辑；最多 16 组）、**探
+  测**（探测与防抖参数 + 候选池来源）、**定时**。每个 base_form
+  tab 有自己的保存按钮；分组 grid 的增删改直接走 item 接口
+  （OPNsense 标准 UIBootgrid + base_dialog，与 os-xray 节点表
+  同一写法——ArrayField 在 base_form 里渲染不出来，见下）。
 - **保存**写模型，**应用**重新生成 `/usr/local/etc/cfst/config.json`
-  与 cron 文件。**顺手测一轮**在后台跑一轮（约 3–5 分钟），
-  页面轮询历史等结果出来；**只测延迟**跑延迟轮。点完可以离开
+  与 cron 文件。**顺手测一轮**在后台跑一轮（分组越多越久），
+  页面轮询历史 + 状态等结果出来；**只测延迟**跑延迟轮。点完可以离开
   页面，结果会写进历史。运行日志在 `/var/db/cfst/run.log`。
-- **历史记录**：每轮一行，存在 `/var/db/cfst/history.jsonl`
- （ts、isp、candidates_tested、best_ip、best_latency、previous_ip、单流/多流
-  速度、changed、error）。状态在 `/var/db/cfst/current.json` /
-  `previous.json`，延迟缓存在 `latency_cache.json`（按 IP 存，
+- **历史记录**：每轮每组一行，存在 `/var/db/cfst/history.jsonl`
+ （ts、group、isp、candidates_tested、best_ip、best_latency、previous_ip、单流/多流
+  速度、changed、error）。状态在 `/var/db/cfst/groups/<组名>/current.json` /
+  `previous.json`（未分组的 legacy 组是 `groups/default/`），延迟缓存在 `latency_cache.json`（按 IP 存，
   60 分钟内只测新增/过期 IP，见下）。
+
+## 候选池来源可配与 .1 过滤（模型 1.1.0，探测 tab）
+
+内置的 net 段与优选 CNAME 原来写死在代码/文件里，现在都展示
+到界面上，来源结构（CNAME / VPS789 / 官方抽样）不动，只换输入：
+
+- **官方网段（official_ranges）**：Cloudflare 官方 IPv4 网段，
+  逗号分隔。既是候选 IP 的白名单（所有来源的 IP 都必须落在这
+  张表里），也是官方抽样段。默认值即原来的
+  `DEFAULT_CF_V4_RANGES`（15 个段）；改小可以缩小抽样范围
+  （如只留 `104.16.0.0/24` 就只从该段抽样）；清空则用内置默认。
+- **优选 CNAME（preferred_cnames）**：逗号分隔，默认值即自带
+  的 `cnames.txt` 内容（6 个域名）。改了这里就不再读那个文件；
+  老的 config.json 里没这个键时仍读文件回退一次，应用后即走配
+  置。
+- **手填种子 IP（extra_ips）**：逗号分隔，默认空。随机抽样抽不
+  到的 IP 可以直接填进来进池（第 4 个来源）。仍过官方段白名单
+  与商用排除，但**不过 .1 过滤**——手填的算明确要的。
+
+不要用 x.x.x.1 的地址（国内部分网络不可用/被 ban）：
+
+- 官方抽样每个 /24 取 `.2` 而不是 `.1`（`sample_official_networks`
+  的 offset 由 1 改 2）。
+- 候选池入口 `check_and_add` 直接跳过所有末段为 `.1` 的 IP
+  （CNAME、VPS789、官方抽样、离线种子都走这条；离线种子本身没
+  有 `.1`，不用动），stats 里记 `skipped_dot1`，跑轮日志里提一
+  句（如 `，.1 跳过 1 个`）。
+- 只有 `extra_ips` 手填种子绕过这条过滤。
 
 ## 定时机制（已在 cloudopn 验证）
 
@@ -90,15 +168,16 @@ already_running，不起新进程。
 
 ## 为什么手动跑是异步的（2026-11-28 cloudopn 实测）
 
-一轮要 3–5 分钟（tcping 约 200 候选 × 4 次、6 并发、3s 超时，
-再加 5 个 50MB 下载），而 configd 在约 120 秒就断开动作
+一轮要几分钟（tcping 约 200 候选 × 4 次、6 并发、3s 超时，
+再加每组 5 个 50MB 下载），而 configd 在约 120 秒就断开动作
 （`error in configd communication`），脚本虽然会脱离 configd
 继续跑完、历史照常落盘，UI 上却先看到报错。所以 configd 的
 [run]/[run-latency] 不再同步跑 `run_cfst.py`，而是调
 `run_async.py`：探锁 → 脱离会话起子进程（输出到
 `/var/db/cfst/run.log`）→ 立刻回 `{"result": "started"}`；
-页面每 15 秒轮询一次历史 API（最多 8 分钟），新行一出现就
-展示。cron 不走 configd，直接调 `run_cfst.py`，不受影响。
+页面每 15 秒轮询一次历史 API **与 `cfst status`（run.lock 探
+锁）**，有本轮新行且 status 报 not running 才展示（最多 8 分
+钟）。cron 不走 configd，直接调 `run_cfst.py`，不受影响。
 
 ## 延迟缓存：按 IP 复用（2026-11-28 cloudopn 实测）
 
@@ -123,8 +202,9 @@ latency_max/loss_max 再过滤一次）。旧格式（results 是 list）
 - 卸载插件：`pkg remove os-cfst`。cron 文件与 config.json 由
   `+POST_DEINSTALL.post` 删除；`/var/db/cfst/` 下的历史与状态
   保留备查，手动删。
-- 某次 DNS 更新想回滚：把记录名在 Cloudflare 控制台改回
-  `previous.json` 里的 IP，或等下一轮防抖决策自动切回。
+- 某次 DNS 更新想回滚：把记录名在 Cloudflare 控制台改回该组
+  `previous.json` 里的 IP（`/var/db/cfst/groups/<组名>/previous.json`，
+  未分组的 legacy 组是 `groups/default/`），或等下一轮防抖决策自动切回。
 
 ## 移植说明
 

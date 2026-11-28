@@ -75,11 +75,19 @@ def split_list(text):
 
 
 def load_cnames(cfg):
-    domains = []
-    cname_file = os.path.join(BASE, "cnames.txt")
-    if os.path.exists(cname_file):
-        with open(cname_file, "r", encoding="utf-8") as f:
-            domains = [l.strip() for l in f if l.strip() and not l.startswith("#")]
+    """Preferred CNAME domains: from the rendered config
+    (probe.preferred_cnames, default = the shipped cnames.txt
+    contents) plus probe.extra_cnames. The cnames.txt file is only
+    read when the config predates the setting (key missing
+    entirely, i.e. config.json rendered before the upgrade)."""
+    if "preferred_cnames" in cfg:
+        domains = split_list(cfg.get("preferred_cnames", ""))
+    else:
+        domains = []
+        cname_file = os.path.join(BASE, "cnames.txt")
+        if os.path.exists(cname_file):
+            with open(cname_file, "r", encoding="utf-8") as f:
+                domains = [l.strip() for l in f if l.strip() and not l.startswith("#")]
     for extra in split_list(cfg.get("extra_cnames", "")):
         if extra not in domains:
             domains.append(extra)
@@ -184,67 +192,199 @@ def current_ip(state_dir):
     return cf_update.load_json(os.path.join(state_dir, "current.json")).get("ip") or ""
 
 
+def append_history_row(row):
+    """Write one history row to the top-level history.jsonl.
+
+    NOT cf_update.append_history: decide(state_dir=<group dir>)
+    repoints cf_update's module-global STATE_DIR at the group dir,
+    so the shared append_history would land the row in the group's
+    history.jsonl instead of /var/db/cfst/history.jsonl.
+    """
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(HISTORY_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception as e:
+        log(f"历史写入失败 (忽略): {e}")
+
+
+def normalize_isp(isp):
+    isp = (isp or "all").strip().lower()
+    return isp if isp in ("all", "ct", "cu", "cm") else "all"
+
+
+def load_groups(cfg):
+    """Normalize cfg['groups'] (Jinja-rendered array) to a list of
+    group dicts {name, test_url, record_names[list], isp}.
+
+    The template renders a clean JSON array, but the loader also
+    tolerates the other shapes an OPNsense ArrayField can take in
+    rendered JSON: a single item as a plain dict, or {uuid: {...}}
+    wrappers (single dict or list of them). Empty/missing groups ->
+    one legacy 'default' group from general.test_url / record_name /
+    isp, so old configs work unchanged after upgrade.
+    """
+    raw = cfg.get("groups")
+    groups = []
+    if isinstance(raw, dict):
+        raw = [raw] if "name" in raw else list(raw.values())
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict) and "name" not in item and len(item) == 1:
+                item = next(iter(item.values()))
+            if not isinstance(item, dict):
+                continue
+            name = (item.get("name") or "").strip()
+            test_url = (item.get("test_url") or "").strip()
+            records = split_list(item.get("record_names", ""))
+            isp = normalize_isp(item.get("isp", "all"))
+            if not name and not test_url and not records:
+                continue
+            groups.append({"name": name, "test_url": test_url,
+                           "record_names": records, "isp": isp})
+    if groups:
+        return groups
+    return [{"name": "default",
+             "test_url": (cfg.get("test_url") or "").strip(),
+             "record_names": split_list(cfg.get("record_name", "")),
+             "isp": normalize_isp(cfg.get("isp", "all"))}]
+
+
+def filter_by_isp(rows, isp_tags, group_isp):
+    """Keep latency rows usable by a group: group isp 'all' passes
+    everything; otherwise keep untagged IPs, or IPs tagged 'all',
+    or IPs tagged with the group's isp. Untagged = CNAME / official
+    / offline-seed IPs (not in isp_tags), usable by every group."""
+    group_isp = normalize_isp(group_isp)
+    if group_isp == "all":
+        return list(rows)
+    out = []
+    for r in rows:
+        tags = (isp_tags or {}).get(r["ip"])
+        if not tags or "all" in tags or group_isp in tags:
+            out.append(r)
+    return out
+
+
+def sanitize_group_dir(name):
+    """State-dir name for a group: alphanumerics + _ -, max 32 chars."""
+    return "".join(c for c in (name or "") if c.isalnum() or c in "_-")[:32]
+
+
+def resolve_group_dirs(groups):
+    """Per-group state dirs under STATE_DIR/groups/<sanitized name>/.
+    Empty name -> group index; name collisions get a -<index>
+    suffix. Returns a list of dirs parallel to `groups`."""
+    used = set()
+    dirs = []
+    for idx, group in enumerate(groups):
+        base = sanitize_group_dir(group.get("name")) or str(idx)
+        cand = base
+        if cand in used:
+            cand = f"{base}-{idx}"
+        used.add(cand)
+        dirs.append(os.path.join(STATE_DIR, "groups", cand))
+    return dirs
+
+
 def run_round(cfg, mode, dry_run_flag):
-    """One round. Returns the summary dict (also appended to history)."""
+    """One round. Returns the summary dict (also appended to history).
+
+    The candidate pool and the latency round are shared by all
+    groups (built once, always with the full union, isp='all');
+    after that each group is processed in order: ISP filter ->
+    test-URL check -> speed probes -> decide, with its own state
+    dir and its own history row (field "group"). A group that
+    fails (no candidates, URL down, no speed) writes its own row
+    and the round continues with the next group.
+    """
     started = int(time.time())
-    prev_ip = current_ip(STATE_DIR)
-    # isp 来自模型 OptionField（正常恒为 all/ct/cu/cm）；空串或非法值归一为 all，
-    # 避免空值透传到 VPS789 提取分支。
-    isp = (cfg.get("isp") or "all").strip().lower()
-    if isp not in ("all", "ct", "cu", "cm"):
-        isp = "all"
+    groups = load_groups(cfg)
+    group_dirs = resolve_group_dirs(groups)
+    isp_tags = {}
     summary = {
         "result": "ok",
         "event": "",
         "ts": started,
-        "isp": isp,
+        "isp": groups[0]["isp"] if len(groups) == 1 else "all",
         "candidates_tested": 0,
         "best_ip": "",
         "best_latency": None,
         "speed_single": None,
         "speed_multi": None,
         "changed": False,
-        "previous_ip": prev_ip,
+        "previous_ip": "",
         "error": "",
+        "groups": [],
     }
-    hist = {
+    hist_base = {
         "ts": started,
         "mode": mode,
-        "isp": isp,
+        "group": "",
+        "isp": summary["isp"],
         "candidates_tested": 0,
         "candidates_total": 0,
         "best_ip": "",
-        "previous_ip": prev_ip,
+        "best_latency": None,
+        "previous_ip": "",
         "speed_single": None,
         "speed_multi": None,
         "changed": False,
         "error": "",
     }
 
+    def write_hist(row):
+        append_history_row(row)
+
     def finish(event, error=""):
+        """Pool-level failure: one round-level row (group '')."""
+        hist = dict(hist_base)
         hist["event"] = event
         hist["error"] = error
         summary["event"] = event
         summary["error"] = error
-        try:
-            cf_update.append_history(hist)
-        except Exception as e:
-            log(f"历史写入失败 (忽略): {e}")
+        write_hist(hist)
         return summary
 
-    test_url = (cfg.get("test_url") or "").strip()
-    record_name = (cfg.get("record_name") or "").strip()
+    def group_hist(group, group_dir):
+        row = dict(hist_base)
+        row["group"] = group["name"]
+        row["isp"] = group["isp"]
+        row["previous_ip"] = current_ip(group_dir)
+        return row
+
+    def group_summary(group, group_dir):
+        return {
+            "name": group["name"],
+            "isp": group["isp"],
+            "result": "ok",
+            "event": "",
+            "best_ip": "",
+            "best_latency": None,
+            "speed_single": None,
+            "speed_multi": None,
+            "changed": False,
+            "previous_ip": current_ip(group_dir),
+            "candidates_tested": 0,
+            "error": "",
+        }
 
     # --- 1. candidate pool (allowlist + commercial exclusion) ---
+    # Always the full union (isp='all'); each group filters it by
+    # its own isp afterwards (filter_by_isp).
     cnames = load_cnames(cfg)
     candidates, stats = resolve_candidates.build_candidates(
-        cnames=cnames, isp=isp,
+        cnames=cnames, isp="all",
+        cf_ranges=cfg.get("official_ranges", ""),
+        extra_ips=cfg.get("extra_ips", ""),
         official_step=32,
         exclude_cidrs=cfg.get("exclude_cidrs", ""),
         use_vps789=True, use_official=True, skip_commercial=True)
-    hist["candidates_total"] = len(candidates)
+    isp_tags = stats.get("isp_tags", {}) or {}
+    hist_base["candidates_total"] = len(candidates)
     log(f"候选池: {len(candidates)} 个 (CNAME {stats['cname']} / VPS789 {stats['vps789']} / "
-        f"官方抽样 {stats['official']}，商用段排除 {stats['excluded']} 个)")
+        f"种子 {stats['seed']} / 官方抽样 {stats['official']}，商用段排除 {stats['excluded']} 个"
+        f"{'，.1 跳过 ' + str(stats['skipped_dot1']) + ' 个' if stats.get('skipped_dot1') else ''})")
     if not candidates:
         summary["result"] = "error"
         return finish("no_candidates", "候选池为空 (CNAME 解析与 VPS789 API 均无结果)")
@@ -268,135 +408,214 @@ def run_round(cfg, mode, dry_run_flag):
     else:
         latency_results = cached
         log(f"复用延迟缓存 ({len(latency_results)} 个合格 IP, {cache_min} 分钟内，全部命中)")
-    hist["candidates_tested"] = len(latency_results)
+    hist_base["candidates_tested"] = len(latency_results)
     summary["candidates_tested"] = len(latency_results)
     if not latency_results:
         summary["result"] = "error"
         return finish("no_candidates", "延迟轮无合格 IP (全部超时或超阈值)")
 
-    best_lat = latency_results[0]
-    hist["best_ip"] = best_lat["ip"]
-    hist["best_latency"] = best_lat["latency"]
-    summary["best_ip"] = best_lat["ip"]
-    summary["best_latency"] = best_lat["latency"]
-
     if mode == "latency":
-        cf_update.set_config(_cf_env(cfg))
-        code, entry = cf_update.decide(
-            [{"ip": r["ip"], "loss": r["loss"], "latency": r["latency"], "speed": 0.0}
-             for r in latency_results],
-            mode="latency", state_dir=STATE_DIR, audit=False)
-        hist["event"] = "latency_round"
+        for idx, group in enumerate(groups):
+            gdir = group_dirs[idx]
+            gsum = group_summary(group, gdir)
+            summary["groups"].append(gsum)
+            rows = filter_by_isp(latency_results, isp_tags, group["isp"])
+            hist = group_hist(group, gdir)
+            hist["candidates_tested"] = len(rows)
+            gsum["candidates_tested"] = len(rows)
+            if not rows:
+                gsum["result"] = "error"
+                gsum["event"] = "no_candidates"
+                gsum["error"] = (f"分组 {group['name']} 按运营商 "
+                                 f"{group['isp']} 过滤后无合格 IP")
+                hist["event"] = "no_candidates"
+                hist["error"] = gsum["error"]
+                write_hist(hist)
+                continue
+            hist["best_ip"] = rows[0]["ip"]
+            hist["best_latency"] = rows[0]["latency"]
+            gsum["best_ip"] = rows[0]["ip"]
+            gsum["best_latency"] = rows[0]["latency"]
+            cf_update.set_config(_cf_env(cfg, group))
+            code, entry = cf_update.decide(
+                [{"ip": r["ip"], "loss": r["loss"], "latency": r["latency"], "speed": 0.0}
+                 for r in rows],
+                mode="latency", state_dir=gdir, audit=False)
+            hist["event"] = "latency_round"
+            gsum["event"] = "latency_round"
+            write_hist(hist)
         summary["event"] = "latency_round"
-        try:
-            cf_update.append_history(hist)
-        except Exception as e:
-            log(f"历史写入失败 (忽略): {e}")
+        summary["best_ip"] = latency_results[0]["ip"]
+        summary["best_latency"] = latency_results[0]["latency"]
+        summary["previous_ip"] = summary["groups"][0]["previous_ip"] if summary["groups"] else ""
         return summary
 
-    # --- 3. speedtest URL must be reachable ---
-    if not test_url:
-        summary["result"] = "error"
-        return finish("url_unreachable", "未配置测速文件 URL")
-    ok, err = check_test_url(test_url)
-    if not ok:
-        summary["result"] = "error"
-        return finish("url_unreachable", err)
-
-    # --- 4. single-stream speed probe (top N + current IP forced in) ---
-    parsed = urllib.parse.urlparse(test_url)
-    host = parsed.hostname
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    # --- full mode: per-group speed probe + decide ---
     max_time = cfg_float(cfg, "max_time", 10)
     download_count = cfg_int(cfg, "download_count", 5)
     file_size_mb = cfg_float(cfg, "file_size_mb", 50)
     streams = cfg_int(cfg, "speed_streams", 1)
 
-    selected = list(latency_results[:download_count])
-    cur = prev_ip
-    if cur and not any(c["ip"] == cur for c in selected):
-        cur_info = next((r for r in latency_results if r["ip"] == cur), None)
-        if cur_info is not None:
-            selected.append(dict(cur_info))
-        else:
-            selected.append({"ip": cur, "loss": 0.0, "latency": 0.0,
-                             "sent": 0, "recv": 0})
-    rows = []
-    for c in selected:
-        r = speed_probe.probe_one(c["ip"], test_url, host, port,
-                                  max_time, connect_timeout)
-        tag = " [当前在用]" if c["ip"] == cur else ""
-        if r["speed"] > 0:
-            done = "下完" if r["size"] >= file_size_mb * 1048576 * 0.98 else "限时截断"
-            log(f"  {c['ip']}: {r['time']:.2f}s, {r['size']/1048576:.1f}MB, "
-                f"{r['speed']:.2f}MB/s ({done}){tag}")
-        else:
-            log(f"  {c['ip']}: 测速失败 ({r['err'] or 'code=' + str(r['code'])}){tag}")
-        rows.append({"ip": c["ip"], "loss": c["loss"], "latency": c["latency"],
-                     "speed": r["speed"]})
-    rows.sort(key=lambda x: x["speed"], reverse=True)
-    best = rows[0] if rows else None
-    if not best or best["speed"] <= 0:
+    for idx, group in enumerate(groups):
+        gdir = group_dirs[idx]
+        gsum = group_summary(group, gdir)
+        summary["groups"].append(gsum)
+        hist = group_hist(group, gdir)
+        rows_f = filter_by_isp(latency_results, isp_tags, group["isp"])
+        hist["candidates_tested"] = len(rows_f)
+        gsum["candidates_tested"] = len(rows_f)
+        if not rows_f:
+            gsum["result"] = "error"
+            gsum["event"] = "no_candidates"
+            gsum["error"] = (f"分组 {group['name']} 按运营商 "
+                             f"{group['isp']} 过滤后无合格 IP")
+            hist["event"] = "no_candidates"
+            hist["error"] = gsum["error"]
+            write_hist(hist)
+            continue
+
+        # --- 3. speedtest URL must be reachable ---
+        test_url = group["test_url"]
+        if not test_url:
+            gsum["result"] = "error"
+            gsum["event"] = "url_unreachable"
+            gsum["error"] = f"分组 {group['name']} 未配置测速文件 URL"
+            hist["event"] = "url_unreachable"
+            hist["error"] = gsum["error"]
+            write_hist(hist)
+            continue
+        ok, err = check_test_url(test_url)
+        if not ok:
+            gsum["result"] = "error"
+            gsum["event"] = "url_unreachable"
+            gsum["error"] = f"分组 {group['name']}: {err}"
+            hist["event"] = "url_unreachable"
+            hist["error"] = gsum["error"]
+            write_hist(hist)
+            continue
+
+        # --- 4. single-stream speed probe (top N + current IP forced in) ---
+        parsed = urllib.parse.urlparse(test_url)
+        host = parsed.hostname
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+        selected = list(rows_f[:download_count])
+        cur = current_ip(gdir)
+        if cur and not any(c["ip"] == cur for c in selected):
+            cur_info = next((r for r in rows_f if r["ip"] == cur), None)
+            if cur_info is not None:
+                selected.append(dict(cur_info))
+            else:
+                selected.append({"ip": cur, "loss": 0.0, "latency": 0.0,
+                                 "sent": 0, "recv": 0})
+        rows = []
+        for c in selected:
+            r = speed_probe.probe_one(c["ip"], test_url, host, port,
+                                      max_time, connect_timeout)
+            tag = " [当前在用]" if c["ip"] == cur else ""
+            if r["speed"] > 0:
+                done = "下完" if r["size"] >= file_size_mb * 1048576 * 0.98 else "限时截断"
+                log(f"  [{group['name']}] {c['ip']}: {r['time']:.2f}s, {r['size']/1048576:.1f}MB, "
+                    f"{r['speed']:.2f}MB/s ({done}){tag}")
+            else:
+                log(f"  [{group['name']}] {c['ip']}: 测速失败 ({r['err'] or 'code=' + str(r['code'])}){tag}")
+            rows.append({"ip": c["ip"], "loss": c["loss"], "latency": c["latency"],
+                         "speed": r["speed"]})
+        rows.sort(key=lambda x: x["speed"], reverse=True)
+        best = rows[0] if rows else None
+        if not best or best["speed"] <= 0:
+            gsum["result"] = "error"
+            gsum["event"] = "best_speed_zero"
+            gsum["error"] = f"分组 {group['name']} 测速轮无有效速度 (请排查测速 URL 或源站)"
+            hist["event"] = "best_speed_zero"
+            hist["error"] = gsum["error"]
+            write_hist(hist)
+            continue
+
+        # --- 5. multi-stream probe (best + current only, bounds traffic) ---
+        best_multi = None
+        cur_multi = None
+        if streams > 1:
+            targets = [best["ip"]]
+            if cur and cur != best["ip"]:
+                targets.append(cur)
+            for tip in targets:
+                m = speed_probe.probe_multi(tip, test_url, host, port,
+                                            max_time, connect_timeout, streams)
+                log(f"  [{group['name']}] {tip}: 多流 x{streams} = {m['speed']:.2f} MB/s "
+                    f"({', '.join(f'{s:.2f}' for s in m['streams'])} MB/s 各流)")
+                if tip == best["ip"]:
+                    best_multi = m["speed"]
+                if tip == cur:
+                    cur_multi = m["speed"]
+            for row in rows:
+                if row["ip"] == best["ip"]:
+                    row["speed_multi"] = best_multi
+                if cur and row["ip"] == cur:
+                    row["speed_multi"] = cur_multi
+
+        gsum["best_ip"] = best["ip"]
+        gsum["best_latency"] = best["latency"]
+        gsum["speed_single"] = round(best["speed"], 2)
+        gsum["speed_multi"] = (round(best_multi, 2) if best_multi is not None else None)
+        hist["best_ip"] = best["ip"]
+        hist["best_latency"] = best["latency"]
+        hist["speed_single"] = round(best["speed"], 2)
+        hist["speed_multi"] = (round(best_multi, 2) if best_multi is not None else None)
+
+        # --- 6. decide + optional DNS update ---
+        cf_update.set_config(_cf_env(cfg, group))
+        dry = True if dry_run_flag else None  # None: follow UPDATE_ENABLED
+        try:
+            code, entry = cf_update.decide(rows, mode="speed", dry_run=dry,
+                                           state_dir=gdir, audit=False,
+                                           record_names=group["record_names"])
+        except Exception as e:
+            gsum["result"] = "error"
+            gsum["event"] = "decide_error"
+            gsum["error"] = f"分组 {group['name']} 决策/DNS 更新失败: {e}"
+            hist["event"] = "decide_error"
+            hist["error"] = gsum["error"]
+            write_hist(hist)
+            continue
+
+        changed = entry.get("event") == "updated"
+        gsum["changed"] = changed
+        gsum["event"] = entry.get("event", "")
+        hist["changed"] = changed
+        hist["event"] = entry.get("event", "")
+        hist["current_speed"] = next(
+            (r["speed"] for r in rows if r["ip"] == cur), None)
+        write_hist(hist)
+
+    failed = [g for g in summary["groups"] if g["result"] == "error"]
+    if summary["groups"] and len(failed) == len(summary["groups"]):
         summary["result"] = "error"
-        return finish("best_speed_zero", "测速轮无有效速度 (请排查测速 URL 或源站)")
-
-    # --- 5. multi-stream probe (best + current only, bounds traffic) ---
-    best_multi = None
-    cur_multi = None
-    if streams > 1:
-        targets = [best["ip"]]
-        if cur and cur != best["ip"]:
-            targets.append(cur)
-        for tip in targets:
-            m = speed_probe.probe_multi(tip, test_url, host, port,
-                                        max_time, connect_timeout, streams)
-            log(f"  {tip}: 多流 x{streams} = {m['speed']:.2f} MB/s "
-                f"({', '.join(f'{s:.2f}' for s in m['streams'])} MB/s 各流)")
-            if tip == best["ip"]:
-                best_multi = m["speed"]
-            if tip == cur:
-                cur_multi = m["speed"]
-        for row in rows:
-            if row["ip"] == best["ip"]:
-                row["speed_multi"] = best_multi
-            if cur and row["ip"] == cur:
-                row["speed_multi"] = cur_multi
-
-    summary["best_ip"] = best["ip"]
-    summary["best_latency"] = best["latency"]
-    summary["speed_single"] = round(best["speed"], 2)
-    summary["speed_multi"] = (round(best_multi, 2) if best_multi is not None else None)
-    hist["best_ip"] = best["ip"]
-    hist["best_latency"] = best["latency"]
-    hist["speed_single"] = round(best["speed"], 2)
-    hist["speed_multi"] = (round(best_multi, 2) if best_multi is not None else None)
-
-    # --- 6. decide + optional DNS update ---
-    cf_update.set_config(_cf_env(cfg))
-    dry = True if dry_run_flag else None  # None: follow UPDATE_ENABLED
-    try:
-        code, entry = cf_update.decide(rows, mode="speed", dry_run=dry,
-                                       state_dir=STATE_DIR, audit=False)
-    except Exception as e:
-        summary["result"] = "error"
-        return finish("decide_error", f"决策/DNS 更新失败: {e}")
-
-    changed = entry.get("event") == "updated"
-    summary["changed"] = changed
-    summary["event"] = entry.get("event", "")
-    hist["changed"] = changed
-    hist["current_speed"] = next(
-        (r["speed"] for r in rows if r["ip"] == cur), None)
-    return finish(entry.get("event", ""))
+    summary["changed"] = any(g["changed"] for g in summary["groups"])
+    first_ok = next((g for g in summary["groups"] if g["best_ip"]), None)
+    if first_ok:
+        summary["best_ip"] = first_ok["best_ip"]
+        summary["best_latency"] = first_ok["best_latency"]
+        summary["speed_single"] = first_ok["speed_single"]
+        summary["speed_multi"] = first_ok["speed_multi"]
+        summary["event"] = first_ok["event"]
+    if summary["groups"]:
+        summary["previous_ip"] = summary["groups"][0]["previous_ip"]
+    return summary
 
 
-def _cf_env(cfg):
-    """Map the rendered config.json to the CF_* names cf_update expects."""
+def _cf_env(cfg, group=None):
+    """Map the rendered config.json to the CF_* names cf_update expects.
+    CF_RECORD_NAME is the group's first record name (the primary for
+    the current-IP sync); the full list goes to decide() directly."""
+    record_name = (cfg.get("record_name", "") or "").strip()
+    if group is not None and group.get("record_names"):
+        record_name = group["record_names"][0]
     return {
         "CF_API_TOKEN": cfg.get("cf_api_token", ""),
         "CF_ZONE_NAME": cfg.get("cf_zone_name", ""),
         "CF_ZONE_ID": cfg.get("cf_zone_id", ""),
-        "CF_RECORD_NAME": cfg.get("record_name", ""),
+        "CF_RECORD_NAME": record_name,
         "CF_RECORD_TTL": "1",
         "UPDATE_ENABLED": "true" if cfg.get("update_enabled") else "false",
         "MIN_IMPROVE_RATIO": str(cfg.get("min_improve_ratio", 0.20)),
@@ -457,8 +676,9 @@ def main():
         # Last-resort guard: never crash, never leave configd hanging.
         # Record the failure in history so the UI shows it.
         try:
-            cf_update.append_history({
+            append_history_row({
                 "ts": int(time.time()), "mode": args.mode, "event": "error",
+                "group": "",
                 "isp": cfg.get("isp", "all"), "candidates_tested": 0,
                 "best_ip": "", "previous_ip": current_ip(STATE_DIR),
                 "speed_single": None, "speed_multi": None,

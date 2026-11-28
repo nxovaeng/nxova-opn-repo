@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-多源候选池智能构建工具 (优选 CNAME + VPS789 云端分网优选 API + 官方段低密度抽样):
+多源候选池智能构建工具 (优选 CNAME + VPS789 云端分网优选 API + 手填种子 IP + 官方段低密度抽样):
 1. 优选 CNAME 精准收录:
    - 自动解析 cnames.txt 中的精选域名 (如 saas.sin.fan、cloudflare.182682.xyz 等);
    - 支持多公共 DNS 交叉查询 (阿里/腾讯/114/Google/Cloudflare), 捕获优质 Anycast IP;
@@ -9,7 +9,12 @@
    - 支持根据本地宽带运营商 (--isp ct/cu/cm/all) 精准筛选最优线路 IP;
 3. 官方 IP 段抽样兜底:
    - 结合官方网段抽样 (默认 step=32, 约 192 个代表 IP), 形成三维立体候选池;
-4. 严格安全合规:
+4. 手填种子 IP:
+   - 界面 extra_ips 直接进池 (仍过白名单与商用排除, 但不过 .1 过滤);
+5. .1 过滤:
+   - x.x.x.1 在国内部分网络不可用/被 ban, 候选池一律跳过 (手填种子除外);
+   官方抽样每个 /24 取 .2 而不是 .1;
+6. 严格安全合规:
    - 对外部引入的所有 IP 进行 Cloudflare 官方网段合法性校验, 彻底杜绝恶意伪造或劫持风险.
 """
 import argparse
@@ -141,7 +146,11 @@ def resolve_domain(domain):
 def fetch_vps789_ips(target_isp="all", timeout=4.0):
     """
     请求 VPS789 API 并结构化解析:
-    支持按运营商类别提取 (CT=电信, CU=联通, CM=移动, all=全网)
+    支持按运营商类别提取 (CT=电信, CU=联通, CM=移动, all=全网).
+    返回 (api_url, selected_ips, detail, tags): tags 把每个 IP 映到
+    它来源的运营商 tag 集合, AllAvg -> "all"、CT -> "ct"、CU -> "cu"、
+    CM -> "cm"; 一个 IP 在多个分类里出现时 tag 取并集。调用方用
+    tags 按组过滤共享池 (见 run_cfst.filter_by_isp)。
     """
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)",
@@ -166,6 +175,14 @@ def fetch_vps789_ips(target_isp="all", timeout=4.0):
                         items = data.get(key, [])
                         if isinstance(items, list):
                             categorized[key] = items
+
+                    # 每个 IP 的运营商 tag (并集): AllAvg -> all, CT -> ct ...
+                    tags = {}
+                    for key, tag in (("AllAvg", "all"), ("CT", "ct"),
+                                     ("CU", "cu"), ("CM", "cm")):
+                        for item in categorized.get(key, []):
+                            if isinstance(item, dict) and "ip" in item:
+                                tags.setdefault(item["ip"], set()).add(tag)
 
                     # 收集目标 IP
                     selected_ips = []
@@ -195,15 +212,18 @@ def fetch_vps789_ips(target_isp="all", timeout=4.0):
                             selected_ips.append(item["ip"])
 
                     if selected_ips:
-                        return api_url, list(set(selected_ips)), " / ".join(detail_msgs)
+                        return api_url, list(set(selected_ips)), " / ".join(detail_msgs), tags
         except Exception:
             continue
 
-    return None, [], ""
+    return None, [], "", {}
 
 
-def sample_official_networks(nets, step=32, offset=1):
-    """对官方网段按步长低密度抽样 (step=32 约 192 个代表 IP)"""
+def sample_official_networks(nets, step=32, offset=2):
+    """对官方网段按步长低密度抽样 (step=32 约 192 个代表 IP)。
+
+    offset=2: 每个 /24 取 .2 地址，不取 .1（国内部分网络对
+    x.x.x.1 有 ban/不可用，见 check_and_add 的 .1 过滤）。"""
     sampled = []
     for net in nets:
         if net.prefixlen <= 24:
@@ -254,19 +274,44 @@ def build_exclude_nets(extra_cidrs="", skip_commercial=True):
 
 def build_candidates(cnames=None, isp="all", official_step=32,
                      exclude_cidrs=None, use_vps789=True, use_official=True,
-                     skip_commercial=True):
+                     skip_commercial=True, cf_ranges=None, extra_ips=None):
     """Build the merged candidate pool (library entry for run_cfst.py).
 
     Sources: CNAME domains, VPS789 API (ISP-directed, offline seeds on
-    failure), official-range step sampling. Every IP must pass the
-    Cloudflare official-range allowlist AND must not match any
-    exclusion CIDR (built-in DEFAULT_COMMERCIAL_V4_RANGES plus the
-    caller's extra CIDRs). The built-in list starts with
-    162.159.0.0/16 (Enterprise / Baidu / Pages; a normal domain on
-    it answers HTTP 403 / Error 1034) and the 198.41.128-130/24 DNS
-    infrastructure ranges. Returns (sorted_ip_list, stats_dict).
+    failure), hand-filled seed IPs (extra_ips), official-range step
+    sampling. Every IP must pass the Cloudflare official-range
+    allowlist AND must not match any exclusion CIDR (built-in
+    DEFAULT_COMMERCIAL_V4_RANGES plus the caller's extra CIDRs).
+    The built-in list starts with 162.159.0.0/16 (Enterprise / Baidu
+    / Pages; a normal domain on it answers HTTP 403 / Error 1034)
+    and the 198.41.128-130/24 DNS infrastructure ranges.
+    cf_ranges (comma-separated string or list of CIDRs) overrides
+    the allowlist + sampling ranges; empty/None means
+    DEFAULT_CF_V4_RANGES. extra_ips (comma-separated string or list
+    of IPs) is a 4th source straight into the pool; it still passes
+    the allowlist + exclusion checks but skips the .1 filter (a
+    hand-filled IP is explicitly wanted). Returns
+    (sorted_ip_list, stats_dict); stats gains "isp_tags" {ip: [tag,
+    ...]} for VPS789 API IPs that passed the checks (CNAME /
+    official / offline-seed IPs are absent = usable by every group),
+    "seed" (extra_ips count) and "skipped_dot1" (IPs dropped by the
+    .1 filter).
     """
-    nets = [ipaddress.ip_network(r) for r in DEFAULT_CF_V4_RANGES]
+    if cf_ranges:
+        if isinstance(cf_ranges, str):
+            range_strs = [p.strip() for p in cf_ranges.split(",") if p.strip()]
+        else:
+            range_strs = [str(r).strip() for r in cf_ranges if str(r).strip()]
+    else:
+        range_strs = list(DEFAULT_CF_V4_RANGES)
+    nets = []
+    for r in range_strs:
+        try:
+            nets.append(ipaddress.ip_network(r))
+        except ValueError:
+            print(f"警告: 无法解析官方网段: {r}", file=sys.stderr)
+    if not nets:
+        nets = [ipaddress.ip_network(r) for r in DEFAULT_CF_V4_RANGES]
     exclude_nets = build_exclude_nets(exclude_cidrs or "", skip_commercial)
 
     def is_cf_ip(addr):
@@ -277,11 +322,19 @@ def build_candidates(cnames=None, isp="all", official_step=32,
 
     cname_candidates = set()
     vps789_candidates = set()
+    seed_candidates = set()
     official_candidates = set()
+    isp_tags = {}
     rejected_non_cf = []
     skipped_commercial = []
+    skipped_dot1 = []
 
-    def check_and_add(ip_str, target_set, source_name):
+    def check_and_add(ip_str, target_set, source_name, allow_dot1=False):
+        # .1 过滤: x.x.x.1 在国内部分网络不可用/被 ban, 一律跳过;
+        # 只有手填种子 (allow_dot1=True) 绕过, 算用户明确要的。
+        if not allow_dot1 and ip_str.endswith(".1"):
+            skipped_dot1.append((source_name, ip_str))
+            return False
         try:
             addr = ipaddress.ip_address(ip_str)
         except ValueError:
@@ -300,34 +353,55 @@ def build_candidates(cnames=None, isp="all", official_step=32,
         for ip in resolve_domain(domain):
             check_and_add(ip, cname_candidates, f"CNAME:{domain}")
 
-    # 2. VPS789 API (ISP-directed), offline seeds on failure
+    # 2. VPS789 API (ISP-directed), offline seeds on failure.
+    # The pool is always built with the full union (callers filter
+    # per group afterwards); only IPs that pass the allowlist keep
+    # their tags. CNAME / official / offline-seed IPs get no tag
+    # (absent from isp_tags = usable by every group).
     if use_vps789:
-        used_url, raw_ips, detail = fetch_vps789_ips(target_isp=isp, timeout=3.5)
+        used_url, raw_ips, detail, vps789_tags = fetch_vps789_ips(target_isp=isp, timeout=3.5)
         if raw_ips:
             for ip in raw_ips:
-                check_and_add(ip, vps789_candidates, "VPS789_API")
+                if check_and_add(ip, vps789_candidates, "VPS789_API"):
+                    tags = vps789_tags.get(ip)
+                    if tags:
+                        isp_tags[ip] = sorted(tags)
         else:
             for ip in OFFLINE_SEED_IPS:
                 check_and_add(ip, vps789_candidates, "OFFLINE_SEED")
 
-    # 3. Official-range step sampling (bottom coverage; skipped for
+    # 3. Hand-filled seed IPs (bypass the .1 filter: explicitly wanted)
+    if isinstance(extra_ips, str):
+        extra_ip_list = [p.strip() for p in extra_ips.split(",") if p.strip()]
+    else:
+        extra_ip_list = [str(ip).strip() for ip in (extra_ips or []) if str(ip).strip()]
+    for ip in extra_ip_list:
+        check_and_add(ip, seed_candidates, "EXTRA_IP", allow_dot1=True)
+
+    # 4. Official-range step sampling (bottom coverage; skipped for
     #    --cname-only when the other sources already produced IPs)
     if use_official:
         step = max(1, official_step)
-        sampled = sample_official_networks(nets, step=step, offset=1)
+        sampled = sample_official_networks(nets, step=step, offset=2)
         for ip in sampled:
             check_and_add(ip, official_candidates, "OFFICIAL_SAMPLE")
 
-    all_candidates = cname_candidates | vps789_candidates | official_candidates
+    all_candidates = cname_candidates | vps789_candidates | seed_candidates | official_candidates
     sorted_ips = sorted(all_candidates, key=lambda x: [int(p) for p in x.split(".")])
     stats = {
         "cname": len(cname_candidates),
         "vps789": len(vps789_candidates),
+        "seed": len(seed_candidates),
         "official": len(official_candidates),
         "total": len(sorted_ips),
         "rejected_non_cf": len(rejected_non_cf),
         "excluded": len(skipped_commercial),
         "excluded_ips": sorted({ip for _, ip in skipped_commercial}),
+        "skipped_dot1": len(skipped_dot1),
+        # {ip: [tag, ...]} for VPS789 API IPs that passed the checks;
+        # absent = no tag (CNAME / official / offline seeds), usable
+        # by every group. JSON-serializable (sorted lists).
+        "isp_tags": isp_tags,
     }
     return sorted_ips, stats
 
@@ -390,7 +464,9 @@ def main():
     print(f"候选池构建完毕! 已写出: {args.out}")
     print(f"  - 优选 CNAME 节点 (如 saas.sin.fan): {stats['cname']} 个")
     print(f"  - VPS789 三网优选节点 (含分网优化):   {stats['vps789']} 个")
+    print(f"  - 手填种子 IP 节点:                  {stats['seed']} 个")
     print(f"  - 官方网段兜底抽样节点:             {stats['official']} 个")
+    print(f"  - .1 结尾跳过:                      {stats['skipped_dot1']} 个")
     print(f"  - 合并去重后总候选数:               {stats['total']} 个有效 IP (已 100% 净化商用 403 段)")
     print("==================================================")
     return 0

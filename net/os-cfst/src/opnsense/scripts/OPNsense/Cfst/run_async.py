@@ -39,11 +39,34 @@ def out(obj):
     return 0
 
 
+def is_running():
+    """Non-blocking flock probe on the run lock: True while a round
+    holds it. The lock file not existing means no round ever ran
+    (or it was cleaned up), so not running."""
+    if not os.path.exists(LOCK_PATH):
+        return False
+    fd = os.open(LOCK_PATH, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+    return False
+
+
 def main():
     ap = argparse.ArgumentParser(description="os-cfst: start one round in background")
     ap.add_argument("--mode", choices=["full", "latency"], default="full",
                     help="full=完整轮, latency=只测延迟")
+    ap.add_argument("--status", action="store_true",
+                    help="只报本轮是否在跑 (探 run.lock), 不起新进程")
     args = ap.parse_args()
+
+    if args.status:
+        return out({"running": is_running()})
 
     os.makedirs(STATE_DIR, exist_ok=True)
     lock_fd = os.open(LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)

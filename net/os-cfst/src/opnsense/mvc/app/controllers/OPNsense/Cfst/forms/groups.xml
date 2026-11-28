@@ -1,0 +1,26 @@
+<form>
+    <field>
+        <id>group.name</id>
+        <label>分组名（地区）</label>
+        <type>text</type>
+        <help>分组名即地区名，如 tokyo / singapore / uswest。同一轮里各组分别测速、分别更新自己的记录。组名只留字母数字 _ -，最长 32 字符，作各组状态目录名（/var/db/cfst/groups/&lt;组名&gt;/）。</help>
+    </field>
+    <field>
+        <id>group.test_url</id>
+        <label>测速文件 URL</label>
+        <type>text</type>
+        <help>该分组的测速文件 URL，自己填，如 https://jp-speed.example.com/speedtest/50mb.bin。不调 apiserver 开关。</help>
+    </field>
+    <field>
+        <id>group.record_names</id>
+        <label>要更新的记录名（多个逗号分隔）</label>
+        <type>text</type>
+        <help>该分组要更新的灰云 A 记录名，多个用逗号分隔，如 best-jp.example.com, best-jp2.example.com。都会被写成同一最优 IP，proxied=false。</help>
+    </field>
+    <field>
+        <id>group.isp</id>
+        <label>运营商线路</label>
+        <type>dropdown</type>
+        <help>该分组的运营商线路，用于在共享 IP 池里筛选候选。选全部则不过滤。</help>
+    </field>
+</form>

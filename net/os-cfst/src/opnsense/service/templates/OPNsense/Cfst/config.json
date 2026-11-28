@@ -2,6 +2,29 @@
 {% set _g = _m.general|default({}) %}
 {% set _p = _m.probe|default({}) %}
 {% set _s = _m.schedule|default({}) %}
+{# groups: ArrayField renders as a list of item dicts, but tolerate
+   the other shapes (single item as a plain dict, or {uuid: {...}}
+   wrappers) so the runner always sees a clean array. Empty groups
+   -> [] and the runner falls back to the legacy default group.
+   Use .get() chains (not dotted access + default) so the template
+   also renders under StrictUndefined when the key is missing. #}
+{% set _raw_groups = _m.get('groups', {}).get('group', []) %}
+{% set _ns = namespace(items=[]) %}
+{% if _raw_groups is mapping %}
+  {% if 'name' in _raw_groups %}
+    {% set _ns.items = [_raw_groups] %}
+  {% else %}
+    {% for _v in _raw_groups.values() %}{% set _ns.items = _ns.items + [_v] %}{% endfor %}
+  {% endif %}
+{% elif _raw_groups is iterable and _raw_groups is not string %}
+  {% for _it in _raw_groups %}
+    {% if _it is mapping and 'name' not in _it and (_it|length) == 1 %}
+      {% set _ns.items = _ns.items + [_it.values()|first] %}
+    {% else %}
+      {% set _ns.items = _ns.items + [_it] %}
+    {% endif %}
+  {% endfor %}
+{% endif %}
 {
   "enabled": {{ 'true' if _g.enabled|default('0') == '1' else 'false' }},
   "update_enabled": {{ 'true' if _g.update_enabled|default('0') == '1' else 'false' }},
@@ -25,7 +48,20 @@
   "latency_cache_minutes": {{ (_p.latency_cache_minutes|default('60') or '60')|int }},
   "speed_streams": {{ (_p.speed_streams|default('1') or '1')|int }},
   "exclude_cidrs": {{ _p.exclude_cidrs|default('')|tojson }},
+  "official_ranges": {{ _p.official_ranges|default('')|tojson }},
+  "preferred_cnames": {{ _p.preferred_cnames|default('')|tojson }},
+  "extra_ips": {{ _p.extra_ips|default('')|tojson }},
   "sched_enabled": {{ 'true' if _s.sched_enabled|default('0') == '1' else 'false' }},
   "run_time_1": {{ _s.run_time_1|default('04:00')|tojson }},
-  "run_time_2": {{ _s.run_time_2|default('20:15')|tojson }}
+  "run_time_2": {{ _s.run_time_2|default('20:15')|tojson }},
+  "groups": [
+{% for _g in _ns.items %}
+    {
+      "name": {{ _g.name|default('')|tojson }},
+      "test_url": {{ _g.test_url|default('')|tojson }},
+      "record_names": {{ _g.record_names|default('')|tojson }},
+      "isp": {{ _g.isp|default('all')|tojson }}
+    }{{ "," if not loop.last }}
+{% endfor %}
+  ]
 }

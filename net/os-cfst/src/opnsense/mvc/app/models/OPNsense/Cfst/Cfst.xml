@@ -1,6 +1,6 @@
 <model>
     <mount>//OPNsense/cfst</mount>
-    <version>1.0.0</version>
+    <version>1.1.0</version>
     <description>Cloudflare preferred-IP prober (cron-driven, no daemon)</description>
     <items>
         <general>
@@ -108,6 +108,17 @@
             <exclude_cidrs type="TextField">
                 <help>额外排除网段，逗号分隔的 CIDR，留空表示只排除下面内置的商用段。内置默认排除（始终生效，不可关闭）：162.159.0.0/16（Enterprise / 百度云加速 / Pages 专用段，普通域名会报 HTTP 403 / Error 1034）、198.41.128.0/24、198.41.129.0/24、198.41.130.0/24（1.1.1.1 / 1.0.0.1 / DoH 等 DNS 基础设施）。候选 IP 先过 Cloudflare 官方网段白名单（已拆分为 162.158.0.0/16，不含 162.159 段），再过这张排除表。</help>
             </exclude_cidrs>
+            <official_ranges type="TextField">
+                <default>173.245.48.0/20,103.21.244.0/22,103.22.200.0/22,103.31.4.0/22,141.101.64.0/18,108.162.192.0/18,190.93.240.0/20,188.114.96.0/20,197.234.240.0/22,198.41.128.0/17,162.158.0.0/16,104.16.0.0/13,104.24.0.0/14,172.64.0.0/13,131.0.72.0/22</default>
+                <help>Cloudflare 官方 IPv4 网段，逗号分隔。既是候选 IP 的白名单（所有来源的 IP 都必须落在这张表里），也是官方抽样段。改小可以缩小抽样范围；清空则用内置默认值（上面 15 个段）。注意 162.158.0.0/16 已拆分，不含 162.159 段。</help>
+            </official_ranges>
+            <preferred_cnames type="TextField">
+                <default>saas.sin.fan,cloudflare.182682.xyz,cf.090227.xyz,cf.anycast.eu.org,bestcf.onecf.eu.org,speed.cloudflare.com</default>
+                <help>优选 CNAME 域名，逗号分隔。解析出的 A 记录进候选池（仍过官方段白名单与商用排除）。默认值即自带的 cnames.txt 内容；改了这里就不再读那个文件。</help>
+            </preferred_cnames>
+            <extra_ips type="TextField">
+                <help>手填的种子 IP，逗号分隔。随机抽样抽不到的 IP 可以直接填进来进池（仍过官方段白名单与商用排除，但不过 .1 过滤——手填的算明确要的）。</help>
+            </extra_ips>
         </probe>
         <schedule>
             <sched_enabled type="BooleanField">
@@ -126,5 +137,32 @@
                 <help>每天第二场运行时间（24 小时制 HH:MM），默认晚高峰 20:15。</help>
             </run_time_2>
         </schedule>
+        <groups>
+            <group type="ArrayField">
+                <name type="TextField">
+                    <Required>Y</Required>
+                    <help>分组名即地区名，如 tokyo / singapore / uswest。同一轮里各组分别测速、分别更新自己的记录。</help>
+                </name>
+                <test_url type="TextField">
+                    <Required>Y</Required>
+                    <help>该分组的测速文件 URL，自己填，如 https://jp-speed.example.com/speedtest/50mb.bin。不调 apiserver 开关。</help>
+                </test_url>
+                <record_names type="TextField">
+                    <Required>Y</Required>
+                    <help>该分组要更新的灰云 A 记录名，多个用逗号分隔，如 best-jp.example.com, best-jp2.example.com。都会被写成同一最优 IP，proxied=false。</help>
+                </record_names>
+                <isp type="OptionField">
+                    <default>all</default>
+                    <Required>Y</Required>
+                    <OptionValues>
+                        <all>全部（全网综合）</all>
+                        <ct>电信</ct>
+                        <cu>联通</cu>
+                        <cm>移动</cm>
+                    </OptionValues>
+                    <help>该分组的运营商线路，用于在共享 IP 池里筛选候选。选 all 则不过滤。</help>
+                </isp>
+            </group>
+        </groups>
     </items>
 </model>

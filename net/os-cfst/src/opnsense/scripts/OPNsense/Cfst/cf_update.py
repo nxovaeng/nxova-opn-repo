@@ -221,7 +221,7 @@ def create_record(zone_id, name, ip):
 
 
 def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
-             audit=True):
+             audit=True, record_names=None):
     """Decision engine (library entry).
 
     rows: list of {ip, loss, latency, speed[, speed_multi]}.
@@ -231,6 +231,11 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
     With audit=False the caller owns the history line (run_cfst.py
     appends one enriched line per run instead).
     dry_run=None means: follow UPDATE_ENABLED (false = dry run).
+    record_names=None means: the single legacy record from
+    CF_RECORD_NAME. When a list is given, the decision runs once and
+    the update step applies it to every name (all proxied=false
+    grey-cloud A records); state is still one file per group
+    (previous.json keeps the FIRST record's old IP).
     """
     if state_dir:
         set_state_dir(state_dir)
@@ -240,6 +245,13 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
             append_history(e)
 
     record_name = env("CF_RECORD_NAME")
+    # Target record names: an explicit list (multi-group) wins,
+    # otherwise the single legacy name. `primary` (first name) is
+    # used for the current-IP sync and rollback, which are
+    # single-record operations; the update step loops over all names.
+    names = list(record_names) if record_names else (
+        [record_name] if record_name else [])
+    primary = names[0] if names else record_name
     state_file = os.path.join(STATE_DIR, "current.json")
     prev_file = os.path.join(STATE_DIR, "previous.json")
     state = load_json(state_file)
@@ -257,23 +269,23 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
             log(f"没有可回滚的旧记录 (未在 {prev_file} 找到有效 IP)")
             return 1, {"event": "rollback_no_previous"}
         if dry:
-            log(f"[dry-run] 将把 {record_name} 回滚为上一次的在用 IP: {prev_ip}")
+            log(f"[dry-run] 将把 {primary} 回滚为上一次的在用 IP: {prev_ip}")
             return 0, {"event": "rollback_dry_run", "to": prev_ip}
         zid = get_zone_id()
-        recs = get_records(zid, record_name)
+        recs = get_records(zid, primary)
         old_ip = recs[0]["content"] if recs else None
         if recs:
-            patch_record(zid, recs[0]["id"], record_name, prev_ip)
+            patch_record(zid, recs[0]["id"], primary, prev_ip)
         else:
-            create_record(zid, record_name, prev_ip)
-        log(f"已成功回滚: {record_name} 从 {old_ip} -> {prev_ip}")
+            create_record(zid, primary, prev_ip)
+        log(f"已成功回滚: {primary} 从 {old_ip} -> {prev_ip}")
         # 将原当前值暂存为 previous 以支持反复对滚
         if old_ip:
             save_json(prev_file, {"ip": old_ip, "rolled_back_at": int(time.time())})
         save_json(state_file, {"ip": prev_ip, "updated_at": int(time.time()), "event": "rollback"})
         entry = {"ts": int(time.time()), "event": "rollback", "from": old_ip, "to": prev_ip}
         _audit(entry)
-        send_notify(f"优选 IP 已回滚: {record_name}", f"域名 {record_name} 已从 {old_ip} 回滚至 {prev_ip}")
+        send_notify(f"优选 IP 已回滚: {primary}", f"域名 {primary} 已从 {old_ip} 回滚至 {prev_ip}")
         return 0, entry
 
     rows = rows or []
@@ -303,7 +315,8 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
 
     # === 测速轮 (mode=speed) ===
     best = max(rows, key=lambda r: r["speed"])
-    entry.update({"best_ip": best["ip"], "best_speed": best["speed"], "best_latency": best["latency"]})
+    entry.update({"best_ip": best["ip"], "best_speed": best["speed"], "best_latency": best["latency"],
+                  "records": names})
 
     if best["speed"] <= 0:
         entry["event"] = "best_speed_zero"
@@ -313,10 +326,10 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
 
     cur_ip = state.get("ip")
     # 如果本地没有当前 IP 状态记录, 尝试自动向 Cloudflare 查询以同步基准
-    if not cur_ip and record_name and not dry:
+    if not cur_ip and primary and not dry:
         try:
             zid = get_zone_id()
-            recs = get_records(zid, record_name)
+            recs = get_records(zid, primary)
             if recs:
                 cur_ip = recs[0]["content"]
                 log(f"检测到本地缺少 current.json 记录, 已从 Cloudflare 同步当前在用 IP: {cur_ip}")
@@ -403,23 +416,35 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
     if dry:
         entry["event"] = "dry_run_would_update"
         _audit(entry)
-        log(f"[影子/dry-run] 将把 {record_name} 从 {cur_ip or '(无)'} 更新为 {best['ip']} "
+        log(f"[影子/dry-run] 将把 {', '.join(names) or '(未配记录名)'} 从 {cur_ip or '(无)'} 更新为 {best['ip']} "
             f"({best['speed']:.2f} MB/s, {best['latency']:.1f}ms), 未调用 Cloudflare API")
         return 0, entry
 
+    if not names:
+        entry["event"] = "no_record"
+        _audit(entry)
+        log("未配置要更新的记录名, 本轮不更新 DNS (只测速)")
+        return 0, entry
+
     zid = get_zone_id()
-    recs = get_records(zid, record_name)
-    old_ip = recs[0]["content"] if recs else None
-
-    if len(recs) > 1:
-        log(f"警告: 发现 {record_name} 存在 {len(recs)} 条同名 A 记录, 将更新首条记录")
-
-    if old_ip == best["ip"]:
-        log(f"Cloudflare DNS 实际已指向 {best['ip']}, 直接同步本地状态")
-    elif recs:
-        patch_record(zid, recs[0]["id"], record_name, best["ip"])
-    else:
-        create_record(zid, record_name, best["ip"])
+    # 决策只跑一次, 更新步骤对每个记录名各做一次
+    # get_records -> patch_record 或 create_record (均为 proxied=false
+    # 的灰云 A 记录)。previous.json 只记首条记录的旧 IP。
+    first_old_ip = None
+    for idx, nm in enumerate(names):
+        recs = get_records(zid, nm)
+        old_ip = recs[0]["content"] if recs else None
+        if idx == 0:
+            first_old_ip = old_ip
+        if len(recs) > 1:
+            log(f"警告: 发现 {nm} 存在 {len(recs)} 条同名 A 记录, 将更新首条记录")
+        if old_ip == best["ip"]:
+            log(f"Cloudflare DNS 实际已指向 {best['ip']}, 直接同步本地状态 ({nm})")
+        elif recs:
+            patch_record(zid, recs[0]["id"], nm, best["ip"])
+        else:
+            create_record(zid, nm, best["ip"])
+    old_ip = first_old_ip
 
     # 仅当 IP 发生实质性变更时才写入 previous.json
     if old_ip and old_ip != best["ip"]:
@@ -436,10 +461,10 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
     entry["old_ip"] = old_ip
     _audit(entry)
 
-    log_msg = f"DNS 更新成功: {record_name} {old_ip or '(新建)'} -> {best['ip']} " \
+    log_msg = f"DNS 更新成功: {', '.join(names)} {old_ip or '(新建)'} -> {best['ip']} " \
               f"({best['speed']:.2f} MB/s, {best['latency']:.1f}ms, proxied=false, ttl={env('CF_RECORD_TTL', '1')})"
     log(log_msg)
-    send_notify(f"优选 IP 已切换: {record_name}", log_msg)
+    send_notify(f"优选 IP 已切换: {', '.join(names)}", log_msg)
     return 0, entry
 
 

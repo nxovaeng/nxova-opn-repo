@@ -53,6 +53,22 @@ class RunController extends ApiControllerBase
     }
 
     /**
+     * Whether a round is currently running: non-blocking flock probe
+     * on /var/db/cfst/run.lock via configd. GET /api/cfst/run/status
+     * -> {"running": bool}
+     */
+    public function statusAction()
+    {
+        $backend = new Backend();
+        $raw = trim($backend->configdRun('cfst status'));
+        $data = json_decode($raw, true);
+        if (!is_array($data)) {
+            return ['running' => false, 'error' => $raw !== '' ? $raw : '本轮无输出'];
+        }
+        return $data;
+    }
+
+    /**
      * History for the bootgrid: last rows first, bootgrid paging shape.
      * GET /api/cfst/run/history?current=&rowCount=&searchPhrase=
      * (rowCount -1 = all, capped at 500).
