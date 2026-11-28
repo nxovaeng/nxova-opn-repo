@@ -280,7 +280,7 @@ def main():
 
     best = results[0] if results else None
     if best and best["speed"] > 0:
-        print(f"测速完成! 最优 IP: {best['ip']} ({best['speed']:.2f} MB/s, 延迟 {best['latency']:.1f}ms)", flush=True)
+        print(f"测速完成! 最优 IP: {best['ip']} ({best['speed']:.2f} MB/s, 延迟 {best['latency']:.0f}ms)", flush=True)
     else:
         print("测速完成: 本轮无有效测速数据 (速度均为 0)", flush=True)
 

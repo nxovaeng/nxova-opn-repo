@@ -437,6 +437,11 @@ def run_round(cfg, mode, dry_run_flag):
     else:
         latency_results = cached
         log(f"复用延迟缓存 ({len(latency_results)} 个合格 IP, {cache_min} 分钟内，全部命中)")
+    # 延迟只取整毫秒：界面与历史里 12.443446321412921 这种小数没有意义，
+    # 分档阈值（100/160/300）与防抖比例也不需要小数精度。放在这里，
+    # 池子、历史、汇总、决策看到的都是整数（旧缓存里的浮点下轮也一样取整）。
+    for r in latency_results:
+        r["latency"] = int(round(r["latency"]))
     hist_base["candidates_tested"] = len(latency_results)
     summary["candidates_tested"] = len(latency_results)
     # Persist the pool for the IP池 tab + /api/cfst/run/pool: every

@@ -349,7 +349,7 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
             else:
                 entry["current_latency"] = cur["latency"]
         _audit(entry)
-        log(f"延迟轮完成: 最低延迟 {best['ip']} ({best['latency']:.1f}ms), 不修改 DNS")
+        log(f"延迟轮完成: 最低延迟 {best['ip']} ({best['latency']:.0f}ms), 不修改 DNS")
         return 0, entry
 
     # === 测速轮 (mode=speed) ===
@@ -426,8 +426,8 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
             entry["event"] = "improve_below_threshold"
             entry["current_latency"] = cur_row["latency"]
             _audit(entry)
-            log(f"新最优 {best['ip']} ({best['latency']:.1f}ms) 对比当前在用 {cur_ip} "
-                f"({cur_row['latency']:.1f}ms) 延迟优势不足 {ratio:.0%}, 保持当前解析避免抖动")
+            log(f"新最优 {best['ip']} ({best['latency']:.0f}ms) 对比当前在用 {cur_ip} "
+                f"({cur_row['latency']:.0f}ms) 延迟优势不足 {ratio:.0%}, 保持当前解析避免抖动")
             return 0, entry
 
     # 3b. 多流否决: 单流最优, 但多流下当前 IP 反而明显更快时拒绝切换。
@@ -464,7 +464,7 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
         entry["event"] = "dry_run_would_update"
         _audit(entry)
         log(f"[影子/dry-run] 将把 {', '.join(names) or '(未配记录名)'} 从 {cur_ip or '(无)'} 更新为 {best['ip']} "
-            f"({best['speed']:.2f} MB/s, {best['latency']:.1f}ms), 未调用 Cloudflare API")
+            f"({best['speed']:.2f} MB/s, {best['latency']:.0f}ms), 未调用 Cloudflare API")
         return 0, entry
 
     if not names:
@@ -509,7 +509,7 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
     _audit(entry)
 
     log_msg = f"DNS 更新成功: {', '.join(names)} {old_ip or '(新建)'} -> {best['ip']} " \
-              f"({best['speed']:.2f} MB/s, {best['latency']:.1f}ms, proxied=false, ttl={env('CF_RECORD_TTL', '1')})"
+              f"({best['speed']:.2f} MB/s, {best['latency']:.0f}ms, proxied=false, ttl={env('CF_RECORD_TTL', '1')})"
     log(log_msg)
     send_notify(f"优选 IP 已切换: {', '.join(names)}", log_msg)
     return 0, entry
