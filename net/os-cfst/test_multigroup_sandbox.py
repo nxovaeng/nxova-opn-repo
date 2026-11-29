@@ -424,7 +424,7 @@ print("12 OK")
 rows = [{"ip": f"10.0.0.{i}", "latency": lat, "loss": 0.0, "speed": 0.0}
         for i, lat in enumerate([75, 80, 90, 95, 110, 130, 170, 200])]
 sel = cf_update.select_bands(rows)
-assert [r["latency"] for r in sel] == [75, 80, 90, 110, 130, 170], sel
+assert [r["latency"] for r in sel] == [75, 80, 90, 95, 110, 130, 170, 200], sel
 # shortfall cascades to the next band
 rows2 = [{"ip": f"10.0.1.{i}", "latency": lat, "loss": 0.0, "speed": 0.0}
          for i, lat in enumerate([75, 110, 130, 170])]
@@ -435,11 +435,18 @@ rows3 = [{"ip": "10.0.2.1", "latency": 110.0, "loss": 0.0, "speed": 0.0},
          {"ip": "10.0.2.2", "latency": 170.0, "loss": 0.0, "speed": 0.0}]
 sel3 = cf_update.select_bands(rows3)
 assert [r["latency"] for r in sel3] == [110, 170], sel3
-# all in band 1: only quota 3 taken
+# all in band 1: only quota 5 taken
 rows4 = [{"ip": f"10.0.3.{i}", "latency": lat, "loss": 0.0, "speed": 0.0}
          for i, lat in enumerate([70, 75, 80, 85, 90, 95])]
 sel4 = cf_update.select_bands(rows4)
-assert [r["latency"] for r in sel4] == [70, 75, 80], sel4
+assert [r["latency"] for r in sel4] == [70, 75, 80, 85, 90], sel4
+# full quotas: 5 + 3 + 2 = 10
+rows5 = [{"ip": f"10.0.4.{i}", "latency": lat, "loss": 0.0, "speed": 0.0}
+         for i, lat in enumerate([70, 75, 80, 85, 90, 95, 98,
+                                  110, 120, 130, 140, 170, 180, 200, 250])]
+sel5 = cf_update.select_bands(rows5)
+assert [r["latency"] for r in sel5] == [70, 75, 80, 85, 90, 110, 120, 130, 170, 180], sel5
+assert len(sel5) == 10
 print("13a select_bands OK")
 
 # pick_best: qualified -> lowest latency, not fastest
