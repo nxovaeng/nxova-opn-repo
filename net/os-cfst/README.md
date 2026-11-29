@@ -114,7 +114,7 @@ AllAvg/CT/CU/CM，CNAME 与官方抽样、离线种子的 IP 无 tag，全组
   延迟升序、未合格的排最后）。池子原来只在跑轮进程内部建，看不
   到也查不到，现在落盘 + API 可查。未跑过一轮时池为空。池的来源
   配置在 **IP源配置** tab（官方网段、优选 CNAME、手填种子 IP、第三方优
-  选 API 开关 + 地址、额外排除），经常改的都放一起，不用跨 tab 翻。
+  选 API 开关 + 地址、第三方优选列表开关 + 地址、额外排除），经常改的都放一起，不用跨 tab 翻。
 - **历史记录**：每轮每组一行，存在 `/var/db/cfst/history.jsonl`
  （ts、group、isp、candidates_tested、best_ip、best_latency、previous_ip、单流/多流
   速度、changed、error、pick_rule）。状态在 `/var/db/cfst/groups/<组名>/current.json` /
@@ -124,7 +124,8 @@ AllAvg/CT/CU/CM，CNAME 与官方抽样、离线种子的 IP 无 tag，全组
 ## 候选池来源可配与 .1 过滤（模型 1.1.0，IP源配置 tab）
 
 内置的 net 段与优选 CNAME 原来写死在代码/文件里，现在都展示
-到界面上，来源结构（CNAME / VPS789 / 官方抽样）不动，只换输入：
+到界面上，来源结构（CNAME / VPS789 / 第三方列表 / 手填种子 /
+官方抽样）不动，只换输入：
 
 - **官方网段（official_ranges）**：Cloudflare 官方 IPv4 网段，
   逗号分隔。既是候选 IP 的白名单（所有来源的 IP 都必须落在这
@@ -138,6 +139,17 @@ AllAvg/CT/CU/CM，CNAME 与官方抽样、离线种子的 IP 无 tag，全组
 - **手填种子 IP（extra_ips）**：逗号分隔，默认空。随机抽样抽不
   到的 IP 可以直接填进来进池（第 4 个来源）。仍过官方段白名单
   与商用排除，但**不过 .1 过滤**——手填的算明确要的。
+- **第三方优选列表（use_third_party / third_party_urls）**：第 5
+  个来源，默认关。打开后每轮从下面地址拉取 DustinWin /
+  free-nodes 等 24 小时监测的 IP 列表进池，默认地址是 DustinWin
+  的 4 个 jsDelivr 文件（ctcc/cucc/cmcc/bestcf）。格式模板（指定，
+  不按 URL 区分）：每行取前 2 列——第 1 列 IP（可带 :端口）、第 2
+  列标签（# 后，含运营商关键词 CTCC/电信 等时用于按组过滤）；支持
+  `IP#TAG`、`IP:端口#备注`、纯 IP 三种写法。标签的运营商只认两种形
+  式：DustinWin 式前缀（`CTCC-IPv4_...`）与中文词（电信/联通/移动），
+  来源名（如 CMLiu）不算运营商。拉取失败的地址当轮跳过，不影响整
+  轮；jsDelivr 地址失败时自动试 raw.githubusercontent 镜像。带 tag
+  的 IP 按组过滤（与 VPS789 的 tag 同规则），无 tag 的全组可用。
 
 不要用 x.x.x.1 的地址（国内部分网络不可用/被 ban）：
 

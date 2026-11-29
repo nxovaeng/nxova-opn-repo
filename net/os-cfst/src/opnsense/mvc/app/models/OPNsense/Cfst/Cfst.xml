@@ -123,6 +123,17 @@
             <vps789_api_url type="TextField">
                 <help>第三方优选 API 地址（可选，留空用内置的 VPS789 地址）。填了先试这个地址，失败再回落内置地址。返回格式须与 VPS789 一致（data.CT/CU/CM/AllAvg 数组，每项含 ip）。</help>
             </vps789_api_url>
+            <use_third_party type="BooleanField">
+                <default>0</default>
+                <help>启用第三方优选列表（DustinWin / free-nodes 等 24 小时监测的 IP 列表）：每轮从下面地址拉取 IP 进池，并带运营商 tag（用于按组过滤）。默认关；打开后按下面默认地址拉取（DustinWin 4 个文件）。</help>
+            </use_third_party>
+            <third_party_urls type="TextField">
+                <default>https://cdn.jsdelivr.net/gh/DustinWin/BestCF@bestcf/ctcc-ip.txt
+https://cdn.jsdelivr.net/gh/DustinWin/BestCF@bestcf/cucc-ip.txt
+https://cdn.jsdelivr.net/gh/DustinWin/BestCF@bestcf/cmcc-ip.txt
+https://cdn.jsdelivr.net/gh/DustinWin/BestCF@bestcf/bestcf-ip.txt</default>
+                <help>第三方优选列表地址，一行一个。格式模板（指定）：每行取前 2 列——第 1 列 IP（可带 :端口）、第 2 列标签（# 后，含运营商关键词 CTCC/电信 等时用于按组过滤）；支持 IP#TAG、IP:端口#备注、纯 IP 三种写法。拉取失败的地址当轮跳过，不影响整轮；jsDelivr 地址失败时自动试 raw.githubusercontent 镜像。</help>
+            </third_party_urls>
         </probe>
         <schedule>
             <sched_enabled type="BooleanField">

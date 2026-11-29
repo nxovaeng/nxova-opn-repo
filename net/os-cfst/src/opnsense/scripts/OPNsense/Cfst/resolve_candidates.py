@@ -65,6 +65,16 @@ VPS789_API_URLS = [
     "https://vps789.com/public/sum/cfIpApi",
 ]
 
+# 第三方优选列表默认地址 (DustinWin/BestCF, 12 小时聚合, 4 个文件):
+# 每行 IP#TAG, 标签自带运营商 (CTCC/CUCC/CMCC/CF)。界面
+# third_party_urls 留空时用这 4 个; 填了则用填的地址 (一行一个)。
+THIRDPARTY_DEFAULT_URLS = [
+    "https://cdn.jsdelivr.net/gh/DustinWin/BestCF@bestcf/ctcc-ip.txt",
+    "https://cdn.jsdelivr.net/gh/DustinWin/BestCF@bestcf/cucc-ip.txt",
+    "https://cdn.jsdelivr.net/gh/DustinWin/BestCF@bestcf/cmcc-ip.txt",
+    "https://cdn.jsdelivr.net/gh/DustinWin/BestCF@bestcf/bestcf-ip.txt",
+]
+
 # 内置离线种子: 当网络无法连通外部 API 时, 仍能提供经过验证的低延迟核心 IP
 # 注意: 所有种子严格排除 162.159.* 等企业/商用段, 确保个人域名测速 100% 畅通无 403
 OFFLINE_SEED_IPS = [
@@ -226,6 +236,134 @@ def fetch_vps789_ips(target_isp="all", timeout=4.0, urls=None):
     return None, [], "", {}
 
 
+def isp_from_tag(tag):
+    """Map a list line's tag/remark to an ISP filter tag (ct/cu/cm) or None.
+    Two shapes, in order:
+    1. DustinWin-style prefix: CTCC-IPv4_... / CUCC-... / CMCC-... /
+       CF-... (the head before the first '-' or '_' is the ISP;
+       CF = untagged, usable by every group). Prefix-only on purpose:
+       the source part after it (e.g. CMLiu) must NOT be read as an
+       ISP — CMLiu is a source name, not CM.
+    2. Chinese words anywhere in the remark (Clash lines):
+       电信 / 联通 / 移动.
+    """
+    if not tag:
+        return None
+    head = re.split(r"[-_]", tag.strip(), 1)[0].upper()
+    if head in ("CTCC", "CT"):
+        return "ct"
+    if head in ("CUCC", "CU"):
+        return "cu"
+    if head in ("CMCC", "CM"):
+        return "cm"
+    if "电信" in tag:
+        return "ct"
+    if "联通" in tag:
+        return "cu"
+    if "移动" in tag:
+        return "cm"
+    return None
+
+
+def parse_third_party_line(line):
+    """Parse one line of a third-party preferred-IP list.
+
+    Format template (specified, not per-URL): take the first 2 columns.
+    Col 1 = IP, optionally with :port (Clash lines are IP:443#...).
+    Col 2 = tag/remark after '#', used only for ISP keywords (see
+    isp_from_tag); a line without '#' may carry its tag after '|'
+    instead. Plain IP lines have no tag (usable by every group).
+    Returns (ip, isp_tag|None); (None, None) when the line holds no
+    usable IPv4 address — ad/header lines, IPv6 lines and blanks are
+    dropped silently here; the pool's allowlist / commercial / .1
+    filters in check_and_add still apply downstream.
+    """
+    if not line:
+        return None, None
+    line = line.strip()
+    if not line:
+        return None, None
+    if "#" in line:
+        ip_part, tag = line.split("#", 1)
+    elif "|" in line:
+        ip_part, tag = line.split("|", 1)
+    else:
+        ip_part, tag = line, ""
+    ip_part = ip_part.strip()
+    # Strip a :port suffix. IPv6 lines contain ':' too, but they fail
+    # the IPv4 shape check below anyway.
+    if ":" in ip_part:
+        ip_part = ip_part.split(":", 1)[0].strip()
+    if not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ip_part or ""):
+        return None, None
+    try:
+        addr = ipaddress.ip_address(ip_part)
+    except ValueError:
+        return None, None
+    if not isinstance(addr, ipaddress.IPv4Address):
+        return None, None
+    return ip_part, isp_from_tag(tag)
+
+
+def _third_party_fallback_url(url):
+    """jsDelivr -> raw.githubusercontent mirror for DustinWin-style URLs.
+    Returns the mirror URL, or None when the URL has no such mapping."""
+    m = re.match(r"https://cdn\.jsdelivr\.net/gh/([^/]+)/([^@]+)@([^/]+)/(.+)$", url)
+    if m:
+        owner, repo, branch, path = m.groups()
+        return f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{path}"
+    return None
+
+
+def fetch_third_party_ips(urls=None, timeout=4.0):
+    """Fetch third-party preferred-IP lists, parsed with the specified
+    format template (see parse_third_party_line).
+    urls: one list URL per entry (the IP源配置 tab's third_party_urls,
+    one per line); empty/None falls back to THIRDPARTY_DEFAULT_URLS
+    (DustinWin's 4 jsDelivr files). Each URL is tried once; on failure
+    a jsDelivr URL is retried once against its raw.githubusercontent
+    mirror. A URL that stays down is logged and skipped — the round
+    never fails because one list is down. Returns (ips, tags):
+    ips = deduped IP list, tags = {ip: {ct|cu|cm}} (an IP in several
+    lists takes the union; untagged IPs are absent = usable by every
+    group, same convention as the VPS789 tags).
+    """
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)",
+        "Accept": "text/plain, */*",
+    }
+    api_urls = [u.strip() for u in (urls or []) if u and u.strip()]
+    if not api_urls:
+        api_urls = list(THIRDPARTY_DEFAULT_URLS)
+    ips = []
+    tags = {}
+    for api_url in api_urls:
+        text = None
+        tries = [api_url]
+        fb = _third_party_fallback_url(api_url)
+        if fb and fb not in tries:
+            tries.append(fb)
+        for attempt in tries:
+            try:
+                req = urllib.request.Request(attempt, headers=headers)
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    if resp.status == 200:
+                        text = resp.read().decode("utf-8", errors="ignore")
+                        break
+            except Exception as e:
+                print(f"第三方优选列表拉取失败: {attempt} ({e})", file=sys.stderr)
+                continue
+        if text is None:
+            continue
+        for line in text.splitlines():
+            ip, isp = parse_third_party_line(line)
+            if ip:
+                ips.append(ip)
+                if isp:
+                    tags.setdefault(ip, set()).add(isp)
+    return list(dict.fromkeys(ips)), tags
+
+
 def sample_official_networks(nets, step=32):
     """对官方网段按步长低密度抽样 (step=32 约 192 个代表 IP)。
 
@@ -291,16 +429,19 @@ def build_exclude_nets(extra_cidrs="", skip_commercial=True):
 def build_candidates(cnames=None, isp="all", official_step=32,
                      exclude_cidrs=None, use_vps789=True, use_official=True,
                      skip_commercial=True, cf_ranges=None, extra_ips=None,
-                     vps789_urls=None):
+                     vps789_urls=None, use_third_party=False,
+                     third_party_urls=None):
     """Build the merged candidate pool (library entry for run_cfst.py).
 
     Sources: CNAME domains, VPS789 API (ISP-directed, offline seeds on
-    failure), hand-filled seed IPs (extra_ips), official-range step
-    sampling. Every IP must pass the Cloudflare official-range
-    allowlist AND must not match any exclusion CIDR (built-in
-    DEFAULT_COMMERCIAL_V4_RANGES plus the caller's extra CIDRs).
-    The built-in list starts with 162.159.0.0/16 (Enterprise / Baidu
-    / Pages; a normal domain on it answers HTTP 403 / Error 1034)
+    failure), third-party preferred-IP lists (use_third_party +
+    third_party_urls, specified format template — see
+    parse_third_party_line), hand-filled seed IPs (extra_ips),
+    official-range step sampling. Every IP must pass the Cloudflare
+    official-range allowlist AND must not match any exclusion CIDR
+    (built-in DEFAULT_COMMERCIAL_V4_RANGES plus the caller's extra
+    CIDRs). The built-in list starts with 162.159.0.0/16 (Enterprise /
+    Baidu / Pages; a normal domain on it answers HTTP 403 / Error 1034)
     and the 198.41.128-130/24 DNS infrastructure ranges.
     cf_ranges (comma-separated string or list of CIDRs) overrides
     the allowlist + sampling ranges; empty/None means
@@ -309,10 +450,10 @@ def build_candidates(cnames=None, isp="all", official_step=32,
     the allowlist + exclusion checks but skips the .1 filter (a
     hand-filled IP is explicitly wanted). Returns
     (sorted_ip_list, stats_dict); stats gains "isp_tags" {ip: [tag,
-    ...]} for VPS789 API IPs that passed the checks (CNAME /
-    official / offline-seed IPs are absent = usable by every group),
-    "seed" (extra_ips count) and "skipped_dot1" (IPs dropped by the
-    .1 filter).
+    ...]} for VPS789 API / third-party-list IPs that passed the checks
+    (CNAME / official / offline-seed IPs are absent = usable by every
+    group), "seed" (extra_ips count) and "skipped_dot1" (IPs dropped
+    by the .1 filter).
     """
     if cf_ranges:
         if isinstance(cf_ranges, str):
@@ -339,6 +480,7 @@ def build_candidates(cnames=None, isp="all", official_step=32,
 
     cname_candidates = set()
     vps789_candidates = set()
+    thirdparty_candidates = set()
     seed_candidates = set()
     official_candidates = set()
     isp_tags = {}
@@ -388,6 +530,23 @@ def build_candidates(cnames=None, isp="all", official_step=32,
             for ip in OFFLINE_SEED_IPS:
                 check_and_add(ip, vps789_candidates, "OFFLINE_SEED")
 
+    # 2.5. Third-party preferred-IP lists (DustinWin / free-nodes ...):
+    # one IP per line, specified format template (first 2 columns:
+    # IP + tag). Tags filter per group like the VPS789 tags; untagged
+    # IPs are usable by every group. A list that stays down is skipped
+    # inside fetch_third_party_ips and never fails the round.
+    if use_third_party:
+        tp_ips, tp_tags = fetch_third_party_ips(urls=third_party_urls)
+        for ip in tp_ips:
+            if check_and_add(ip, thirdparty_candidates, "THIRDPARTY"):
+                t = tp_tags.get(ip)
+                if t:
+                    cur = isp_tags.get(ip)
+                    if cur is None:
+                        isp_tags[ip] = sorted(t)
+                    else:
+                        isp_tags[ip] = sorted(set(cur) | set(t))
+
     # 3. Hand-filled seed IPs (bypass the .1 filter: explicitly wanted)
     if isinstance(extra_ips, str):
         extra_ip_list = [p.strip() for p in extra_ips.split(",") if p.strip()]
@@ -404,17 +563,20 @@ def build_candidates(cnames=None, isp="all", official_step=32,
         for ip in sampled:
             check_and_add(ip, official_candidates, "OFFICIAL_SAMPLE")
 
-    all_candidates = cname_candidates | vps789_candidates | seed_candidates | official_candidates
+    all_candidates = cname_candidates | vps789_candidates | thirdparty_candidates | seed_candidates | official_candidates
     sorted_ips = sorted(all_candidates, key=lambda x: [int(p) for p in x.split(".")])
-    # Per-IP source (first match wins: CNAME > VPS789 > seed > official).
-    # An IP can come from several sources (e.g. a CNAME answer that
-    # the official sampler also hits); the most curated one is shown.
+    # Per-IP source (first match wins: CNAME > VPS789 > thirdparty >
+    # seed > official). An IP can come from several sources (e.g. a
+    # CNAME answer that the official sampler also hits); the most
+    # curated one is shown.
     sources = {}
     for ip in sorted_ips:
         if ip in cname_candidates:
             sources[ip] = "cname"
         elif ip in vps789_candidates:
             sources[ip] = "vps789"
+        elif ip in thirdparty_candidates:
+            sources[ip] = "thirdparty"
         elif ip in seed_candidates:
             sources[ip] = "seed"
         else:
@@ -422,6 +584,7 @@ def build_candidates(cnames=None, isp="all", official_step=32,
     stats = {
         "cname": len(cname_candidates),
         "vps789": len(vps789_candidates),
+        "thirdparty": len(thirdparty_candidates),
         "seed": len(seed_candidates),
         "official": len(official_candidates),
         "total": len(sorted_ips),
@@ -429,9 +592,10 @@ def build_candidates(cnames=None, isp="all", official_step=32,
         "excluded": len(skipped_commercial),
         "excluded_ips": sorted({ip for _, ip in skipped_commercial}),
         "skipped_dot1": len(skipped_dot1),
-        # {ip: [tag, ...]} for VPS789 API IPs that passed the checks;
-        # absent = no tag (CNAME / official / offline seeds), usable
-        # by every group. JSON-serializable (sorted lists).
+        # {ip: [tag, ...]} for VPS789 API / third-party-list IPs that
+        # passed the checks; absent = no tag (CNAME / official /
+        # offline seeds), usable by every group. JSON-serializable
+        # (sorted lists).
         "isp_tags": isp_tags,
         # {ip: source} for the IP池 tab / pool API.
         "sources": sources,

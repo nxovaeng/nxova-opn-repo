@@ -700,4 +700,166 @@ finally:
     _tcping.run_probes = _orig_probes
 print("16 OK")
 
+# ---------- 17. third-party preferred-IP lists (specified format template) ----------
+# 17a parse_third_party_line: first 2 columns only (IP + tag)
+_rc17 = resolve_candidates
+assert _rc17.parse_third_party_line("104.16.0.10#CTCC-IPv4_CMLiu_1") == ("104.16.0.10", "ct")
+assert _rc17.parse_third_party_line("104.16.0.11#CUCC-IPv4_CMLiu_1") == ("104.16.0.11", "cu")
+assert _rc17.parse_third_party_line("104.16.0.12#CMCC-IPv4_VPS789_1") == ("104.16.0.12", "cm")
+# CF prefix = untagged (usable by every group); the source part after
+# the prefix (CMLiu) must NOT be read as an ISP
+assert _rc17.parse_third_party_line("104.16.0.13#CF-IPv4_VPS789_1") == ("104.16.0.13", None)
+assert _rc17.parse_third_party_line("104.16.0.10#CTCC-IPv4_CMLiu_1")[1] == "ct"
+# Clash lines: IP:port#remark, ISP from Chinese words in the remark
+assert _rc17.parse_third_party_line("104.16.0.14:443#CFYes优选IPv4 | 电信 | 11-29 08:35") == ("104.16.0.14", "ct")
+assert _rc17.parse_third_party_line("104.16.0.15:443#CFYes优选IPv4 | 联通") == ("104.16.0.15", "cu")
+assert _rc17.parse_third_party_line("104.16.0.16:443#CFYes优选IPv4 | 移动") == ("104.16.0.16", "cm")
+assert _rc17.parse_third_party_line("104.16.0.17") == ("104.16.0.17", None)
+assert _rc17.parse_third_party_line("104.16.0.18|电信") == ("104.16.0.18", "ct")
+# unparsable lines -> (None, None): ad/header lines, IPv6, blanks
+assert _rc17.parse_third_party_line("ipv4.list.updated.at#Upd20261129_00:32") == (None, None)
+assert _rc17.parse_third_party_line("[240e:123::1]#CTCC-IPv4_X_1") == (None, None)
+assert _rc17.parse_third_party_line("") == (None, None)
+assert _rc17.parse_third_party_line("   ") == (None, None)
+# ad .1 line still parses (the pool filters drop it, not the parser)
+assert _rc17.parse_third_party_line(
+    "162.159.198.1:443#天诚优选1 SG版 | 11-29 07:36 | bestcf.tools12345.com") == ("162.159.198.1", None)
+print("17a parse_third_party_line OK")
+
+# 17b fetch_third_party_ips: per-URL text, dead URL skipped,
+# jsDelivr failure falls back to the raw.githubusercontent mirror
+class _TextResp:
+    def __init__(self, text):
+        self.text = text
+        self.status = 200
+    def read(self):
+        return self.text.encode()
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return False
+
+
+_TP_TEXTS = {
+    "https://raw.githubusercontent.com/DustinWin/BestCF/bestcf/ctcc-ip.txt":
+        "104.16.0.10#CTCC-IPv4_CMLiu_1\n104.16.0.11#CTCC-IPv4_VPS789_1\n",
+    "https://bestcf.tools12345.com/cfyes/ipv4.txt":
+        "162.159.198.1:443#CFYes优选IPv4 | 11-29 08:35 | bestcf.tools12345.com\n"
+        "104.16.0.12:443#CFYes优选IPv4 | 电信 | 11-29 08:35\n"
+        "104.16.0.13:443#CFYes优选IPv4 | 联通\n"
+        "104.16.0.14\n8.8.8.8:443#CFYes优选\n",
+}
+_tp_attempted = []
+
+
+def _tp_fake(req, timeout=None):
+    url = getattr(req, "full_url", str(req))
+    _tp_attempted.append(url)
+    if "dead.example.com" in url or "cdn.jsdelivr.net" in url:
+        raise Exception("boom")
+    if url in _TP_TEXTS:
+        return _TextResp(_TP_TEXTS[url])
+    raise Exception("unexpected url " + url)
+
+
+_orig_tp_urlopen = resolve_candidates.urllib.request.urlopen
+resolve_candidates.urllib.request.urlopen = _tp_fake
+try:
+    _tp_attempted.clear()
+    ips, tags = _rc17.fetch_third_party_ips(urls=[
+        "https://cdn.jsdelivr.net/gh/DustinWin/BestCF@bestcf/ctcc-ip.txt",
+        "https://bestcf.tools12345.com/cfyes/ipv4.txt",
+        "https://dead.example.com/list.txt"])
+    # jsDelivr raised -> raw mirror was tried and served the payload
+    assert "https://raw.githubusercontent.com/DustinWin/BestCF/bestcf/ctcc-ip.txt" in _tp_attempted, _tp_attempted
+    assert "https://dead.example.com/list.txt" in _tp_attempted
+    assert ips == ["104.16.0.10", "104.16.0.11", "162.159.198.1",
+                   "104.16.0.12", "104.16.0.13", "104.16.0.14", "8.8.8.8"], ips
+    assert tags == {"104.16.0.10": {"ct"}, "104.16.0.11": {"ct"},
+                    "104.16.0.12": {"ct"}, "104.16.0.13": {"cu"}}, tags
+    # empty urls -> the 4 DustinWin defaults (fake serves the same line
+    # for ctcc's raw mirror; the other 3 mirrors 404 in the fake and
+    # are skipped — 8 attempts = 4 primaries + 4 mirrors)
+    _tp_attempted.clear()
+    ips2, tags2 = _rc17.fetch_third_party_ips(urls=[])
+    assert len(_tp_attempted) == 8 and sorted(
+        {u for u in _tp_attempted if "cdn.jsdelivr.net" in u}) == sorted(
+            _rc17.THIRDPARTY_DEFAULT_URLS), _tp_attempted
+    assert ips2 == ["104.16.0.10", "104.16.0.11"], ips2
+finally:
+    resolve_candidates.urllib.request.urlopen = _orig_tp_urlopen
+print("17b fetch_third_party_ips OK")
+
+# 17c build_candidates integration: .1 / commercial / non-CF filtered,
+# tags + sources recorded, disabled never touches the network
+resolve_candidates.urllib.request.urlopen = _tp_fake
+try:
+    ips, st = _rc17.build_candidates(
+        cnames=[], isp="all", official_step=32,
+        cf_ranges="104.16.0.0/24", use_vps789=False, use_official=False,
+        use_third_party=True,
+        third_party_urls=[
+            "https://cdn.jsdelivr.net/gh/DustinWin/BestCF@bestcf/ctcc-ip.txt",
+            "https://bestcf.tools12345.com/cfyes/ipv4.txt"])
+    assert ips == ["104.16.0.10", "104.16.0.11", "104.16.0.12",
+                   "104.16.0.13", "104.16.0.14"], ips
+    assert st["thirdparty"] == 5, st
+    assert st["isp_tags"] == {"104.16.0.10": ["ct"], "104.16.0.11": ["ct"],
+                              "104.16.0.12": ["ct"], "104.16.0.13": ["cu"]}, st["isp_tags"]
+    assert st["sources"]["104.16.0.10"] == "thirdparty"
+    assert st["skipped_dot1"] == 1 and st["excluded"] == 0, st
+    assert st["rejected_non_cf"] == 1, st
+finally:
+    resolve_candidates.urllib.request.urlopen = _orig_tp_urlopen
+
+_orig_tp_fetch = _rc17.fetch_third_party_ips
+
+
+def _tp_boom_fetch(**k):
+    raise AssertionError("API must not be called when disabled")
+
+
+_rc17.fetch_third_party_ips = _tp_boom_fetch
+try:
+    ips, st = _rc17.build_candidates(
+        cnames=[], isp="all", official_step=32,
+        cf_ranges="104.16.0.0/24", use_vps789=False, use_official=True,
+        use_third_party=False)
+finally:
+    _rc17.fetch_third_party_ips = _orig_tp_fetch
+assert st["thirdparty"] == 0 and st["isp_tags"] == {}
+print("17c build_candidates thirdparty OK")
+
+# 17d run_round passes cfg use_third_party / third_party_urls through
+assert run_cfst.split_lines(
+    "https://a.example.com/x.txt\nhttps://b.example.com/y.txt") == [
+        "https://a.example.com/x.txt", "https://b.example.com/y.txt"]
+assert run_cfst.split_lines("a,b c\nd") == ["a", "b", "c", "d"]
+_seen17 = {}
+
+
+def _spy_build17(**k):
+    _seen17.update(k)
+    return (["104.16.0.10", "104.16.0.11"],
+            {"cname": 0, "vps789": 0, "seed": 0, "official": 0, "excluded": 0,
+             "isp_tags": {}})
+
+
+resolve_candidates.build_candidates = _spy_build17
+_tcping.run_probes = _fake_probes
+try:
+    for flag in (False, True):
+        cfg = {"preferred_cnames": "", "use_third_party": flag,
+               "third_party_urls": "https://a.example.com/x.txt\nhttps://b.example.com/y.txt",
+               "groups": [{"name": "tokyo", "test_url": "https://jp/x.bin",
+                           "record_names": "a.example.com", "isp": "ct"}]}
+        run_cfst.run_round(cfg, "latency", True)
+        assert _seen17.get("use_third_party") is flag, (_seen17, flag)
+        assert _seen17.get("third_party_urls") == [
+            "https://a.example.com/x.txt", "https://b.example.com/y.txt"], _seen17
+finally:
+    resolve_candidates.build_candidates = _orig_build
+    _tcping.run_probes = _orig_probes
+print("17 OK")
+
 print("ALL SANDBOX TESTS PASSED")

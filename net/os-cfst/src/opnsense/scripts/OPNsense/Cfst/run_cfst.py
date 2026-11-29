@@ -23,6 +23,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -73,6 +74,14 @@ def cfg_int(cfg, key, default):
 
 def split_list(text):
     return [p.strip() for p in (text or "").split(",") if p.strip()]
+
+
+def split_lines(text):
+    """Split on commas AND any whitespace (one URL per line in a
+    textbox, commas also accepted). URLs never contain whitespace,
+    so splitting on it is safe even if a model default's newlines
+    ever collapse to spaces."""
+    return [p.strip() for p in re.split(r"[,\s]+", text or "") if p.strip()]
 
 
 def load_cnames(cfg):
@@ -441,6 +450,10 @@ def run_round(cfg, mode, dry_run_flag):
     # boolean; old configs without the key default to enabled.
     use_vps789 = cfg.get("use_vps789", True) not in (
         False, "0", 0, "false", "False", "")
+    # Third-party lists: same pattern, but default OFF (old configs
+    # without the key stay off); URLs are one per line in the textbox.
+    use_third_party = cfg.get("use_third_party", False) not in (
+        False, "0", 0, "false", "False", "")
     candidates, stats = resolve_candidates.build_candidates(
         cnames=cnames, isp="all",
         cf_ranges=cfg.get("official_ranges", ""),
@@ -448,11 +461,13 @@ def run_round(cfg, mode, dry_run_flag):
         official_step=32,
         exclude_cidrs=cfg.get("exclude_cidrs", ""),
         use_vps789=use_vps789, use_official=True, skip_commercial=True,
-        vps789_urls=split_list(cfg.get("vps789_api_url", "")))
+        vps789_urls=split_list(cfg.get("vps789_api_url", "")),
+        use_third_party=use_third_party,
+        third_party_urls=split_lines(cfg.get("third_party_urls", "")))
     isp_tags = stats.get("isp_tags", {}) or {}
     hist_base["candidates_total"] = len(candidates)
     log(f"候选池: {len(candidates)} 个 (CNAME {stats['cname']} / VPS789 {stats['vps789']} / "
-        f"种子 {stats['seed']} / 官方抽样 {stats['official']}，商用段排除 {stats['excluded']} 个"
+        f"第三方 {stats.get('thirdparty', 0)} / 种子 {stats['seed']} / 官方抽样 {stats['official']}，商用段排除 {stats['excluded']} 个"
         f"{'，.1 跳过 ' + str(stats['skipped_dot1']) + ' 个' if stats.get('skipped_dot1') else ''})")
     if not candidates:
         summary["result"] = "error"

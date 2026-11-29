@@ -52,6 +52,8 @@
   "extra_ips": {{ _p.extra_ips|default('')|tojson }},
   "use_vps789": {{ 'true' if _p.use_vps789|default('1') == '1' else 'false' }},
   "vps789_api_url": {{ _p.vps789_api_url|default('')|tojson }},
+  "use_third_party": {{ 'true' if _p.use_third_party|default('0') == '1' else 'false' }},
+  "third_party_urls": {{ _p.third_party_urls|default('')|tojson }},
   "sched_enabled": {{ 'true' if _s.sched_enabled|default('0') == '1' else 'false' }},
   "run_time_1": {{ _s.run_time_1|default('04:00')|tojson }},
   "run_time_2": {{ _s.run_time_2|default('20:15')|tojson }},
