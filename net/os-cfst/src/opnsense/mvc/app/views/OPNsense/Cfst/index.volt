@@ -228,7 +228,7 @@ $('a[href="#tab-history"]').on('shown.bs.tab', function() {
 $("#grid-history").bootgrid("reload");
 });
 
-// ---- IP pool (IP池 tab): plain table, not bootgrid, so the ISP
+// ---- IP pool (ip源 tab): plain table, not bootgrid, so the ISP
 // filter can just re-fetch /api/cfst/run/pool?isp=... and re-render.
 function ispLabel(tags) {
 if (!tags || tags.length === 0 || tags.indexOf('all') >= 0) { return '全部'; }
@@ -292,7 +292,8 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 <li class="active"><a href="#tab-general" data-toggle="tab">通用</a></li>
 <li><a href="#tab-groups" data-toggle="tab">分组</a></li>
 <li><a href="#tab-probe" data-toggle="tab">探测</a></li>
-<li><a href="#tab-pool" data-toggle="tab">IP池</a></li>
+<li><a href="#tab-poolsrc" data-toggle="tab">IP源配置</a></li>
+<li><a href="#tab-pool" data-toggle="tab">ip源</a></li>
 <li><a href="#tab-schedule" data-toggle="tab">定时</a></li>
 <li><a href="#tab-history" data-toggle="tab">历史记录</a></li>
 </ul>
@@ -341,10 +342,11 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 {{ partial("layout_partials/base_form",['fields':probeForm,'id':'frm_ProbeSettings'])}}
 <button class="btn btn-primary" id="saveProbeAct" type="button"><b>保存</b></button>
 </div>
-<div class="tab-pane fade" id="tab-pool">
+<div class="tab-pane fade" id="tab-poolsrc">
 {{ partial("layout_partials/base_form",['fields':poolForm,'id':'frm_PoolSettings'])}}
 <button class="btn btn-primary" id="savePoolAct" type="button"><b>保存</b></button>
-<hr>
+</div>
+<div class="tab-pane fade" id="tab-pool">
 <div class="form-inline" style="margin-bottom: 10px;">
 <label for="poolIsp">按运营商筛选：</label>
 <select id="poolIsp" class="form-control">

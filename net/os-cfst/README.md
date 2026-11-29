@@ -90,11 +90,11 @@ AllAvg/CT/CU/CM，CNAME 与官方抽样、离线种子的 IP 无 tag，全组
 
 ## 界面与配置
 
-- **服务 → Cfst → 优选 IP**：6 个 tab——**通用**（启用、实际更
+- **服务 → Cfst → 优选 IP**：7 个 tab——**通用**（启用、实际更
   新 DNS、Token、域名、默认测速 URL/记录名/运营商）、**分组**
   （grid 增删行，点行进对话框编辑；最多 16 组；顺手测/只测延迟
-  按钮只在这里）、**探测**（探测与防抖参数）、**IP池**（候选池
-  来源配置 + 按运营商筛选查看池）、**定时**、**历史记录**（每轮
+  按钮只在这里）、**探测**（探测与防抖参数）、**IP源配置**（候选池
+  来源配置）、**ip源**（按运营商筛选查看池）、**定时**、**历史记录**（每轮
   每组一行）。每个 base_form tab 有自己的保存按钮；分组 grid 的
   增删改直接走 item 接口（OPNsense 标准 UIBootgrid + base_dialog，
   与 os-xray 节点表同一写法——ArrayField 在 base_form 里渲染不
@@ -107,13 +107,13 @@ AllAvg/CT/CU/CM，CNAME 与官方抽样、离线种子的 IP 无 tag，全组
   状态等结果出来；**只测延迟**跑延迟轮。点完可以离开页面，结果
   会写进历史。手动跑轮时页面实时显示运行日志（每 15 秒取
   `/var/db/cfst/run.log` 最近 80 行）；定时跑只往文件里写，不接页面。
-- **IP池**：每轮跑完把候选池写进 `/var/db/cfst/pool.json`
+- **ip源**：每轮跑完把候选池写进 `/var/db/cfst/pool.json`
   （IP、最新延迟/丢包、运营商 tag、来源），页面按运营商筛选查看，
   每页 25 个（200 行整表会把 tab 撑得要滚动，翻页保持一眼看全貌）；
   同一接口也可直接调：`GET /api/cfst/run/pool?isp=ct`（all/ct/cu/cm，
   延迟升序、未合格的排最后）。池子原来只在跑轮进程内部建，看不
   到也查不到，现在落盘 + API 可查。未跑过一轮时池为空。池的来源
-  配置也在这个 tab（官方网段、优选 CNAME、手填种子 IP、第三方优
+  配置在 **IP源配置** tab（官方网段、优选 CNAME、手填种子 IP、第三方优
   选 API 开关 + 地址、额外排除），经常改的都放一起，不用跨 tab 翻。
 - **历史记录**：每轮每组一行，存在 `/var/db/cfst/history.jsonl`
  （ts、group、isp、candidates_tested、best_ip、best_latency、previous_ip、单流/多流
@@ -121,7 +121,7 @@ AllAvg/CT/CU/CM，CNAME 与官方抽样、离线种子的 IP 无 tag，全组
   `previous.json`（未分组的 legacy 组是 `groups/default/`），延迟缓存在 `latency_cache.json`（按 IP 存，
   60 分钟内只测新增/过期 IP，见下）。
 
-## 候选池来源可配与 .1 过滤（模型 1.1.0，IP池 tab）
+## 候选池来源可配与 .1 过滤（模型 1.1.0，IP源配置 tab）
 
 内置的 net 段与优选 CNAME 原来写死在代码/文件里，现在都展示
 到界面上，来源结构（CNAME / VPS789 / 官方抽样）不动，只换输入：
