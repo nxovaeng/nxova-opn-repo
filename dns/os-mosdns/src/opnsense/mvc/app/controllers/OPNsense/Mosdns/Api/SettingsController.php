@@ -27,9 +27,11 @@ class SettingsController extends ApiMutableModelControllerBase
         $result = $this->searchBase('rulegroups.group', null, null, function ($record) use ($source, $type) {
             return (string)$record->source === $source && (string)$record->type === $type;
         });
-        // attach each group's stored rule count (content column shows it)
+        // attach each group's stored rule count (content column shows it);
+        // pass this grid's source so only that source's file is counted --
+        // the other source's empty placeholder file must not overwrite it
         $counts = [];
-        $raw = trim((string)(new Backend())->configdRun('mosdns rules group_counts'));
+        $raw = trim((string)(new Backend())->configdpRun('mosdns rules group_counts', [$source]));
         $data = json_decode($raw, true);
         if (is_array($data) && isset($data['counts']) && is_array($data['counts'])) {
             $counts = $data['counts'];

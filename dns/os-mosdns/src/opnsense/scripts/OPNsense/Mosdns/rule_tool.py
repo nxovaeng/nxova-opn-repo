@@ -16,7 +16,7 @@ Usage:
   rule_tool.py install_group <uuid> <staging>
   rule_tool.py fetch_group <uuid> <url>
   rule_tool.py delete_group <uuid>
-  rule_tool.py group_counts
+  rule_tool.py group_counts <local|remote>
   rule_tool.py export <manifest.json>
   rule_tool.py validate                  (content on stdin)
 """
@@ -444,18 +444,33 @@ def cmd_test(domain, staging):
             print(json.dumps(result, ensure_ascii=False))
 
 
-def cmd_group_counts():
-    """{uuid: rule count} for every stored group (local .txt + remote
-    .cache.txt), so the grids can show a plain count per group."""
+def cmd_group_counts(source):
+    """{uuid: rule count} for the stored groups of one source, so the
+    grids can show a plain count per group. The source is required:
+    both <uuid>.txt and <uuid>.cache.txt can exist for the same group
+    (+POST_INSTALL creates empty placeholders for both, whichever the
+    group's source), so counting every file into one uuid-keyed dict
+    lets the empty placeholder overwrite the real content count --
+    or not, depending on directory scan order. The grids are already
+    split by source, so the caller passes it and only that source's
+    file is counted, matching what get_group reads for the modal."""
+    if source == 'remote':
+        suffix = '.cache.txt'
+    elif source == 'local':
+        suffix = '.txt'
+    else:
+        print(json.dumps({'result': 'failed',
+                          'error': 'source must be local or remote'},
+                         ensure_ascii=False))
+        return
     counts = {}
     if os.path.isdir(GROUPS_DIR):
         for name in os.listdir(GROUPS_DIR):
-            if name.endswith('.cache.txt'):
-                uuid = name[:-len('.cache.txt')]
-            elif name.endswith('.txt'):
-                uuid = name[:-len('.txt')]
-            else:
+            if not name.endswith(suffix):
                 continue
+            if source == 'local' and name.endswith('.cache.txt'):
+                continue  # remote cache, not this source's content file
+            uuid = name[:-len(suffix)]
             try:
                 with open(os.path.join(GROUPS_DIR, name), encoding='utf-8',
                           errors='replace') as f:
@@ -482,8 +497,8 @@ def main():
         cmd_delete_group(sys.argv[2])
     elif cmd == 'prepare' and len(sys.argv) == 3:
         cmd_prepare(sys.argv[2])
-    elif cmd == 'group_counts':
-        cmd_group_counts()
+    elif cmd == 'group_counts' and len(sys.argv) == 3:
+        cmd_group_counts(sys.argv[2])
     elif cmd == 'export' and len(sys.argv) == 3:
         cmd_export(sys.argv[2])
     elif cmd == 'validate':
