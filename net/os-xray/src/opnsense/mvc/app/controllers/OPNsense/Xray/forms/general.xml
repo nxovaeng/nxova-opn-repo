@@ -53,4 +53,16 @@
         <type>dropdown</type>
         <help>节点组健康探测（observatory）用的 generate_204 地址，仅在有可生成的节点组时生效。只测连通与延迟，不测带宽；leastPing 按此延迟选节点，成员全不可用时走组内 fallback。</help>
     </field>
+    <field>
+        <id>xray.general.speed_test_url_primary</id>
+        <label>测速主地址</label>
+        <type>text</type>
+        <help>节点出口探测的下载测速主地址，大文件直链（http/https）。先测主地址，成功不测备地址；失败或下载量不足才切备地址。限量 20MB、限时 12 秒。默认 cachefly 100mb.test，失效时改这里。</help>
+    </field>
+    <field>
+        <id>xray.general.speed_test_url_fallback</id>
+        <label>测速备地址</label>
+        <type>text</type>
+        <help>测速备地址，主地址失败时才测，限量 10MB、限时 8 秒。默认 Cloudflare __down。留空表示不兜底。</help>
+    </field>
 </form>

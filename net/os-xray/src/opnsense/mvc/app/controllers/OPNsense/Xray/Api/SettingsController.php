@@ -15,6 +15,77 @@ class SettingsController extends ApiMutableModelControllerBase
     protected static $internalModelClass = '\OPNsense\Xray\Xray';
 
     /**
+     * Validate a speed-test URL from general settings. The URL is
+     * fetched through the probed node by curl in probe_node.py, so it
+     * must be a plain http/https URL: no whitespace/control chars, no
+     * shell/curl-option metacharacters, no userinfo, a real host.
+     * Returns an error string, or null when valid. probe_node.py
+     * re-validates with the same rules (defense in depth); the model
+     * Mask is the first line at save time.
+     */
+    private function speedUrlError($url, $allowEmpty)
+    {
+        if ($url === '') {
+            return $allowEmpty ? null : '不能为空（填大文件直链 http/https 地址）';
+        }
+        if (preg_match('/[\s\x00-\x1F\x7F\\\\"\'`$<>^{|}#]/', $url)) {
+            return '含空格或非法字符，只接受不带参数注入风险的 http/https 直链';
+        }
+        if (!preg_match('#^https?://#i', $url)) {
+            return '只接受 http:// 或 https:// 地址';
+        }
+        $parts = parse_url($url);
+        if ($parts === false || empty($parts['host'])) {
+            return '地址格式无效，缺少主机名';
+        }
+        if (isset($parts['user']) || isset($parts['pass'])) {
+            return '地址不能带用户名/密码';
+        }
+        if (isset($parts['port']) && ($parts['port'] < 1 || $parts['port'] > 65535)) {
+            return '端口无效';
+        }
+        $host = $parts['host'];
+        if ($host[0] === '[') {
+            if (!filter_var(trim($host, '[]'), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
+                return 'IPv6 主机地址无效';
+            }
+        } elseif (!filter_var($host, FILTER_VALIDATE_IP)
+            && !preg_match('/^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$/', $host)) {
+            return '主机名无效';
+        }
+        return null;
+    }
+
+    /**
+     * Settings save: reject bad speed-test URLs with a field-level
+     * message before the base class persists anything. Only fields
+     * actually present in the POST are checked, so unrelated saves
+     * are untouched.
+     */
+    public function setAction()
+    {
+        if ($this->request->isPost() && $this->request->hasPost('xray')) {
+            $data = $this->request->getPost('xray');
+            $general = (is_array($data) && isset($data['general']) && is_array($data['general']))
+                ? $data['general'] : [];
+            $validations = [];
+            foreach (['speed_test_url_primary' => false,
+                      'speed_test_url_fallback' => true] as $field => $allowEmpty) {
+                if (isset($general[$field])) {
+                    $err = $this->speedUrlError((string)$general[$field], $allowEmpty);
+                    if ($err !== null) {
+                        $validations['xray.general.' . $field] = $err;
+                    }
+                }
+            }
+            if (!empty($validations)) {
+                return ['result' => 'failed', 'validations' => $validations];
+            }
+        }
+        return parent::setAction();
+    }
+
+    /**
      * Find an ArrayField item by its container uuid (iterateItems keys).
      */
     private function findByUuid($collection, $uuid)
@@ -1636,6 +1707,24 @@ class SettingsController extends ApiMutableModelControllerBase
         if ($nd === null) {
             return ['ok' => false, 'error' => '节点不存在'];
         }
+        // Speed-test primary/fallback URLs come from general settings
+        // (never from the client). Validate here and again in the
+        // script; an invalid configured value is an explicit error,
+        // never silently replaced by the built-in default. They ride
+        // inside the node JSON parameter, so no URL is ever spliced
+        // into a shell command line.
+        $speedPrimary = (string)$mdl->general->speed_test_url_primary;
+        $speedFallback = (string)$mdl->general->speed_test_url_fallback;
+        $err = $this->speedUrlError($speedPrimary, false);
+        if ($err !== null) {
+            return ['ok' => false, 'error' => '测速主地址配置非法：' . $err . '（在设置页修正）'];
+        }
+        $err = $this->speedUrlError($speedFallback, true);
+        if ($err !== null) {
+            return ['ok' => false, 'error' => '测速备地址配置非法：' . $err . '（在设置页修正）'];
+        }
+        $nd['_speed_primary'] = $speedPrimary;
+        $nd['_speed_fallback'] = $speedFallback;
         // Probe endpoint is an allowlisted key, never a raw URL from
         // the client (the temp xray would fetch it through the node).
         $probe = $this->request->getPost('probe');

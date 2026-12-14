@@ -17,11 +17,18 @@ refused":
      IPv6 address, so an error page (e.g. a 403 HTML body) is reported
      as a failure instead of surfacing as a bogus egress IP. All
      endpoints failing only marks the egress unknown; speed still runs.
-  3. download speed: cachefly 100mb.test with a Range cap (20 MB) and
-     a time cap, falling back to Cloudflare __down (10 MB). Speed is
-     bytes / (total - time-to-first-byte), dropping handshake and slow
-     start; a timeout with enough partial bytes still yields a usable
-     average. Total downloaded bytes per probe are capped (~30 MB).
+  3. download speed: primary URL from general settings
+     (speed_test_url_primary, default cachefly 100mb.test), falling
+     back to speed_test_url_fallback (default Cloudflare __down;
+     empty = no fallback) only when the primary fails or downloads
+     too little; a primary success never runs the fallback. Each
+     attempt is byte-capped (primary 20 MB, fallback 10 MB) by
+     streaming the body and stopping at the cap -- a Range request
+     is sent, but the cap holds even when the server ignores Range
+     (--max-filesize cannot do this: with a Content-Length it
+     rejects the whole transfer instead of truncating it). Speed is
+     bytes / (end - first body byte), dropping handshake; a timeout
+     with enough partial bytes still yields a usable average.
 The temp xray is terminated and the temp dir removed in all cases.
 This is an on-demand, single-node probe (no bulk probing, so no
 rate-limit concern on the echo/speed endpoints).
@@ -34,6 +41,10 @@ Worst-case wall time (dead node, everything timing out):
 Usage: probe_node.py '<json node fields>' [endpoint-key]
   endpoint-key: cloudflare (default), ifconfig, ipify, ipsb, ipinfo,
     checkip, icanhazip. It is only the FIRST egress endpoint tried.
+  Speed URLs ride in the node JSON as _speed_primary/_speed_fallback
+  (from general settings, validated in PHP and again here); absent
+  keys mean the built-in defaults. An invalid configured URL is an
+  explicit speed-segment error, never silently replaced.
 Output: one JSON object. Backward-compatible fields: ok, ip, loc,
   trace_ms (successful egress endpoint ms), speed_mbps, error.
   New fields: partial, delay_ms, delay_source, delay_error,
@@ -46,12 +57,15 @@ Output: one JSON object. Backward-compatible fields: ok, ip, loc,
 import ipaddress
 import json
 import os
+import re
+import select
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from generate_config import (  # noqa: E402
@@ -89,15 +103,16 @@ PROBE_ENDPOINTS = {
 IP_TIMEOUT_FIRST = 5
 IP_TIMEOUT_REST = 4
 
-# Segment 3: (source, url, range cap or None, timeout seconds).
-SPEED_ATTEMPTS = [
-    ('cachefly', 'https://cachefly.cachefly.net/100mb.test',
-     '0-20971519', 12),
-    ('cloudflare', 'https://speed.cloudflare.com/__down?bytes=10000000',
-     None, 8),
-]
+# Segment 3: primary/fallback speed URLs are configurable in general
+# settings; these are the defaults (also the model defaults).
+SPEED_DEFAULT_PRIMARY = 'https://cachefly.cachefly.net/100mb.test'
+SPEED_DEFAULT_FALLBACK = 'https://speed.cloudflare.com/__down?bytes=10000000'
+SPEED_PRIMARY_CAP = 20 * 1024 * 1024
+SPEED_PRIMARY_TIMEOUT = 12
+SPEED_FALLBACK_CAP = 10 * 1024 * 1024
+SPEED_FALLBACK_TIMEOUT = 8
 SPEED_MIN_BYTES = 262144      # below this a partial download is noise
-SPEED_MIN_WINDOW = 0.5        # seconds after first byte for the ratio
+SPEED_MIN_WINDOW = 0.1        # seconds after first byte for the ratio
 START_TIMEOUT = 10
 
 
@@ -181,29 +196,78 @@ def endpoint_order(selected):
     return keys
 
 
-def compute_speed_mbps(size_bytes, time_total, time_ttfb, speed_download):
-    """Mbps from a (possibly partial) download, or None when unusable.
+def validate_speed_url(url, allow_empty):
+    """Error string for a configured speed URL, or None when valid.
 
-    Prefers bytes/(total-ttfb) to drop handshake + slow start; falls
-    back to curl's speed_download when the post-first-byte window is
-    too small to divide by. Tiny downloads are noise, not a speed.
+    Mirrors SettingsController::speedUrlError. The URL is fetched by
+    curl through the node; only plain http/https direct links pass:
+    no whitespace/control/shell metacharacters, no userinfo, a real
+    host. It is also passed to curl after '--' with --proto pinned,
+    so it can never be read as an option or another scheme.
+    """
+    if not isinstance(url, str):
+        return '不是文本地址'
+    if url == '':
+        return None if allow_empty else '不能为空（填大文件直链 http/https 地址）'
+    if re.search(r'[\s\x00-\x1f\x7f\\\\"\'`$<>^{|}#]', url):
+        return '含空格或非法字符，只接受不带参数注入风险的 http/https 直链'
+    if not re.match(r'^https?://', url, re.I):
+        return '只接受 http:// 或 https:// 地址'
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ''
+        port = parts.port
+    except ValueError:
+        return '地址格式无效'
+    if not host:
+        return '地址格式无效，缺少主机名'
+    if parts.username or parts.password:
+        return '地址不能带用户名/密码'
+    if port is not None and not 1 <= port <= 65535:
+        return '端口无效'
+    if ':' in host:  # IPv6 literal (urlsplit strips the brackets)
+        if not is_ip(host):
+            return 'IPv6 主机地址无效'
+    elif not is_ip(host) and not re.fullmatch(
+            r'[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?'
+            r'(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*', host):
+        return '主机名无效'
+    return None
+
+
+def speed_attempts(primary, fallback):
+    """[(label, url, byte cap, timeout)] in try order.
+
+    Labels name the actual source: the built-in defaults keep their
+    familiar names, a custom URL is labelled by role + host so the
+    result shows which configured address produced the number.
+    """
+    def label(role, url, default, default_name):
+        if url == default:
+            return default_name
+        return '%s（%s）' % (role, urlsplit(url).hostname or url)
+    attempts = [(label('主地址', primary, SPEED_DEFAULT_PRIMARY, 'cachefly'),
+                 primary, SPEED_PRIMARY_CAP, SPEED_PRIMARY_TIMEOUT)]
+    if fallback:
+        attempts.append(
+            (label('备地址', fallback, SPEED_DEFAULT_FALLBACK, 'cloudflare'),
+             fallback, SPEED_FALLBACK_CAP, SPEED_FALLBACK_TIMEOUT))
+    return attempts
+
+
+def compute_speed_mbps(size_bytes, window_seconds):
+    """Mbps from bytes over the post-first-byte window, or None.
+
+    Tiny downloads and near-zero windows are noise, not a speed.
     """
     try:
         size = float(size_bytes)
-        total = float(time_total)
-        ttfb = float(time_ttfb)
-        spd = float(speed_download)
+        window = float(window_seconds)
     except (TypeError, ValueError):
         return None
-    if size < SPEED_MIN_BYTES:
+    if size < SPEED_MIN_BYTES or window < SPEED_MIN_WINDOW:
         return None
-    window = total - ttfb
-    if window >= SPEED_MIN_WINDOW:
-        mbps = size * 8 / window / 1e6
-    elif spd > 0:
-        mbps = spd * 8 / 1e6
-    else:
-        return None
+    mbps = size * 8 / window / 1e6
     if mbps <= 0:
         return None
     return round(mbps, 2) if mbps < 10 else round(mbps, 1)
@@ -336,37 +400,112 @@ def probe_egress(proxy, selected):
             'ip_error': '; '.join(errors), 'ip_errors': errors}
 
 
-def probe_speed(proxy):
-    """Segment 3: cachefly Range-capped, Cloudflare __down fallback."""
-    errors = []
-    for name, url, range_cap, timeout in SPEED_ATTEMPTS:
-        args = ['-sS', '-o', '/dev/null',
-                '-w', '%{http_code} %{time_total} %{time_starttransfer} '
-                      '%{size_download} %{speed_download}',
-                '-A', USER_AGENT, '--proxy', proxy,
-                '--max-time', str(timeout)]
-        if range_cap:
-            args += ['-r', range_cap]
-        args.append(url)
-        rc, out, err = run_curl(args, timeout)
-        parts = (out or '').strip().split()
-        code = parts[0] if parts else ''
-        nums = parts[1:5] if len(parts) >= 5 else []
-        size = 0
+def download_capped(proxy, url, cap, timeout):
+    """Stream a download through the proxy, hard-capped at cap bytes.
+
+    Sends a Range request for the first cap bytes, but enforces the
+    cap while reading, so a server that ignores Range (200 + full
+    file) is cut off at the cap instead of downloading unbounded
+    until the time cap. Returns (http_code, size, window, rc, err);
+    window is first-body-byte to end, the speed denominator.
+    """
+    hdr = tempfile.NamedTemporaryFile(prefix='xray-probe-hdr-',
+                                      delete=False)
+    hdr_path = hdr.name
+    hdr.close()
+    args = ['-sS', '-L', '--proto', '=http,https',
+            '--proto-redir', '=http,https',
+            '-D', hdr_path, '-r', '0-%d' % (cap - 1),
+            '-A', USER_AGENT, '--proxy', proxy,
+            '--max-time', str(timeout), '--', url]
+    size = 0
+    first_at = None
+    end_at = None
+    rc = -1
+    err = ''
+    proc = None
+    try:
+        proc = subprocess.Popen([find_curl()] + args,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+        fd = proc.stdout.fileno()
+        deadline = time.monotonic() + timeout + 5
+        while size < cap:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            ready, _, _ = select.select([fd], [], [], min(remaining, 1.0))
+            if not ready:
+                if proc.poll() is not None:
+                    break
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break  # EOF
+            now = time.monotonic()
+            if first_at is None:
+                first_at = now
+            size += len(chunk)
+            end_at = now
+            if size >= cap:
+                size = cap
+                break
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        rc = proc.returncode
+        err = proc.stderr.read().decode('utf-8', 'replace')
+    except OSError as e:
+        err = str(e)
+    finally:
+        code = ''
         try:
-            size = int(float(nums[2])) if len(nums) > 2 else 0
-        except ValueError:
-            size = 0
-        # An error page's bytes are not a speed, whatever curl counted.
+            with open(hdr_path, 'rb') as f:
+                heads = f.read().decode('utf-8', 'replace')
+            codes = re.findall(r'^HTTP/\S+ (\d{3})', heads, re.M)
+            if codes:
+                code = codes[-1]  # after redirects, the final response
+        except OSError:
+            pass
+        try:
+            os.unlink(hdr_path)
+        except OSError:
+            pass
+    window = (end_at - first_at) if (first_at is not None
+                                     and end_at is not None) else 0
+    # A single-chunk download has end == first; give it the time from
+    # process start is not known here, so window stays 0 and the
+    # min-window guard rejects it unless more chunks arrived.
+    return code, size, window, rc, err
+
+
+def probe_speed(proxy, primary, fallback):
+    """Segment 3: configured primary, fallback only on failure."""
+    err = validate_speed_url(primary, False)
+    if err:
+        return {'speed_mbps': None, 'speed_source': '', 'speed_bytes': 0,
+                'speed_error': '测速主地址配置非法：%s（在设置页修正）' % err}
+    err = validate_speed_url(fallback, True)
+    if err:
+        return {'speed_mbps': None, 'speed_source': '', 'speed_bytes': 0,
+                'speed_error': '测速备地址配置非法：%s（在设置页修正）' % err}
+    errors = []
+    for name, url, cap, timeout in speed_attempts(primary, fallback):
+        code, size, window, rc, err = download_capped(proxy, url, cap,
+                                                      timeout)
+        # An error page's bytes are not a speed, whatever was counted.
         if code not in ('200', '206'):
             if code and code != '000':
                 errors.append('%s: HTTP %s' % (name, code))
             else:
                 errors.append('%s: %s' % (name, curl_error(rc, err, timeout)))
             continue
-        mbps = compute_speed_mbps(nums[2], nums[0], nums[1], nums[3]) \
-            if len(nums) == 4 else None
-        if mbps is not None and rc in (0, 28):
+        mbps = compute_speed_mbps(size, window)
+        if mbps is not None:
             return {'speed_mbps': mbps, 'speed_source': name,
                     'speed_bytes': size, 'speed_error': ''}
         if size > 0:
@@ -395,6 +534,8 @@ def main():
     selected = sys.argv[2] if len(sys.argv) > 2 else 'cloudflare'
     if selected not in PROBE_ENDPOINTS:
         selected = 'cloudflare'
+    speed_primary = nd.pop('_speed_primary', SPEED_DEFAULT_PRIMARY)
+    speed_fallback = nd.pop('_speed_fallback', SPEED_DEFAULT_FALLBACK)
     cfg, port = build_probe_config(nd)
     if cfg is None:
         print(json.dumps(empty_result('节点出站构建失败')))
@@ -426,7 +567,7 @@ def main():
         result = {}
         result.update(probe_delay(proxy))
         result.update(probe_egress(proxy, selected))
-        result.update(probe_speed(proxy))
+        result.update(probe_speed(proxy, speed_primary, speed_fallback))
         failures = []
         if result['delay_ms'] is None:
             failures.append('204 延迟失败（%s）' % result['delay_error'])

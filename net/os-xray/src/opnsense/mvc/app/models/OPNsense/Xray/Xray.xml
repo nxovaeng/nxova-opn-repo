@@ -1,6 +1,6 @@
 <model>
     <mount>//OPNsense/xray</mount>
-    <version>1.8.0</version>
+    <version>1.9.0</version>
     <description>Xray-core routing engine manager (custom config, no conflict with official package)</description>
     <items>
         <general>
@@ -66,6 +66,17 @@
                 </OptionValues>
                 <help>节点组健康探测地址，仅在有可生成的节点组时生效。observatory 只测连通与延迟（generate_204），不测带宽；leastPing 按此延迟选节点，成员全不可用时走组内 fallback。</help>
             </observatory_probe_url>
+            <speed_test_url_primary type="TextField">
+                <default>https://cachefly.cachefly.net/100mb.test</default>
+                <Required>Y</Required>
+                <Mask>/^https?:\/\/[A-Za-z0-9._~:\/?#\[\]@!&amp;()*+,;=%-]+$/</Mask>
+                <help>节点出口探测的测速主地址：大文件直链（http/https）。先测主地址，成功就不再测备地址；失败或下载量不足才切备地址。下载限量 20MB、限时 12 秒，服务器不支持 Range 也不会下满整个文件。地址失效时改这里即可，不用等新版。</help>
+            </speed_test_url_primary>
+            <speed_test_url_fallback type="TextField">
+                <default>https://speed.cloudflare.com/__down?bytes=10000000</default>
+                <Mask>/^(https?:\/\/[A-Za-z0-9._~:\/?#\[\]@!&amp;()*+,;=%-]+)?$/</Mask>
+                <help>测速备地址：主地址失败或下载量不足时才测，限量 10MB、限时 8 秒。留空表示不兜底（主地址失败则测速段失败，其余探测段不受影响）。</help>
+            </speed_test_url_fallback>
         </general>
         <nodes>
             <node type="ArrayField">
