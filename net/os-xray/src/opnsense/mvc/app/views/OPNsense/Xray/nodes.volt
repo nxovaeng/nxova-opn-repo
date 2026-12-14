@@ -452,7 +452,8 @@
             });
         });
 
-        // ---- single-node egress probe (temp config, trace IP + download speed) ----
+        // ---- single-node egress probe: 204 delay + egress IP + speed,
+        // three independent segments, partial failure shown per segment ----
         $(document).on('click', '.node-probe', function() {
             var $btn = $(this);
             var uuid = $btn.data('uuid');
@@ -461,14 +462,47 @@
             $btn.prop('disabled', true).text('探测中…');
             ajaxCall(url="/api/xray/settings/probeNode", sendData={uuid: uuid, probe: $("#probeAddrSel").val()}, callback=function(data, status) {
                 $btn.prop('disabled', false).text('出口探测');
-                if (data && data['ok']) {
-                    var msg = tag + '：出口 ' + data['ip'] + (data['loc'] ? '（' + data['loc'] + '）' : '');
-                    msg += (data['speed_mbps'] !== null && data['speed_mbps'] !== undefined) ? '，下载 ' + data['speed_mbps'] + ' Mbps' : '，速度未测到';
-                    msg += '。';
-                    $r.removeClass("hidden alert-danger").addClass("alert alert-success").text(msg);
+                data = data || {};
+                var segs = [], failed = 0;
+                if (data['delay_ms'] !== null && data['delay_ms'] !== undefined) {
+                    segs.push('204 延迟 ' + data['delay_ms'] + ' ms' + (data['delay_source'] ? '（' + data['delay_source'] + '）' : ''));
                 } else {
-                    $r.removeClass("hidden alert-success").addClass("alert alert-danger").text(tag + '：探测失败：' + ((data && data['error']) || '未知错误') + '。');
+                    failed++;
+                    segs.push('204 延迟失败' + (data['delay_error'] ? '（' + data['delay_error'] + '）' : ''));
                 }
+                if (data['ip']) {
+                    var ipSeg = '出口 ' + data['ip'];
+                    var ipMeta = [];
+                    if (data['loc']) ipMeta.push(data['loc']);
+                    if (data['ip_source']) ipMeta.push(data['ip_source']);
+                    if (ipMeta.length) ipSeg += '（' + ipMeta.join('，') + '）';
+                    segs.push(ipSeg);
+                } else {
+                    failed++;
+                    segs.push('出口未知' + (data['ip_error'] ? '（' + data['ip_error'] + '）' : ''));
+                }
+                if (data['speed_mbps'] !== null && data['speed_mbps'] !== undefined) {
+                    var spSeg = '下载 ' + data['speed_mbps'] + ' Mbps';
+                    var spMeta = [];
+                    if (data['speed_source']) spMeta.push(data['speed_source']);
+                    if (data['speed_bytes']) spMeta.push((data['speed_bytes'] / 1048576).toFixed(1) + ' MB');
+                    if (spMeta.length) spSeg += '（' + spMeta.join('，') + '）';
+                    segs.push(spSeg);
+                } else {
+                    failed++;
+                    segs.push('速度未测到' + (data['speed_error'] ? '（' + data['speed_error'] + '）' : ''));
+                }
+                // Failure before all segments (temp xray start etc.)
+                // carries one top-level error and no segment errors.
+                if (failed === 3 && !data['delay_error'] && !data['ip_error'] && !data['speed_error'] && data['error']) {
+                    segs = ['探测失败：' + data['error']];
+                }
+                // .text() escapes everything; segment errors carry raw
+                // curl/endpoint text and must never become markup.
+                var cls = failed === 0 ? 'alert-success' : (failed === 3 ? 'alert-danger' : 'alert-warning');
+                $r.removeClass("hidden alert-success alert-warning alert-danger")
+                  .addClass("alert " + cls)
+                  .text(tag + '：' + segs.join('；') + '。');
             });
         });
 
@@ -584,7 +618,7 @@
             </tfoot>
         </table>
         <div style="margin-top: 10px;" class="clearfix">
-            <span>探测地址：
+            <span>出口探测首选地址（失败自动换其他端点）：
                 <select id="probeAddrSel" class="form-control input-sm" style="display: inline-block; width: auto;">
                     <option value="cloudflare">Cloudflare trace（带地区）</option>
                     <option value="ifconfig">ifconfig.me（纯 IP）</option>
@@ -599,7 +633,7 @@
         </div>
         <div style="margin-top: 10px;">
             <span id="pingResult" class="text-muted"></span>
-            <div id="probeResult" class="hidden" style="margin-top: 5px; margin-bottom: 0;"></div>
+            <div id="probeResult" class="hidden" style="margin-top: 5px; margin-bottom: 0; overflow-wrap: anywhere;"></div>
         </div>
     </div>
     <div id="subscriptions" class="tab-pane fade">
