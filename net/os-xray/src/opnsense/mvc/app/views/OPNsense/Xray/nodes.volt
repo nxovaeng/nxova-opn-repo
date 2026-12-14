@@ -3,6 +3,25 @@
  # All rights reserved.
  #}
 
+<style>
+    /* UIBootgrid replaces the <table> with a Tabulator div; theme CSS
+       (.tabulator-row .tabulator-cell) defaults cells to
+       nowrap+ellipsis. Wrap instead so long tag/address/member text
+       stays fully visible. Column widths below are em for fixed
+       columns only: core measures data-width via outerWidth() at
+       init, so % collapses in the hidden node-groups tab and
+       overflows by the per-column margin in the visible one.
+       Tag/address/source/members carry no data-width and flex-share
+       the remaining width under layout:'fitColumns'. */
+    #grid-nodes .tabulator-row .tabulator-cell,
+    #grid-nodegroups .tabulator-row .tabulator-cell {
+        white-space: normal;
+        overflow: visible;
+        text-overflow: clip;
+        overflow-wrap: anywhere;
+    }
+</style>
+
 <script>
     function escHtml(s) {
         return $('<div>').text(s == null ? '' : String(s)).html();
@@ -938,19 +957,19 @@
             <thead>
                 <tr>
                     <th data-column-id="uuid" data-type="string" data-identifier="true" data-visible="false">ID</th>
-                    <th data-column-id="enabled" data-width="6em" data-type="string" data-formatter="rowtoggle">启用</th>
-                    <th data-column-id="tag" data-type="string">标签</th>
-                    <th data-column-id="protocol" data-type="string" data-formatter="protocolFmt">协议</th>
-                    <th data-column-id="address" data-type="string">地址</th>
-                    <th data-column-id="port" data-type="string" data-width="6em">端口</th>
-                    <th data-column-id="network" data-type="string" data-width="6em">传输</th>
-                    <th data-column-id="security" data-type="string" data-width="6em">安全</th>
-                    <th data-column-id="sub_id" data-type="string" data-width="6em" data-formatter="sourceFmt">来源</th>
-                    <th data-column-id="latency" data-type="string" data-width="7em" data-sortable="false" data-formatter="latencyFmt">延迟</th>
-                    <th data-column-id="active" data-type="string" data-width="4em" data-sortable="false" data-formatter="activeFmt">活动</th>
-                    <th data-column-id="ping" data-type="string" data-width="6em" data-sortable="false" data-formatter="pingFmt">连通测试</th>
-                    <th data-column-id="probe" data-type="string" data-width="8em" data-sortable="false" data-formatter="probeFmt">出口探测</th>
-                    <th data-column-id="commands" data-width="7em" data-formatter="nodeCommandsFmt" data-sortable="false">操作</th>
+                    <th data-column-id="enabled" data-width="4em" data-type="string" data-formatter="rowtoggle">启用</th>
+                    <th data-column-id="tag" data-min-width="70" data-type="string">标签</th>
+                    <th data-column-id="protocol" data-width="8em" data-type="string" data-formatter="protocolFmt">协议</th>
+                    <th data-column-id="address" data-min-width="70" data-type="string">地址</th>
+                    <th data-column-id="port" data-width="4em" data-type="string">端口</th>
+                    <th data-column-id="network" data-width="4.5em" data-type="string">传输</th>
+                    <th data-column-id="security" data-width="5em" data-type="string">安全</th>
+                    <th data-column-id="sub_id" data-min-width="70" data-type="string" data-formatter="sourceFmt">来源</th>
+                    <th data-column-id="latency" data-width="5.5em" data-type="string" data-sortable="false" data-formatter="latencyFmt">延迟</th>
+                    <th data-column-id="active" data-width="3em" data-type="string" data-sortable="false" data-formatter="activeFmt">活动</th>
+                    <th data-column-id="ping" data-width="6em" data-type="string" data-sortable="false" data-formatter="pingFmt">连通测试</th>
+                    <th data-column-id="probe" data-width="6em" data-type="string" data-sortable="false" data-formatter="probeFmt">出口探测</th>
+                    <th data-column-id="commands" data-width="6.5em" data-formatter="nodeCommandsFmt" data-sortable="false">操作</th>
                 </tr>
             </thead>
             <tbody></tbody>
@@ -991,13 +1010,13 @@
                     <thead>
                         <tr>
                             <th data-column-id="uuid" data-type="string" data-identifier="true" data-visible="false">ID</th>
-                            <th data-column-id="enabled" data-width="6em" data-type="string" data-formatter="groupToggleFmt">启用</th>
-                            <th data-column-id="name" data-type="string">组名</th>
-                            <th data-column-id="members" data-type="string" data-formatter="membersFmt">成员</th>
-                            <th data-column-id="strategy" data-type="string" data-width="12em" data-formatter="strategyFmt">策略</th>
-                            <th data-column-id="probe_interval" data-type="string" data-width="7em">探测间隔</th>
-                            <th data-column-id="fallback" data-type="string" data-width="12em" data-formatter="fallbackFmt">兜底</th>
-                            <th data-column-id="commands" data-width="7em" data-formatter="groupCommandsFmt" data-sortable="false">操作</th>
+                            <th data-column-id="enabled" data-width="4em" data-type="string" data-formatter="groupToggleFmt">启用</th>
+                            <th data-column-id="name" data-width="12em" data-type="string">组名</th>
+                            <th data-column-id="members" data-min-width="120" data-type="string" data-formatter="membersFmt">成员</th>
+                            <th data-column-id="strategy" data-width="10.5em" data-type="string" data-formatter="strategyFmt">策略</th>
+                            <th data-column-id="probe_interval" data-width="6em" data-type="string">探测间隔</th>
+                            <th data-column-id="fallback" data-width="9em" data-type="string" data-formatter="fallbackFmt">兜底</th>
+                            <th data-column-id="commands" data-width="6.5em" data-formatter="groupCommandsFmt" data-sortable="false">操作</th>
                         </tr>
                     </thead>
                     <tbody></tbody>
