@@ -28,16 +28,26 @@ class SettingsController extends ApiMutableModelControllerBase
     }
 
     /**
-     * Outbound values that are NOT node tags: '' and 'proxy-default' mean
-     * the active node, 'direct'/'block' are generator builtins, 'dns-out'
-     * is a legacy value no template emits. A rule pointing at one of
-     * these never references a node, so node deletion/rename must not
-     * rewrite it (and a node literally tagged e.g. 'direct' cannot be
-     * referenced unambiguously anyway).
-     * general.default_outbound needs no handling here: it is an
-     * OptionField limited to proxy-default/direct/block, never a node
-     * tag. The only node references in the model are rules'
-     * outbound_tag (by tag) and general.active_node (by uuid).
+     * Outbound values that are NOT node tags: '' means the active node
+     * (or the default group when general.default_outbound is a group),
+     * 'proxy-default' pins the active node, 'direct'/'block' are
+     * generator builtins, 'dns-out' is a legacy value no template
+     * emits. A rule pointing at one of these never references a node,
+     * so node deletion/rename must not rewrite it (and a node
+     * literally tagged e.g. 'direct' cannot be referenced
+     * unambiguously anyway).
+     *
+     * Reference surface (model 1.8.0, four places):
+     *  1. rules' outbound_tag: node tag, 'group:<uuid>', builtin, or
+     *     '' (active node / default group);
+     *  2. general.active_node: node uuid;
+     *  3. general.default_outbound: proxy-default/direct/block or
+     *     'group:<uuid>' (never a node tag);
+     *  4. nodegroups' members (comma-separated node uuids) and
+     *     fallback (''/direct/block/'node:<uuid>').
+     * Node deletion/rename must keep all four consistent; group
+     * deletion must fix 1 and 3. 'group:<uuid>' is never a node tag:
+     * danglingRules/remapRenamedNodeRefs skip it explicitly.
      */
     private function builtinOutbounds()
     {
@@ -92,6 +102,9 @@ class SettingsController extends ApiMutableModelControllerBase
         $out = [];
         foreach ($mdl->rules->rule->iterateItems() as $ruleUuid => $rule) {
             $t = (string)$rule->outbound_tag;
+            if (strpos($t, 'group:') === 0) {
+                continue; // node-group reference, never a node tag
+            }
             if (!isset($removedTags[$t]) || in_array($t, $builtins, true)
                 || isset($remaining[$t])) {
                 continue;
@@ -152,6 +165,9 @@ class SettingsController extends ApiMutableModelControllerBase
         $remappedEnabled = 0;
         foreach ($mdl->rules->rule->iterateItems() as $rule) {
             $t = (string)$rule->outbound_tag;
+            if (strpos($t, 'group:') === 0) {
+                continue; // node-group reference, never a node tag
+            }
             if (!isset($renameMap[$t]) || in_array($t, $builtins, true)
                 || isset($remaining[$t])) {
                 continue;
@@ -179,6 +195,292 @@ class SettingsController extends ApiMutableModelControllerBase
     {
         $mdl->serializeToConfig(false, true);
         \OPNsense\Core\Config::getInstance()->save();
+    }
+
+
+    // ---- node groups (model 1.8.0) ----
+
+    /** Comma-separated model value -> trimmed, deduped list. */
+    private function parseCsv($value)
+    {
+        $out = [];
+        foreach (explode(',', (string)$value) as $part) {
+            $part = trim($part);
+            if ($part !== '' && !in_array($part, $out, true)) {
+                $out[] = $part;
+            }
+        }
+        return $out;
+    }
+
+    private function groupMembers($group)
+    {
+        return $this->parseCsv((string)$group->members);
+    }
+
+    /**
+     * Who references a node group: routing rules whose outbound_tag is
+     * 'group:<uuid>' (enabled or not -- a disabled rule re-enabled
+     * later must not resurrect a dangling reference, same convention
+     * as danglingRules) and general.default_outbound.
+     * Returns ['rules' => [describeRule...], 'is_default' => bool].
+     */
+    private function groupRefs($mdl, $groupUuid)
+    {
+        $ref = 'group:' . $groupUuid;
+        $rules = [];
+        foreach ($mdl->rules->rule->iterateItems() as $ruleUuid => $rule) {
+            if ((string)$rule->outbound_tag === $ref) {
+                $rules[] = $this->describeRule($ruleUuid, $rule);
+            }
+        }
+        return [
+            'rules' => $rules,
+            'is_default' => (string)$mdl->general->default_outbound === $ref,
+        ];
+    }
+
+    private function groupIsReferenced($refs)
+    {
+        return !empty($refs['rules']) || !empty($refs['is_default']);
+    }
+
+    /**
+     * Groups an enabled rule or the default outbound actually routes
+     * through right now (group enabled + referenced by an enabled
+     * rule or default_outbound). This is the set whose member changes
+     * alter the generated config (subscription-update touched check,
+     * toggleNode guard); disabled rules/groups do not route.
+     * Returns group uuid => member uuid list.
+     */
+    private function routedGroupMembers($mdl)
+    {
+        $referenced = [];
+        $default = (string)$mdl->general->default_outbound;
+        if (strpos($default, 'group:') === 0) {
+            $referenced[substr($default, 6)] = true;
+        }
+        foreach ($mdl->rules->rule->iterateItems() as $rule) {
+            if ((string)$rule->enabled != '1') {
+                continue;
+            }
+            $t = (string)$rule->outbound_tag;
+            if (strpos($t, 'group:') === 0) {
+                $referenced[substr($t, 6)] = true;
+            }
+        }
+        $out = [];
+        foreach ($mdl->nodegroups->group->iterateItems() as $groupUuid => $group) {
+            if (isset($referenced[$groupUuid])
+                && (string)$group->enabled == '1') {
+                $out[$groupUuid] = $this->groupMembers($group);
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * How deleting $nodeUuids affects node groups: per affected group,
+     * which of the nodes are members, which the fallback points at,
+     * and how many members remain afterwards. Drives the delete
+     * prompts (nodeRefs) and the modeless-delete refusal.
+     */
+    private function nodeGroupRefs($mdl, $nodeUuids)
+    {
+        $tags = [];
+        foreach ($mdl->nodes->node->iterateItems() as $nodeUuid => $node) {
+            $tags[$nodeUuid] = (string)$node->tag;
+        }
+        $out = [];
+        foreach ($mdl->nodegroups->group->iterateItems() as $groupUuid => $group) {
+            $members = $this->groupMembers($group);
+            $memberNodes = [];
+            foreach ($members as $memberUuid) {
+                if (in_array($memberUuid, $nodeUuids, true)) {
+                    $memberNodes[] = [
+                        'uuid' => $memberUuid,
+                        'tag' => $tags[$memberUuid] ?? $memberUuid,
+                    ];
+                }
+            }
+            $fallback = trim((string)$group->fallback);
+            $fallbackNodes = [];
+            if (strpos($fallback, 'node:') === 0) {
+                $fallbackUuid = substr($fallback, 5);
+                if (in_array($fallbackUuid, $nodeUuids, true)) {
+                    $fallbackNodes[] = [
+                        'uuid' => $fallbackUuid,
+                        'tag' => $tags[$fallbackUuid] ?? $fallbackUuid,
+                    ];
+                }
+            }
+            if (empty($memberNodes) && empty($fallbackNodes)) {
+                continue;
+            }
+            $out[] = [
+                'uuid' => $groupUuid,
+                'name' => (string)$group->name,
+                'enabled' => (string)$group->enabled,
+                'is_member' => !empty($memberNodes),
+                'member_nodes' => $memberNodes,
+                'is_fallback' => !empty($fallbackNodes),
+                'fallback_nodes' => $fallbackNodes,
+                'remaining_members' => count($members) - count($memberNodes),
+            ];
+        }
+        return $out;
+    }
+
+    /**
+     * Remove deleted nodes from every group: members lists lose the
+     * uuid, a fallback pointing at a deleted node resets to '' (the
+     * active node -- never silently direct/block). The nodes may
+     * already be deleted from the model; this only edits groups.
+     * Returns ['updated' => groups changed, 'changed' => [uuid...],
+     * 'emptied' => [uuid...] groups whose members became empty].
+     * Caller saves.
+     */
+    private function cleanupGroupsForRemovedNodes($mdl, $nodeUuids)
+    {
+        $updated = 0;
+        $changed = [];
+        $emptied = [];
+        if (empty($nodeUuids)) {
+            return ['updated' => 0, 'changed' => [], 'emptied' => []];
+        }
+        foreach ($mdl->nodegroups->group->iterateItems() as $groupUuid => $group) {
+            $members = $this->groupMembers($group);
+            $kept = array_values(array_diff($members, $nodeUuids));
+            $fallback = trim((string)$group->fallback);
+            $fallbackReset = strpos($fallback, 'node:') === 0
+                && in_array(substr($fallback, 5), $nodeUuids, true);
+            if ($kept === $members && !$fallbackReset) {
+                continue;
+            }
+            $group->members = implode(',', $kept);
+            if ($fallbackReset) {
+                $group->fallback = '';
+            }
+            $updated++;
+            $changed[] = $groupUuid;
+            if (!empty($members) && empty($kept)) {
+                $emptied[] = $groupUuid;
+            }
+        }
+        return ['updated' => $updated, 'changed' => $changed,
+                'emptied' => $emptied];
+    }
+
+    /**
+     * Validate node-group POST data BEFORE addBase/setBase runs (both
+     * persist immediately, so validating afterwards would leave bad
+     * data on disk). $data is the raw 'group' POST array; $selfUuid is
+     * the group being edited (null on add). Returns null when valid,
+     * or ['field' => ..., 'error' => '中文说明'].
+     * Members may be disabled nodes (they just do not route); the
+     * fallback node must exist and not be a member.
+     */
+    private function validateGroupData($mdl, $data, $selfUuid = null)
+    {
+        foreach (['name', 'members', 'strategy', 'fallback',
+                  'probe_interval', 'enabled'] as $field) {
+            if (isset($data[$field]) && !is_scalar($data[$field])) {
+                return ['field' => $field,
+                        'error' => '节点组字段 ' . $field . ' 格式非法。'];
+            }
+        }
+        $name = trim((string)($data['name'] ?? ''));
+        if ($name === '') {
+            return ['field' => 'name', 'error' => '节点组名称不能为空。'];
+        }
+        foreach ($mdl->nodegroups->group->iterateItems() as $groupUuid => $group) {
+            if ($groupUuid !== $selfUuid
+                && trim((string)$group->name) === $name) {
+                return ['field' => 'name',
+                        'error' => '已存在同名节点组「' . $name . '」，请换一个名称。'];
+            }
+        }
+        $members = $this->parseCsv((string)($data['members'] ?? ''));
+        if (empty($members)) {
+            return ['field' => 'members',
+                    'error' => '节点组至少需要 1 个成员节点。'];
+        }
+        $nodeUuids = [];
+        foreach ($mdl->nodes->node->iterateItems() as $nodeUuid => $node) {
+            $nodeUuids[$nodeUuid] = true;
+        }
+        foreach ($members as $memberUuid) {
+            if (!isset($nodeUuids[$memberUuid])) {
+                return ['field' => 'members',
+                        'error' => '成员节点不存在（' . $memberUuid . '），请重新选择成员。'];
+            }
+        }
+        if (isset($data['strategy'])
+            && !in_array((string)$data['strategy'],
+                         ['roundRobin', 'random', 'leastPing'], true)) {
+            return ['field' => 'strategy',
+                    'error' => '选路策略只能是 roundRobin（轮询）、random（随机）或 leastPing（最低探测延迟）。'];
+        }
+        if (isset($data['probe_interval'])
+            && !in_array((string)$data['probe_interval'],
+                         ['30s', '1m', '2m', '5m', '10m'], true)) {
+            return ['field' => 'probe_interval',
+                    'error' => '探测间隔只能是 30s、1m、2m、5m 或 10m。'];
+        }
+        $fallback = trim((string)($data['fallback'] ?? ''));
+        if ($fallback === '' || $fallback === 'direct'
+            || $fallback === 'block') {
+            return null;
+        }
+        if (strpos($fallback, 'group:') === 0) {
+            return ['field' => 'fallback',
+                    'error' => 'fallback 不能指向节点组（包括本组），只能是活动节点、直连、拦截或某个非成员节点。'];
+        }
+        if (strpos($fallback, 'node:') !== 0) {
+            return ['field' => 'fallback',
+                    'error' => 'fallback 取值非法：只能留空（活动节点）、direct、block 或 node:<节点 uuid>。'];
+        }
+        $fallbackUuid = substr($fallback, 5);
+        if ($selfUuid !== null && $fallbackUuid === $selfUuid) {
+            return ['field' => 'fallback',
+                    'error' => 'fallback 不能指向本组自身。'];
+        }
+        if (!isset($nodeUuids[$fallbackUuid])) {
+            return ['field' => 'fallback',
+                    'error' => 'fallback 节点不存在，请重新选择。'];
+        }
+        if (in_array($fallbackUuid, $members, true)) {
+            return ['field' => 'fallback',
+                    'error' => 'fallback 节点不能同时是本组成员，请选一个非成员节点。'];
+        }
+        return null;
+    }
+
+    /**
+     * Normalize a just-saved group in place (trimmed name/fallback,
+     * deduped members) so storage matches what validation saw; the
+     * raw POST may carry spaces/duplicates. Returns true when the
+     * model changed and needs another save.
+     */
+    private function normalizeGroup($group)
+    {
+        $changed = false;
+        $name = trim((string)$group->name);
+        if ($name !== (string)$group->name) {
+            $group->name = $name;
+            $changed = true;
+        }
+        $members = implode(',', $this->groupMembers($group));
+        if ($members !== (string)$group->members) {
+            $group->members = $members;
+            $changed = true;
+        }
+        $fallback = trim((string)$group->fallback);
+        if ($fallback !== (string)$group->fallback) {
+            $group->fallback = $fallback;
+            $changed = true;
+        }
+        return $changed;
     }
 
     /**
@@ -235,6 +537,11 @@ class SettingsController extends ApiMutableModelControllerBase
     public function searchSubscriptionsAction()
     {
         return $this->searchBase('subscriptions.subscription');
+    }
+
+    public function searchNodeGroupsAction()
+    {
+        return $this->searchBase('nodegroups.group');
     }
 
     public function getNodeAction($uuid = null)
@@ -294,6 +601,10 @@ class SettingsController extends ApiMutableModelControllerBase
      * can therefore never leave a dangling reference), 'default'
      * rewrites referencing rules to the default node, 'delete_rules'
      * deletes them. Either mode clears active_node if it was deleted.
+     * Node-group membership/fallback references count the same way:
+     * mode '' refuses when a group contains (or falls back to) a node
+     * being deleted; either mode removes the nodes from all groups
+     * and resets such fallbacks to '' (active node).
      */
     public function delNodeAction($uuid)
     {
@@ -319,20 +630,23 @@ class SettingsController extends ApiMutableModelControllerBase
         $activeUuid = (string)$mdl->general->active_node;
         $isActive = $activeUuid !== '' && in_array($activeUuid, $targets, true);
         $dangling = $this->danglingRules($mdl, $removedTags, $targets);
+        $groupRefs = $this->nodeGroupRefs($mdl, $targets);
         if ($mode !== 'default' && $mode !== 'delete_rules'
-            && (!empty($dangling) || $isActive)) {
+            && (!empty($dangling) || $isActive || !empty($groupRefs))) {
             return [
                 'result' => 'failed',
                 'referenced' => true,
                 'is_active' => $isActive,
                 'rules' => $dangling,
-                'error' => '节点被路由规则或活动节点引用，未删除；'
+                'groups' => $groupRefs,
+                'error' => '节点被路由规则、活动节点或节点组引用，未删除；'
                     . '请先处理引用，或带 mode=default / mode=delete_rules 删除。',
             ];
         }
         foreach ($targets as $u) {
             $mdl->nodes->node->del($u);
         }
+        $groupFix = $this->cleanupGroupsForRemovedNodes($mdl, $targets);
         $fix = $this->handleRemovedNodeRefs(
             $mdl, $removedTags, $mode === 'delete_rules' ? 'delete_rules' : 'default');
         $activeCleared = false;
@@ -347,6 +661,7 @@ class SettingsController extends ApiMutableModelControllerBase
             'rules_rewritten' => $fix['rewritten'],
             'rules_deleted' => $fix['deleted_rules'],
             'active_cleared' => $activeCleared,
+            'groups_updated' => $groupFix['updated'],
         ];
     }
 
@@ -401,13 +716,295 @@ class SettingsController extends ApiMutableModelControllerBase
             'rules' => $this->danglingRules($mdl, $removedTags, $targetUuids),
             'is_active' => $activeUuid !== ''
                 && in_array($activeUuid, $targetUuids, true),
+            'groups' => $this->nodeGroupRefs($mdl, $targetUuids),
         ];
     }
 
+    /**
+     * Toggle a node. Disabling is refused when it would leave a
+     * routed node group (enabled, referenced by an enabled rule or
+     * default_outbound) with no enabled member -- generation would
+     * hard-fail on that group. Enabling always goes through.
+     */
     public function toggleNodeAction($uuid, $enabled = null)
     {
+        if ($this->request->isPost()) {
+            $mdl = $this->getModel();
+            $node = $this->findByUuid($mdl->nodes->node, $uuid);
+            if ($node != null && (string)$node->enabled == '1') {
+                $target = $enabled === null ? '0'
+                    : ((string)$enabled == '1' ? '1' : '0');
+                if ($target === '0') {
+                    $enabledNodes = [];
+                    foreach ($mdl->nodes->node->iterateItems() as $nodeUuid => $n) {
+                        if ((string)$n->enabled == '1') {
+                            $enabledNodes[$nodeUuid] = true;
+                        }
+                    }
+                    $blocking = [];
+                    foreach ($this->routedGroupMembers($mdl) as $groupUuid => $members) {
+                        if (!in_array($uuid, $members, true)) {
+                            continue;
+                        }
+                        $remaining = 0;
+                        foreach ($members as $memberUuid) {
+                            if ($memberUuid !== $uuid
+                                && isset($enabledNodes[$memberUuid])) {
+                                $remaining++;
+                            }
+                        }
+                        if ($remaining === 0) {
+                            $group = $this->findByUuid(
+                                $mdl->nodegroups->group, $groupUuid);
+                            $blocking[] = [
+                                'uuid' => $groupUuid,
+                                'name' => $group != null
+                                    ? (string)$group->name : $groupUuid,
+                            ];
+                        }
+                    }
+                    if (!empty($blocking)) {
+                        $names = implode('、', array_map(function ($g) {
+                            return '「' . $g['name'] . '」';
+                        }, $blocking));
+                        $error = '停用该节点会使被规则/默认出站引用的节点组'
+                            . $names . '没有启用的成员，未停用；'
+                            . '请先给组添加其他启用成员，或改掉引用。';
+                        return [
+                            'result' => 'failed',
+                            'status' => 'failed',
+                            'status_msg' => $error,
+                            'groups' => $blocking,
+                            'error' => $error,
+                        ];
+                    }
+                }
+            }
+        }
         return $this->toggleBase('nodes.node', $uuid, $enabled);
     }
+
+    public function getNodeGroupAction($uuid = null)
+    {
+        return $this->getBase('group', 'nodegroups.group', $uuid);
+    }
+
+    /**
+     * Add a node group. Validation runs on the POST data BEFORE
+     * addBase, because addBase persists immediately -- validating
+     * afterwards would leave a bad group on disk. The validations
+     * map (group.<field>) is what the base_dialog renders inline;
+     * error carries the same message for API callers.
+     */
+    public function addNodeGroupAction()
+    {
+        if (!$this->request->isPost()) {
+            return ['result' => 'failed'];
+        }
+        \OPNsense\Core\Config::getInstance()->lock();
+        $mdl = $this->getModel();
+        $data = $this->request->getPost('group');
+        $data = is_array($data) ? $data : [];
+        $invalid = $this->validateGroupData($mdl, $data);
+        if ($invalid !== null) {
+            return [
+                'result' => 'failed',
+                'error' => $invalid['error'],
+                'validations' => ['group.' . $invalid['field'] => $invalid['error']],
+            ];
+        }
+        $result = $this->addBase('group', 'nodegroups.group');
+        if (($result['result'] ?? '') === 'saved'
+            && !empty($result['uuid'])) {
+            $group = $this->findByUuid($mdl->nodegroups->group, $result['uuid']);
+            if ($group != null && $this->normalizeGroup($group)) {
+                $this->saveModel($mdl);
+            }
+        }
+        return $result;
+    }
+
+    /**
+     * Edit a node group; same pre-validation as addNodeGroup. A group
+     * referenced by rules/default_outbound additionally may not be
+     * disabled or emptied here (that would break generation): the
+     * refusal lists the references. Use toggleNodeGroup/delNodeGroup
+     * semantics for the referenced paths.
+     */
+    public function setNodeGroupAction($uuid)
+    {
+        if (!$this->request->isPost()) {
+            return ['result' => 'failed'];
+        }
+        \OPNsense\Core\Config::getInstance()->lock();
+        $mdl = $this->getModel();
+        $group = $this->findByUuid($mdl->nodegroups->group, $uuid);
+        if ($group == null) {
+            return ['result' => 'failed', 'error' => '节点组不存在。'];
+        }
+        $data = $this->request->getPost('group');
+        $data = is_array($data) ? $data : [];
+        $refs = $this->groupRefs($mdl, $uuid);
+        if ($this->groupIsReferenced($refs)) {
+            $disabling = isset($data['enabled'])
+                && (string)$data['enabled'] != '1'
+                && (string)$group->enabled == '1';
+            $emptying = isset($data['members'])
+                && empty($this->parseCsv((string)$data['members']));
+            if ($disabling || $emptying) {
+                return [
+                    'result' => 'failed',
+                    'referenced' => true,
+                    'rules' => $refs['rules'],
+                    'is_default' => $refs['is_default'],
+                    'error' => '该节点组被路由规则或默认出站引用，不能'
+                        . ($disabling ? '停用' : '清空成员')
+                        . '；请先改掉引用（规则出站/默认出站），再修改本组。',
+                ];
+            }
+        }
+        $invalid = $this->validateGroupData($mdl, $data, $uuid);
+        if ($invalid !== null) {
+            return [
+                'result' => 'failed',
+                'error' => $invalid['error'],
+                'validations' => ['group.' . $invalid['field'] => $invalid['error']],
+            ];
+        }
+        $result = $this->setBase('group', 'nodegroups.group', $uuid);
+        if (($result['result'] ?? '') === 'saved') {
+            $group = $this->findByUuid($mdl->nodegroups->group, $uuid);
+            if ($group != null && $this->normalizeGroup($group)) {
+                $this->saveModel($mdl);
+            }
+        }
+        return $result;
+    }
+
+    /**
+     * Delete node group(s); $uuid may be comma-separated (bootgrid
+     * batch delete). mode '' refuses when any target is referenced by
+     * a routing rule (enabled or not) or general.default_outbound and
+     * returns the reference list; mode 'default' rewrites referencing
+     * rules to '' (active node / default group) and resets a default
+     * pointing at a deleted group to proxy-default; mode
+     * 'delete_rules' deletes the referencing rules instead. One save.
+     */
+    public function delNodeGroupAction($uuid)
+    {
+        if (!$this->request->isPost()) {
+            return ['result' => 'failed'];
+        }
+        $mode = (string)$this->request->getPost('mode', 'string', '');
+        \OPNsense\Core\Config::getInstance()->lock();
+        $mdl = $this->getModel();
+        $uuids = array_filter(array_map('trim', explode(',', (string)$uuid)));
+        $targets = [];
+        foreach ($uuids as $u) {
+            $group = $this->findByUuid($mdl->nodegroups->group, $u);
+            if ($group != null) {
+                $targets[$u] = $group;
+            }
+        }
+        if (empty($targets)) {
+            return ['result' => 'not found'];
+        }
+        $groups = [];
+        $allRules = [];
+        $isDefault = false;
+        foreach ($targets as $u => $group) {
+            $refs = $this->groupRefs($mdl, $u);
+            $groups[] = [
+                'uuid' => $u,
+                'name' => (string)$group->name,
+                'rules' => $refs['rules'],
+                'is_default' => $refs['is_default'],
+            ];
+            $allRules = array_merge($allRules, $refs['rules']);
+            $isDefault = $isDefault || $refs['is_default'];
+        }
+        if ($mode !== 'default' && $mode !== 'delete_rules'
+            && (!empty($allRules) || $isDefault)) {
+            return [
+                'result' => 'failed',
+                'referenced' => true,
+                'groups' => $groups,
+                'rules' => $allRules,
+                'is_default' => $isDefault,
+                'error' => '节点组被路由规则或默认出站引用，未删除；'
+                    . '请先处理引用，或带 mode=default / mode=delete_rules 删除。',
+            ];
+        }
+        $rewritten = 0;
+        $deletedRules = 0;
+        foreach ($allRules as $desc) {
+            if ($mode === 'delete_rules') {
+                if ($mdl->rules->rule->del($desc['uuid'])) {
+                    $deletedRules++;
+                }
+            } else {
+                $rule = $this->findByUuid($mdl->rules->rule, $desc['uuid']);
+                if ($rule != null) {
+                    $rule->outbound_tag = '';
+                    $rewritten++;
+                }
+            }
+        }
+        $defaultReset = false;
+        if ($isDefault) {
+            $mdl->general->default_outbound = 'proxy-default';
+            $defaultReset = true;
+        }
+        foreach (array_keys($targets) as $u) {
+            $mdl->nodegroups->group->del($u);
+        }
+        $this->saveModel($mdl);
+        return [
+            'result' => 'deleted',
+            'groups_deleted' => count($targets),
+            'rules_rewritten' => $rewritten,
+            'rules_deleted' => $deletedRules,
+            'default_reset' => $defaultReset,
+        ];
+    }
+
+    /**
+     * Toggle a node group. Disabling a group referenced by rules or
+     * default_outbound is refused (no mode: fix the references
+     * first); enabling always goes through.
+     */
+    public function toggleNodeGroupAction($uuid, $enabled = null)
+    {
+        if (!$this->request->isPost()) {
+            return ['result' => 'failed'];
+        }
+        $mdl = $this->getModel();
+        $group = $this->findByUuid($mdl->nodegroups->group, $uuid);
+        if ($group == null) {
+            return ['result' => 'failed', 'error' => '节点组不存在。'];
+        }
+        $target = $enabled === null
+            ? ((string)$group->enabled == '1' ? '0' : '1')
+            : ((string)$enabled == '1' ? '1' : '0');
+        if ($target === '0' && (string)$group->enabled == '1') {
+            $refs = $this->groupRefs($mdl, $uuid);
+            if ($this->groupIsReferenced($refs)) {
+                $error = '该节点组被路由规则或默认出站引用，不能停用；'
+                    . '请先改掉引用（规则出站/默认出站），再停用本组。';
+                return [
+                    'result' => 'failed',
+                    'status' => 'failed',
+                    'status_msg' => $error,
+                    'referenced' => true,
+                    'rules' => $refs['rules'],
+                    'is_default' => $refs['is_default'],
+                    'error' => $error,
+                ];
+            }
+        }
+        return $this->toggleBase('nodegroups.group', $uuid, $enabled);
+    }
+
 
     public function getInboundAction($uuid = null)
     {
@@ -490,6 +1087,8 @@ class SettingsController extends ApiMutableModelControllerBase
      * mode '' refuses when rules/active reference the cascaded nodes,
      * 'default' rewrites those rules to the default node,
      * 'delete_rules' deletes them; active_node is cleared if deleted.
+     * Node-group membership/fallback references count the same way
+     * as in delNode (mode '' refuses; either mode cleans the groups).
      */
     public function delSubscriptionAction($uuid)
     {
@@ -521,15 +1120,17 @@ class SettingsController extends ApiMutableModelControllerBase
         $activeUuid = (string)$mdl->general->active_node;
         $isActive = $activeUuid !== '' && in_array($activeUuid, $nodeUuids, true);
         $dangling = $this->danglingRules($mdl, $removedTags, $nodeUuids);
+        $groupRefs = $this->nodeGroupRefs($mdl, $nodeUuids);
         if ($mode !== 'default' && $mode !== 'delete_rules'
-            && (!empty($dangling) || $isActive)) {
+            && (!empty($dangling) || $isActive || !empty($groupRefs))) {
             return [
                 'result' => 'failed',
                 'referenced' => true,
                 'is_active' => $isActive,
                 'node_count' => count($nodeUuids),
                 'rules' => $dangling,
-                'error' => '该订阅的节点被路由规则或活动节点引用，未删除；'
+                'groups' => $groupRefs,
+                'error' => '该订阅的节点被路由规则、活动节点或节点组引用，未删除；'
                     . '请先处理引用，或带 mode=default / mode=delete_rules 删除。',
             ];
         }
@@ -539,6 +1140,7 @@ class SettingsController extends ApiMutableModelControllerBase
         foreach ($nodeUuids as $u) {
             $mdl->nodes->node->del($u);
         }
+        $groupFix = $this->cleanupGroupsForRemovedNodes($mdl, $nodeUuids);
         $fix = $this->handleRemovedNodeRefs(
             $mdl, $removedTags, $mode === 'delete_rules' ? 'delete_rules' : 'default');
         $activeCleared = false;
@@ -554,6 +1156,7 @@ class SettingsController extends ApiMutableModelControllerBase
             'rules_rewritten' => $fix['rewritten'],
             'rules_deleted' => $fix['deleted_rules'],
             'active_cleared' => $activeCleared,
+            'groups_updated' => $groupFix['updated'],
         ];
     }
 
@@ -749,8 +1352,22 @@ class SettingsController extends ApiMutableModelControllerBase
                 continue;
             }
             $t = (string)$rule->outbound_tag;
-            if (!in_array($t, $builtins, true)) {
+            if (!in_array($t, $builtins, true)
+                && strpos($t, 'group:') !== 0) {
                 $refTags[$t] = true;
+            }
+        }
+
+        // Routed node groups (enabled + referenced by an enabled rule
+        // or default_outbound) snapshot before the refresh: a member
+        // whose fields change, or a member removed from the feed,
+        // changes the generated balancer copies, so it counts as
+        // touched. A pure rename does not (groups reference uuids).
+        $routedGroups = $this->routedGroupMembers($mdl);
+        $routedMemberUuids = [];
+        foreach ($routedGroups as $members) {
+            foreach ($members as $memberUuid) {
+                $routedMemberUuids[$memberUuid] = true;
             }
         }
 
@@ -782,14 +1399,21 @@ class SettingsController extends ApiMutableModelControllerBase
                 unset($byFp[$fp]);
                 $node = $this->findByUuid($mdl->nodes->node, $nodeUuid);
                 $changed = false;
+                $changedNonTag = false;
                 foreach ($mutable as $f) {
                     if (!isset($ndata[$f])) {
                         continue;
                     }
                     if ((string)$ndata[$f] !== $oldRows[$nodeUuid]['fields'][$f]) {
                         $changed = true;
+                        if ($f !== 'tag') {
+                            $changedNonTag = true;
+                        }
                     }
                     $node->$f = $ndata[$f];
+                }
+                if ($changedNonTag && isset($routedMemberUuids[$nodeUuid])) {
+                    $touched = true; // routed group member fields changed
                 }
                 $node->sub_id = $uuid;
                 if ($changed) {
@@ -832,13 +1456,44 @@ class SettingsController extends ApiMutableModelControllerBase
             }
         }
         // rows left in $byFp disappeared from the feed
+        $removedUuids = [];
         foreach ($byFp as $nodeUuid => $fp) {
-            if ($nodeUuid === $activeUuid || isset($refTags[$oldRows[$nodeUuid]['tag']])) {
+            if ($nodeUuid === $activeUuid || isset($refTags[$oldRows[$nodeUuid]['tag']])
+                || isset($routedMemberUuids[$nodeUuid])) {
                 $touched = true;
             }
             $removedTags[$oldRows[$nodeUuid]['tag']] = true;
+            $removedUuids[] = $nodeUuid;
             $mdl->nodes->node->del($nodeUuid);
             $removed++;
+        }
+
+        // Node-group cleanup for vanished nodes (same as delNode):
+        // members lose the uuid, a fallback pointing at one resets to
+        // '' (active node). Renames need nothing -- groups hold uuids.
+        $groupFix = $this->cleanupGroupsForRemovedNodes($mdl, $removedUuids);
+        foreach ($groupFix['changed'] as $groupUuid) {
+            if (isset($routedGroups[$groupUuid])) {
+                $touched = true;
+            }
+        }
+        // A referenced group emptied by this refresh cannot generate;
+        // warn and keep the old config running instead of reloading
+        // into a generation failure.
+        $emptiedReferenced = [];
+        foreach ($groupFix['emptied'] as $groupUuid) {
+            $refs = $this->groupRefs($mdl, $groupUuid);
+            $referenced = $refs['is_default'];
+            foreach ($refs['rules'] as $desc) {
+                if ($desc['enabled'] == '1') {
+                    $referenced = true;
+                }
+            }
+            if ($referenced) {
+                $group = $this->findByUuid($mdl->nodegroups->group, $groupUuid);
+                $emptiedReferenced[] = $group != null
+                    ? (string)$group->name : $groupUuid;
+            }
         }
 
         // Rule reference fix-up, against the post-refresh node set:
@@ -882,6 +1537,11 @@ class SettingsController extends ApiMutableModelControllerBase
                 $warning = '活动节点已从订阅中消失，请重新选择活动节点并应用。';
             }
         }
+        if (!empty($emptiedReferenced)) {
+            $warning .= '节点组「' . implode('、', $emptiedReferenced)
+                . '」的成员已全部从订阅中消失且仍被规则/默认出站引用，'
+                . '未自动重载（旧配置继续运行）；请给组补成员或改掉引用后应用。';
+        }
 
         $mdl->serializeToConfig();
         \OPNsense\Core\Config::getInstance()->save();
@@ -897,6 +1557,7 @@ class SettingsController extends ApiMutableModelControllerBase
             'active_cleared' => $activeCleared,
             'rules_remapped' => $remap['remapped'],
             'rules_rewritten' => $fix['rewritten'],
+            'groups_updated' => $groupFix['updated'],
         ];
         if ($warning !== '') {
             $result['warning'] = $warning;
@@ -905,9 +1566,10 @@ class SettingsController extends ApiMutableModelControllerBase
         // Conditional reload (P0-3): only when a config-referenced node
         // changed, and never when the active node was just cleared
         // (reloading with no active node would silently fall back to
-        // freedom/direct). The running xray keeps the old config until
-        // the user picks a new active node and applies.
-        if ($touched && !$activeCleared) {
+        // freedom/direct) or a referenced node group was emptied
+        // (generation would hard-fail). The running xray keeps the old
+        // config until the user fixes the reference and applies.
+        if ($touched && !$activeCleared && empty($emptiedReferenced)) {
             $status = trim($backend->configdRun('xray status'));
             if (strpos($status, 'is running as pid') !== false) {
                 $backend->configdpRun('template reload', ['OPNsense/Xray']);

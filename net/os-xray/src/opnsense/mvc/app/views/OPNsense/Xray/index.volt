@@ -32,6 +32,7 @@
         // ---- general settings ----
         mapDataToFormUI({'frm_GeneralSettings': "/api/xray/settings/get"}).done(function() {
             $('.selectpicker').selectpicker('refresh');
+            defaultOutboundEditor();
             upstreamEditor('xray.general.dns_servers');
             upstreamEditor('xray.general.dns_local_servers');
             upstreamEditor('xray.general.dns_remote_servers');
@@ -43,6 +44,56 @@
                         .html("设置已保存，点底部「应用」生效。");
                 });
         });
+
+
+        // ---- default outbound dropdown (activity node / direct / block / node group) ----
+        // The model field is a TextField (proxy-default|direct|block|
+        // group:<uuid>); the hidden input keeps its name and is what
+        // the form submits, the select next to it is the editor.
+        function defaultOutboundEditor() {
+            var input = document.getElementById('xray.general.default_outbound');
+            if (!input || $(input).data('doeditor')) return;
+            $(input).data('doeditor', true).hide();
+            var cur = $(input).val() || 'proxy-default';
+            var $sel = $('<select class="form-control" id="defaultOutboundSelect"></select>');
+            $sel.append($('<option>').val('proxy-default').text('活动节点（默认节点）'));
+            $sel.append($('<option>').val('direct').text('直连'));
+            $sel.append($('<option>').val('block').text('拦截'));
+            $(input).after($sel);
+            if (cur === 'proxy-default' || cur === 'direct' || cur === 'block') {
+                $sel.val(cur);
+            }
+            $sel.on('change', function() { $(input).val($sel.val()); });
+            var strategyNames = {roundRobin: 'roundRobin 轮换', random: 'random 随机', leastPing: 'leastPing 最低延迟'};
+            ajaxCall(url='/api/xray/settings/searchNodeGroups',
+                sendData={current: 1, rowCount: -1, searchPhrase: '', sort: {}},
+                callback=function(data, status) {
+                    var groups = (data && data['rows']) || [];
+                    if (groups.length) {
+                        var $group = $('<optgroup>').attr('label', '节点组');
+                        $.each(groups, function(i, g) {
+                            var count = $.map(String(g.members || '').split(','),
+                                function(p) { return $.trim(p); })
+                                .filter(function(p) { return p !== ''; }).length;
+                            var text = g.name + '（' + (strategyNames[g.strategy] || g.strategy || '') +
+                                '，' + count + ' 个成员）' +
+                                (g.enabled === '1' ? '' : '（已停用）');
+                            $group.append($('<option>').val('group:' + g.uuid).text(text));
+                        });
+                        $sel.append($group);
+                    }
+                    // stale group reference: keep it selectable/visible
+                    // instead of silently switching the default outbound
+                    if (cur && $sel.find('option').filter(function() {
+                            return $(this).val() === cur;
+                        }).length === 0) {
+                        $sel.append($('<option>').val(cur).text(cur +
+                            (cur.indexOf('group:') === 0 ? '（节点组已不存在）' : '（未知取值）')));
+                    }
+                    $sel.val(cur);
+                    $(input).val($sel.val() || cur);
+                });
+        }
 
         // ---- DNS upstream row editor, brought over from os-mosdns ----
         // one upstream per row, joined back into the (hidden)
@@ -326,6 +377,7 @@
         </table>
     </div>
     <div id="settings" class="tab-pane fade">
+        <p class="text-muted">默认出站决定未命中规则的流量走向：活动节点、直连、拦截，或某个节点组（在「节点」页的「节点组」里维护）。设为节点组时，mosdns-in、远端 DNS 等系统 DNS 路径也走该组，出站留空的规则也跟随该组；设为直连/拦截时留空规则仍走活动节点（历史含义不变）。组成员全部不可用时走组内 fallback，默认活动节点。</p>
         {{ partial("layout_partials/base_form",['fields':generalForm,'id':'frm_GeneralSettings']) }}
         <table style="table-layout: fixed; width: 100%;">
             <colgroup>

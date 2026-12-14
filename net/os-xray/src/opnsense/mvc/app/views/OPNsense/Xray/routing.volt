@@ -24,6 +24,16 @@
 
         // ---- formatters ----
         var typeNames = {domain: '域名', ip: 'IP', source: '来源', port: '端口', inbound: '入站', protocol: '协议'};
+        var strategyNames = {roundRobin: 'roundRobin 轮换', random: 'random 随机', leastPing: 'leastPing 最低延迟'};
+        function memberCount(v) {
+            return $.map(String(v || '').split(','), function(p) { return $.trim(p); })
+                .filter(function(p) { return p !== ''; }).length;
+        }
+        function groupOptionText(g) {
+            return g.name + '（' + (strategyNames[g.strategy] || g.strategy || '') +
+                '，' + memberCount(g.members) + ' 个成员）' +
+                (g.enabled === '1' ? '' : '（已停用）');
+        }
 
         // ---- grids ----
         $("#grid-rules").UIBootgrid({
@@ -47,7 +57,23 @@
                         var t = row.outbound_tag || '';
                         if (t === 'direct') return '<span class="label label-success">直连</span>';
                         if (t === 'block') return '<span class="label label-danger">拦截</span>';
-                        if (t === '') return '<span class="label label-primary">默认节点</span>';
+                        if (t === '') return '<span class="label label-primary">默认（活动节点/默认组）</span>';
+                        if (t === 'proxy-default') return '<span class="label label-primary">活动节点</span>';
+                        if (t.indexOf('group:') === 0) {
+                            var groups = window.__nodeGroups;
+                            if (!groups) {
+                                return '<span class="label label-info">节点组</span>';
+                            }
+                            var g = groups[t.substring(6)];
+                            if (!g) {
+                                return '<span class="label label-danger">节点组已不存在（' +
+                                    escHtml(t.substring(6, 14)) + '…）</span>';
+                            }
+                            return '<span class="label label-info">' + escHtml(g.name) +
+                                '（节点组 · ' + escHtml(strategyNames[g.strategy] || g.strategy || '') +
+                                ' · ' + memberCount(g.members) + ' 个成员' +
+                                (g.enabled === '1' ? '' : ' · 已停用') + '）</span>';
+                        }
                         // node tag: show which subscription it came from
                         // (same tag can exist in several subscriptions);
                         // a tag with no node left is a dangling reference
@@ -79,14 +105,19 @@
         // hand-made nodes). Same tag in several subscriptions is told
         // apart by these labels in the grid and the outbound dropdown.
         window.__nodeSources = null;
+        window.__nodeGroups = null;
         function nodeSourceLabel(row, subNames) {
             if (!row.sub_id || row.sub_id === 'manual') return '手动';
             return subNames[row.sub_id] || '订阅已删除';
         }
         function loadNodeSources() {
             $.when(fetchAll('/api/xray/settings/searchNodes'),
-                   fetchAll('/api/xray/settings/searchSubscriptions'))
-            .done(function(nodes, subs) {
+                   fetchAll('/api/xray/settings/searchSubscriptions'),
+                   fetchAll('/api/xray/settings/searchNodeGroups'))
+            .done(function(nodes, subs, groups) {
+                var groupMap = {};
+                $.each(groups, function(i, g) { groupMap[g.uuid] = g; });
+                window.__nodeGroups = groupMap;
                 var subNames = {};
                 $.each(subs, function(i, r) { subNames[r.uuid] = r.name; });
                 var sources = {};
@@ -180,12 +211,14 @@
                 $sel.on('change', function() { $input.val($sel.val()); });
             }
             $sel.empty();
-            $sel.append($('<option>').val('').text('默认节点'));
+            $sel.append($('<option>').val('').text('默认（活动节点/默认组）'));
+            $sel.append($('<option>').val('proxy-default').text('活动节点'));
             $sel.append($('<option>').val('direct').text('直连'));
             $sel.append($('<option>').val('block').text('拦截'));
             $.when(fetchAll('/api/xray/settings/searchNodes'),
-                   fetchAll('/api/xray/settings/searchSubscriptions'))
-            .done(function(rows, subs) {
+                   fetchAll('/api/xray/settings/searchSubscriptions'),
+                   fetchAll('/api/xray/settings/searchNodeGroups'))
+            .done(function(rows, subs, nodeGroups) {
                 var subNames = {};
                 $.each(subs, function(i, r) { subNames[r.uuid] = r.name; });
                 // group nodes by source subscription (manual last) so a
@@ -221,9 +254,17 @@
                     $.each(groups[label], function(j, $opt) { $group.append($opt); });
                     $sel.append($group);
                 });
-                // stale tag (node renamed/deleted since the rule was saved): keep it selectable so editing doesn't silently drop it
+                if (nodeGroups && nodeGroups.length) {
+                    var $gGroup = $('<optgroup>').attr('label', '节点组');
+                    $.each(nodeGroups, function(i, g) {
+                        $gGroup.append($('<option>').val('group:' + g.uuid).text(groupOptionText(g)));
+                    });
+                    $sel.append($gGroup);
+                }
+                // stale tag/group (renamed/deleted since the rule was saved): keep it selectable so editing doesn't silently drop it
                 if (cur && $sel.find('option').filter(function() { return $(this).val() === cur; }).length === 0) {
-                    $sel.append($('<option>').val(cur).text(cur + '（节点已不存在）'));
+                    $sel.append($('<option>').val(cur).text(cur +
+                        (cur.indexOf('group:') === 0 ? '（节点组已不存在）' : '（节点已不存在）')));
                 }
                 $sel.val(cur);
             });
@@ -328,8 +369,8 @@
         <button class="btn btn-default btn-xs" id="addTemplateCN" type="button">＋ 国内直连（geosite/geoip）</button>
         <button class="btn btn-default btn-xs" id="addTemplateAds" type="button">＋ 广告拦截</button>
     </p>
-    <p class="text-muted">规则按「顺序」值自小到大匹配，命中即止；都没命中走设置里的默认出站（默认活动节点）。系统规则永远排在最前：<br>· mosdns-in 走活动节点<br>· 本地 DNS 查询直连<br>· 私网直连<br>· 节点域名/IP 优先直连</p>
-    <p class="text-muted">xray 自身 DNS 也按路由分流：节点域名与直连规则的域名走本地 DNS 服务器，代理规则的域名走远端 DNS 服务器（经节点解析）；其余域名走设置里的 DNS 服务器。出站是联动下拉框：默认节点、直连、拦截，或当前某个节点的标签（按来源订阅分组，手动节点标「手动」；节点增删后重新打开对话框即刷新）。节点被删除/改名时，引用它的规则会被同步处理，不会留失效出站。</p>
+    <p class="text-muted">规则按「顺序」值自小到大匹配，命中即止；都没命中走设置里的默认出站（活动节点/直连/拦截/节点组）。出站留空历史含义是活动节点，仅当默认出站设为节点组时留空规则才跟随默认组。系统规则永远排在最前：<br>· mosdns-in 走活动节点（默认出站为节点组时走默认组，远端 DNS 等系统路径同）<br>· 本地 DNS 查询直连<br>· 私网直连<br>· 节点域名/IP 优先直连</p>
+    <p class="text-muted">xray 自身 DNS 也按路由分流：节点域名与直连规则的域名走本地 DNS 服务器，代理规则的域名走远端 DNS 服务器（经节点解析）；其余域名走设置里的 DNS 服务器。出站是联动下拉框：默认（活动节点/默认组）、活动节点、直连、拦截、当前某个节点的标签（按来源订阅分组，手动节点标「手动」），或某个节点组（按组策略在成员间选路，见「节点」页的节点组）；节点/组增删后重新打开对话框即刷新。节点被删除/改名时，引用它的规则会被同步处理，不会留失效出站。</p>
     <table id="grid-rules" class="table table-condensed table-hover table-striped" data-editDialog="DialogRule">
         <thead>
             <tr>

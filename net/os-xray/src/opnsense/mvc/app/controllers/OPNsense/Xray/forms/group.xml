@@ -1,0 +1,38 @@
+<form>
+    <field>
+        <id>group.enabled</id>
+        <label>启用</label>
+        <type>checkbox</type>
+        <help>停用的组不能被规则或默认出站引用（引用中停用会被拒绝，先改引用）。</help>
+    </field>
+    <field>
+        <id>group.name</id>
+        <label>组名</label>
+        <type>text</type>
+        <help>仅用于界面显示与报错点名，不能与其他组重名；规则/默认出站按 uuid 引用组，改名不影响引用。</help>
+    </field>
+    <field>
+        <id>group.members</id>
+        <label>成员节点</label>
+        <type>textbox</type>
+        <help>多选成员（至少 1 个；同一节点可属于多个组）。停用成员不参与选路。典型场景：多个 CDN 域名节点放一组，roundRobin 按连接轮换，某个域名挂掉时 observatory 探测会自动剔除、恢复后加回。</help>
+    </field>
+    <field>
+        <id>group.strategy</id>
+        <label>选路策略</label>
+        <type>dropdown</type>
+        <help>roundRobin 按连接轮换成员；random 每条连接随机选；leastPing 粘住 observatory 探测延迟最低的成员（延迟变化时会切换）。observatory 只测连通与延迟，不测带宽。</help>
+    </field>
+    <field>
+        <id>group.fallback</id>
+        <label>兜底出站</label>
+        <type>text</type>
+        <help>成员全部不可用时的走向：默认活动节点；直连/拦截必须显式选择（不会静默直连）；也可指定某个非成员节点。对话框里是下拉框。</help>
+    </field>
+    <field>
+        <id>group.probe_interval</id>
+        <label>探测间隔</label>
+        <type>dropdown</type>
+        <help>observatory 健康探测间隔：坏成员被自动剔除、恢复后加回。多组同时生成时取各组中最短的一档统一探测。探测只测连通延迟，不测带宽。</help>
+    </field>
+</form>

@@ -20,6 +20,7 @@ class IndexController extends BaseIndexController
     public function nodesAction()
     {
         $this->view->nodeForm = $this->getForm('node');
+        $this->view->groupForm = $this->getForm('group');
         $this->view->subscriptionForm = $this->getForm('subscription');
         $this->view->pick('OPNsense/Xray/nodes');
     }
