@@ -48,7 +48,19 @@
                         if (t === 'direct') return '<span class="label label-success">直连</span>';
                         if (t === 'block') return '<span class="label label-danger">拦截</span>';
                         if (t === '') return '<span class="label label-primary">默认节点</span>';
-                        return '<span class="label label-info">' + escHtml(t) + '</span>';
+                        // node tag: show which subscription it came from
+                        // (same tag can exist in several subscriptions);
+                        // a tag with no node left is a dangling reference
+                        var sources = window.__nodeSources;
+                        if (!sources) {
+                            return '<span class="label label-info">' + escHtml(t) + '</span>';
+                        }
+                        var labels = sources[t];
+                        if (!labels || !labels.length) {
+                            return '<span class="label label-danger">' + escHtml(t) + '（节点已不存在）</span>';
+                        }
+                        return '<span class="label label-info">' + escHtml(t) +
+                            '（' + escHtml(labels.join('/')) + '）</span>';
                     }
                 }
             }        });
@@ -61,6 +73,36 @@
             });
             return d.promise();
         }
+
+        // ---- node sources (tag -> subscription labels) ----
+        // A node's sub_id is its subscription uuid ('manual'/empty for
+        // hand-made nodes). Same tag in several subscriptions is told
+        // apart by these labels in the grid and the outbound dropdown.
+        window.__nodeSources = null;
+        function nodeSourceLabel(row, subNames) {
+            if (!row.sub_id || row.sub_id === 'manual') return '手动';
+            return subNames[row.sub_id] || '订阅已删除';
+        }
+        function loadNodeSources() {
+            $.when(fetchAll('/api/xray/settings/searchNodes'),
+                   fetchAll('/api/xray/settings/searchSubscriptions'))
+            .done(function(nodes, subs) {
+                var subNames = {};
+                $.each(subs, function(i, r) { subNames[r.uuid] = r.name; });
+                var sources = {};
+                $.each(nodes, function(i, r) {
+                    if (!r.tag) return;
+                    var label = nodeSourceLabel(r, subNames);
+                    sources[r.tag] = sources[r.tag] || [];
+                    if ($.inArray(label, sources[r.tag]) === -1) {
+                        sources[r.tag].push(label);
+                    }
+                });
+                window.__nodeSources = sources;
+                $("#grid-rules").bootgrid("reload");
+            });
+        }
+        loadNodeSources();
 
         // ---- apply ----
         $("#reconfigureAct").click(function() {
@@ -141,9 +183,43 @@
             $sel.append($('<option>').val('').text('默认节点'));
             $sel.append($('<option>').val('direct').text('直连'));
             $sel.append($('<option>').val('block').text('拦截'));
-            fetchAll('/api/xray/settings/searchNodes').done(function(rows) {
+            $.when(fetchAll('/api/xray/settings/searchNodes'),
+                   fetchAll('/api/xray/settings/searchSubscriptions'))
+            .done(function(rows, subs) {
+                var subNames = {};
+                $.each(subs, function(i, r) { subNames[r.uuid] = r.name; });
+                // group nodes by source subscription (manual last) so a
+                // tag that exists in several subscriptions is told apart;
+                // the submitted value stays the plain tag either way
+                var groups = {};
+                var groupOrder = [];
+                var tagCounts = {};
                 $.each(rows, function(i, r) {
-                    if (r.tag) $sel.append($('<option>').val(r.tag).text(r.tag));
+                    if (r.tag) tagCounts[r.tag] = (tagCounts[r.tag] || 0) + 1;
+                });
+                $.each(rows, function(i, r) {
+                    if (!r.tag) return;
+                    var label = nodeSourceLabel(r, subNames);
+                    if (!groups[label]) {
+                        groups[label] = [];
+                        groupOrder.push(label);
+                    }
+                    var text = r.tag + '（' + label + '）';
+                    if (tagCounts[r.tag] > 1 && r.address) {
+                        text += ' ' + r.address + ':' + (r.port || '');
+                    }
+                    if (r.enabled !== '1') text += '（已停用）';
+                    groups[label].push($('<option>').val(r.tag).text(text));
+                });
+                groupOrder.sort(function(a, b) {
+                    if (a === '手动') return 1;
+                    if (b === '手动') return -1;
+                    return a < b ? -1 : (a > b ? 1 : 0);
+                });
+                $.each(groupOrder, function(i, label) {
+                    var $group = $('<optgroup>').attr('label', label);
+                    $.each(groups[label], function(j, $opt) { $group.append($opt); });
+                    $sel.append($group);
                 });
                 // stale tag (node renamed/deleted since the rule was saved): keep it selectable so editing doesn't silently drop it
                 if (cur && $sel.find('option').filter(function() { return $(this).val() === cur; }).length === 0) {
@@ -253,7 +329,7 @@
         <button class="btn btn-default btn-xs" id="addTemplateAds" type="button">＋ 广告拦截</button>
     </p>
     <p class="text-muted">规则按「顺序」值自小到大匹配，命中即止；都没命中走设置里的默认出站（默认活动节点）。系统规则永远排在最前：<br>· mosdns-in 走活动节点<br>· 本地 DNS 查询直连<br>· 私网直连<br>· 节点域名/IP 优先直连</p>
-    <p class="text-muted">xray 自身 DNS 也按路由分流：节点域名与直连规则的域名走本地 DNS 服务器，代理规则的域名走远端 DNS 服务器（经节点解析）；其余域名走设置里的 DNS 服务器。出站是联动下拉框：默认节点、直连、拦截，或当前某个节点的标签（节点增删后重新打开对话框即刷新）。</p>
+    <p class="text-muted">xray 自身 DNS 也按路由分流：节点域名与直连规则的域名走本地 DNS 服务器，代理规则的域名走远端 DNS 服务器（经节点解析）；其余域名走设置里的 DNS 服务器。出站是联动下拉框：默认节点、直连、拦截，或当前某个节点的标签（按来源订阅分组，手动节点标「手动」；节点增删后重新打开对话框即刷新）。节点被删除/改名时，引用它的规则会被同步处理，不会留失效出站。</p>
     <table id="grid-rules" class="table table-condensed table-hover table-striped" data-editDialog="DialogRule">
         <thead>
             <tr>

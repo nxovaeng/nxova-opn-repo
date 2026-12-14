@@ -22,6 +22,8 @@ Write discipline (P0-1/P0-2):
 
 Fail-closed (P0-3): an active_node uuid that no longer resolves to a
 node is a hard build error, never a silent fallback to freedom/direct.
+Likewise a routing rule whose outbound_tag resolves to no generated
+outbound (deleted/disabled node) is a hard build error naming the tag.
 
 Fixed infrastructure inbounds (always present):
   tun2socks-in  127.0.0.1:10808  socks (udp, sniffing http/tls/quic routeOnly)
@@ -683,6 +685,23 @@ def build_routing(model):
 
 def build_config(model):
     general = model.get('general') or {}
+    outbounds = build_outbounds(model)
+    routing = build_routing(model)
+    # Fail closed with a readable error on dangling rule outbounds: a
+    # rule whose outbound_tag names a deleted/disabled node (or a legacy
+    # value like 'dns-out') otherwise only surfaces as an opaque xray
+    # -test failure. 'api' is the stats service tag, not an outbound.
+    # The controller now prevents new dangling references (delete/rename
+    # fix-up); this catches pre-existing ones and disabled nodes.
+    known = {ob.get('tag') for ob in outbounds} | {'api'}
+    dangling = sorted({r.get('outboundTag') for r in routing['rules']}
+                      - known)
+    if dangling:
+        raise ValueError(
+            'routing rule outbound(s) not found: '
+            + ', '.join(dangling)
+            + ' (node deleted or disabled? fix the rule outbound '
+              'or re-enable the node)')
     return {
         'log': {'loglevel': general.get('log_level') or 'warning'},
         'dns': build_dns(model, general),
@@ -711,8 +730,8 @@ def build_config(model):
             },
         },
         'inbounds': build_inbounds(model),
-        'outbounds': build_outbounds(model),
-        'routing': build_routing(model),
+        'outbounds': outbounds,
+        'routing': routing,
     }
 
 

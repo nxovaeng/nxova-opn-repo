@@ -69,6 +69,14 @@
                     },
                     probeFmt: function(column, row) {
                         return '<button type="button" class="btn btn-xs btn-default node-probe" data-uuid="' + row.uuid + '" data-tag="' + escHtml(row.tag || row.uuid.substring(0, 8)) + '">出口探测</button>';
+                    },
+                    // own commands column: edit/copy keep the core
+                    // command-* classes, delete is ours so the prompt can
+                    // list referencing rules before anything is deleted
+                    nodeCommandsFmt: function(column, row) {
+                        return '<button type="button" class="btn btn-xs btn-default command-edit bootgrid-tooltip" data-row-id="' + row.uuid + '" title="编辑"><span class="fa fa-fw fa-pencil"></span></button>' +
+                            '<button type="button" class="btn btn-xs btn-default command-copy bootgrid-tooltip" data-row-id="' + row.uuid + '" title="克隆"><span class="fa fa-fw fa-clone"></span></button>' +
+                            '<button type="button" class="btn btn-xs btn-default node-del" data-uuid="' + row.uuid + '" title="删除"><span class="fa fa-fw fa-trash-o"></span></button>';
                     }
                 }
             }        });
@@ -85,6 +93,12 @@
                     subCountFmt: function(column, row) {
                         if (!window.__subCountsLoaded) return '<span class="text-muted">—</span>';
                         return String(window.__subCounts[row.uuid] || 0);
+                    },
+                    // delete is ours: deleting a subscription cascades to
+                    // its nodes, so the prompt must say how many nodes go
+                    // and what happens to referencing rules
+                    subCommandsFmt: function(column, row) {
+                        return '<button type="button" class="btn btn-xs btn-default sub-del" data-uuid="' + row.uuid + '" title="删除"><span class="fa fa-fw fa-trash-o"></span></button>';
                     }
                 }
             }        });
@@ -155,6 +169,144 @@
 
         $(document).on('click', '.set-active', function() { setActive($(this).data('uuid')); });
 
+        // ---- delete node/subscription with reference prompt ----
+        // Rules reference nodes by tag and the active node by uuid, so a
+        // deletion first asks the backend what it would affect
+        // (nodeRefs), lists the referencing rules, and lets the user pick
+        // how to handle them. The backend refuses a modeless delete of a
+        // referenced node, so skipping this prompt cannot dangle a rule.
+        var ruleTypeNames = {domain: '域名', ip: 'IP', source: '来源', port: '端口', inbound: '入站', protocol: '协议'};
+        function trunc(s, n) {
+            s = String(s == null ? '' : s);
+            return s.length > n ? s.substring(0, n) + '…' : s;
+        }
+        function deleteMessageLines(data, isSub, subCount) {
+            var lines = [];
+            if (isSub) {
+                lines.push('将删除 ' + subCount + ' 个订阅及其全部 ' + (data.node_count || 0) + ' 个节点。');
+            } else {
+                lines.push('将删除 ' + (data.node_count || 0) + ' 个节点。');
+            }
+            if (data.nodes && data.nodes.length) {
+                var tags = $.map(data.nodes.slice(0, 10), function(n) {
+                    return n.tag + '（' + n.source + '）' + (n.is_active ? '★活动' : '');
+                });
+                lines.push('节点：' + tags.join('、') +
+                    (data.nodes.length > 10 ? ' 等共 ' + data.nodes.length + ' 个' : ''));
+            }
+            if (data.is_active) {
+                lines.push('其中包含当前活动节点，删除后活动节点将被清空，需重新选择并应用（在此之前旧配置继续运行）。');
+            }
+            if (data.rules && data.rules.length) {
+                lines.push('以下 ' + data.rules.length + ' 条路由规则引用了这些节点，删除后引用将失效，请选择处理方式：');
+                $.each(data.rules.slice(0, 10), function(i, r) {
+                    lines.push('· [' + (ruleTypeNames[r.type] || r.type) + '] ' +
+                        trunc(r.values, 60) + ' → ' + r.outbound_tag +
+                        (r.enabled === '1' ? '' : '（已停用）'));
+                });
+                if (data.rules.length > 10) {
+                    lines.push('· …等共 ' + data.rules.length + ' 条');
+                }
+            }
+            return lines;
+        }
+        function doDelete(isSub, ids, mode) {
+            var url = (isSub ? '/api/xray/settings/delSubscription/'
+                             : '/api/xray/settings/delNode/') + ids.join(',');
+            ajaxCall(url=url, sendData={mode: mode}, callback=function(data, status) {
+                if (data && data['result'] === 'deleted') {
+                    var msg = isSub
+                        ? '订阅已删除，连带删除 ' + (data['nodes_deleted'] || 0) + ' 个节点。'
+                        : '已删除 ' + (data['nodes_deleted'] || 0) + ' 个节点。';
+                    if (data['rules_rewritten']) {
+                        msg += data['rules_rewritten'] + ' 条引用规则已改走默认节点。';
+                    }
+                    if (data['rules_deleted']) {
+                        msg += data['rules_deleted'] + ' 条引用规则已连带删除。';
+                    }
+                    if (data['active_cleared']) {
+                        msg += '活动节点已清空，请重新选择活动节点。';
+                    }
+                    msg += '点底部「应用」生效。';
+                    if (isSub) {
+                        $("#subResult").removeClass("text-danger").addClass("text-success").text(msg);
+                    } else {
+                        $("#responseMsg").removeClass("hidden alert-danger alert-info")
+                            .addClass("alert-success").html(escHtml(msg));
+                    }
+                    $("#grid-nodes").bootgrid("reload");
+                    $("#grid-subscriptions").bootgrid("reload");
+                    refreshSubCounts();
+                    refreshSubNames();
+                    updateActiveUI();
+                } else {
+                    var err = '删除失败：' + ((data && data['error']) || '未知错误');
+                    if (isSub) {
+                        $("#subResult").removeClass("text-success").addClass("text-danger").text(err);
+                    } else {
+                        $("#responseMsg").removeClass("hidden alert-success alert-info")
+                            .addClass("alert-danger").html(escHtml(err));
+                    }
+                }
+            });
+        }
+        function confirmDelete(isSub, ids) {
+            if (!ids.length) return;
+            var send = isSub ? {subscriptions: ids} : {uuids: ids};
+            ajaxCall(url="/api/xray/settings/nodeRefs", sendData=send, callback=function(data, status) {
+                var title = isSub ? '删除订阅' : '删除节点';
+                if (!data || data['result'] !== 'ok') {
+                    // reference check failed: still confirm, but delete
+                    // modeless so the backend refuses if referenced
+                    stdDialogConfirm(title, '引用检查失败，确定删除？（若节点被规则引用，后端将拒绝删除）',
+                        '删除', '取消', function() { doDelete(isSub, ids, ''); }, 'danger');
+                    return;
+                }
+                var html = $.map(deleteMessageLines(data, isSub, ids.length),
+                    function(l) { return escHtml(l); }).join('<br>');
+                var referenced = (data.rules && data.rules.length) || data.is_active;
+                if (!referenced) {
+                    stdDialogConfirm(title, html + '<br>确定删除？', '删除', '取消',
+                        function() { doDelete(isSub, ids, 'default'); }, 'danger');
+                    return;
+                }
+                BootstrapDialog.show({
+                    title: title,
+                    message: html,
+                    type: BootstrapDialog.TYPE_WARNING,
+                    buttons: [
+                        {label: '取消', action: function(d) { d.close(); }},
+                        {label: '删除，引用规则改走默认节点', cssClass: 'btn-warning',
+                         action: function(d) { d.close(); doDelete(isSub, ids, 'default'); }},
+                        {label: '删除，并连带删除引用规则', cssClass: 'btn-danger',
+                         action: function(d) { d.close(); doDelete(isSub, ids, 'delete_rules'); }}
+                    ]
+                });
+            });
+        }
+        $(document).on('click', '.node-del', function() {
+            confirmDelete(false, [$(this).data('uuid')]);
+        });
+        $(document).on('click', '.sub-del', function() {
+            confirmDelete(true, [$(this).data('uuid')]);
+        });
+        // Batch delete-selected: intercept in the capture phase, before
+        // UIBootgrid's own handler, so the same reference prompt runs.
+        // If core ever renames the class this stops intercepting and the
+        // backend refusal still prevents dangling references.
+        document.addEventListener('click', function(e) {
+            if (!e.target || !e.target.closest) return;
+            var btn = e.target.closest(
+                '#grid-nodes .command-delete-selected, #grid-subscriptions .command-delete-selected');
+            if (!btn) return;
+            e.preventDefault();
+            e.stopPropagation();
+            var isSub = !!e.target.closest('#grid-subscriptions');
+            var ids = $(isSub ? '#grid-subscriptions' : '#grid-nodes')
+                .bootgrid('getSelectedRows') || [];
+            confirmDelete(isSub, ids);
+        }, true);
+
         // ---- import nodes ----
         $("#importNodesAct").click(function() {
             var links = $("#importLinks").val();
@@ -187,6 +339,12 @@
             updateSub(uuid, function(data) {
                 if (data['result'] === 'saved') {
                     var msg = "订阅已更新，新增 " + (data['added'] || 0) + " 个，更新 " + (data['updated'] || 0) + " 个，删除 " + (data['removed'] || 0) + " 个。";
+                    if (data['rules_remapped']) {
+                        msg += data['rules_remapped'] + " 条规则已跟随节点改名更新出站。";
+                    }
+                    if (data['rules_rewritten']) {
+                        msg += data['rules_rewritten'] + " 条规则引用的节点已消失，已改走默认节点。";
+                    }
                     if (data['reloaded']) {
                         msg += "命中配置的节点有变化，已自动重载生效。";
                     } else if (data['warning']) {
@@ -222,7 +380,7 @@
             fetchAll('/api/xray/settings/searchSubscriptions').done(function(rows) {
                 if (!rows.length) { $r.text("没有订阅。"); return; }
                 $r.removeClass("text-success text-danger").text("更新中…（0/" + rows.length + "）");
-                var ok = 0, added = 0, updated = 0, removed = 0, anyReloaded = false, anyWarning = '';
+                var ok = 0, added = 0, updated = 0, removed = 0, rulesRemapped = 0, rulesRewritten = 0, anyReloaded = false, anyWarning = '';
                 var chain = $.Deferred().resolve();
                 $.each(rows, function(i, row) {
                     chain = chain.then(function() {
@@ -230,6 +388,7 @@
                         updateSub(row.uuid, function(data) {
                             if (data['result'] === 'saved') {
                                 ok++; added += (data['added'] || 0); updated += (data['updated'] || 0); removed += (data['removed'] || 0);
+                                rulesRemapped += (data['rules_remapped'] || 0); rulesRewritten += (data['rules_rewritten'] || 0);
                                 if (data['reloaded']) { anyReloaded = true; }
                                 if (data['warning']) { anyWarning = data['warning']; }
                             }
@@ -246,6 +405,8 @@
                     } else {
                         msg = "全部更新完成：" + ok + "/" + rows.length + " 个订阅，新加 " + added + " 个，更新 " + updated + " 个，删除 " + removed + " 个。";
                     }
+                    if (rulesRemapped) { msg += rulesRemapped + " 条规则已跟随节点改名更新出站。"; }
+                    if (rulesRewritten) { msg += rulesRewritten + " 条规则引用的节点已消失，已改走默认节点。"; }
                     if (anyReloaded) { msg += "命中配置的改动已自动重载生效。"; }
                     else if (anyWarning) { msg += anyWarning; }
                     else { msg += "点底部「应用」生效。"; }
@@ -408,7 +569,7 @@
                     <th data-column-id="active" data-type="string" data-width="4em" data-sortable="false" data-formatter="activeFmt">活动</th>
                     <th data-column-id="ping" data-type="string" data-width="6em" data-sortable="false" data-formatter="pingFmt">连通测试</th>
                     <th data-column-id="probe" data-type="string" data-width="8em" data-sortable="false" data-formatter="probeFmt">出口探测</th>
-                    <th data-column-id="commands" data-width="7em" data-formatter="commands" data-sortable="false">操作</th>
+                    <th data-column-id="commands" data-width="7em" data-formatter="nodeCommandsFmt" data-sortable="false">操作</th>
                 </tr>
             </thead>
             <tbody></tbody>
@@ -443,7 +604,7 @@
     </div>
     <div id="subscriptions" class="tab-pane fade">
         <div class="panel panel-default">
-            <div class="panel-heading"><b>订阅管理</b> <span class="text-muted">— 更新会拉取订阅并按指纹同步该订阅的节点（更新已有的、新增没有的、删除订阅里已消失的）；命中活动节点或规则的改动会自动重载生效</span></div>
+            <div class="panel-heading"><b>订阅管理</b> <span class="text-muted">— 更新会拉取订阅并按指纹同步该订阅的节点（更新已有的、新增没有的、删除订阅里已消失的），节点改名/消失时引用它的路由规则会自动同步；删除订阅会连带删除其全部节点；命中活动节点或规则的改动会自动重载生效</span></div>
             <div class="panel-body">
                 <table id="grid-subscriptions" class="table table-condensed table-hover table-striped" data-editDialog="DialogSubscription">
                     <thead>
@@ -453,7 +614,7 @@
                             <th data-column-id="url" data-type="string">订阅链接</th>
                             <th data-column-id="count" data-type="numeric" data-width="6em" data-sortable="false" data-formatter="subCountFmt">条数</th>
                             <th data-column-id="update" data-type="string" data-width="8em" data-sortable="false" data-formatter="subUpdateFmt">更新</th>
-                            <th data-column-id="commands" data-width="7em" data-formatter="commands" data-sortable="false">操作</th>
+                            <th data-column-id="commands" data-width="7em" data-formatter="subCommandsFmt" data-sortable="false">操作</th>
                         </tr>
                     </thead>
                     <tbody></tbody>

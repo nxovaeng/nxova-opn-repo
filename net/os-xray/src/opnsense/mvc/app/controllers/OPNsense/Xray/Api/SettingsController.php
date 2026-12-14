@@ -28,6 +28,160 @@ class SettingsController extends ApiMutableModelControllerBase
     }
 
     /**
+     * Outbound values that are NOT node tags: '' and 'proxy-default' mean
+     * the active node, 'direct'/'block' are generator builtins, 'dns-out'
+     * is a legacy value no template emits. A rule pointing at one of
+     * these never references a node, so node deletion/rename must not
+     * rewrite it (and a node literally tagged e.g. 'direct' cannot be
+     * referenced unambiguously anyway).
+     * general.default_outbound needs no handling here: it is an
+     * OptionField limited to proxy-default/direct/block, never a node
+     * tag. The only node references in the model are rules'
+     * outbound_tag (by tag) and general.active_node (by uuid).
+     */
+    private function builtinOutbounds()
+    {
+        return ['', 'direct', 'block', 'dns-out', 'proxy-default'];
+    }
+
+    /**
+     * Tags that still resolve to an ENABLED node. The generator only
+     * emits outbounds for enabled nodes, so a rule pointing at a
+     * disabled node's tag dangles exactly like one pointing at a
+     * deleted node. $excludeUuids drops nodes that are about to be
+     * removed/renamed from the resolution set.
+     */
+    private function enabledNodeTags($mdl, $excludeUuids = [])
+    {
+        $tags = [];
+        foreach ($mdl->nodes->node->iterateItems() as $nodeUuid => $node) {
+            if ((string)$node->enabled != '1') {
+                continue;
+            }
+            if (in_array($nodeUuid, $excludeUuids, true)) {
+                continue;
+            }
+            $tags[(string)$node->tag] = true;
+        }
+        return $tags;
+    }
+
+    private function describeRule($uuid, $rule)
+    {
+        return [
+            'uuid' => $uuid,
+            'type' => (string)$rule->type,
+            'values' => (string)$rule->type === 'inbound'
+                ? (string)$rule->inbound_tag : (string)$rule->values,
+            'outbound_tag' => (string)$rule->outbound_tag,
+            'enabled' => (string)$rule->enabled,
+        ];
+    }
+
+    /**
+     * Rules that would dangle if nodes carrying $removedTags (tag => true)
+     * disappeared: they reference a removed tag that no remaining enabled
+     * node carries. Disabled rules count too - re-enabling one later
+     * must not resurrect a dangling reference. $excludeUuids are the
+     * nodes being removed (not yet deleted from the model).
+     */
+    private function danglingRules($mdl, $removedTags, $excludeUuids = [])
+    {
+        $remaining = $this->enabledNodeTags($mdl, $excludeUuids);
+        $builtins = $this->builtinOutbounds();
+        $out = [];
+        foreach ($mdl->rules->rule->iterateItems() as $ruleUuid => $rule) {
+            $t = (string)$rule->outbound_tag;
+            if (!isset($removedTags[$t]) || in_array($t, $builtins, true)
+                || isset($remaining[$t])) {
+                continue;
+            }
+            $out[] = $this->describeRule($ruleUuid, $rule);
+        }
+        return $out;
+    }
+
+    /**
+     * Fix rules left dangling by node removal. The nodes must already be
+     * deleted from the model. Mode 'default' rewrites the rule outbound
+     * to '' (default/active node: traffic stays proxied, never silently
+     * direct); mode 'delete_rules' deletes the referencing rules.
+     * Returns counts plus the affected rule descriptions.
+     */
+    private function handleRemovedNodeRefs($mdl, $removedTags, $mode)
+    {
+        $dangling = $this->danglingRules($mdl, $removedTags);
+        $rewritten = 0;
+        $deleted = 0;
+        foreach ($dangling as $desc) {
+            if ($mode === 'delete_rules') {
+                if ($mdl->rules->rule->del($desc['uuid'])) {
+                    $deleted++;
+                }
+            } else {
+                $rule = $this->findByUuid($mdl->rules->rule, $desc['uuid']);
+                if ($rule != null) {
+                    $rule->outbound_tag = '';
+                    $rewritten++;
+                }
+            }
+        }
+        return ['rewritten' => $rewritten, 'deleted_rules' => $deleted,
+                'rules' => $dangling];
+    }
+
+    /**
+     * Remap rule references after node tag renames ($renameMap old => new,
+     * $renamedUuids the renamed nodes). Single pass with one map lookup
+     * per rule, so tag swaps (A->B, B->A) and chains (A->B, B->C) map
+     * each rule to its own node's new tag exactly once. A rule is left
+     * alone when another enabled node still carries the old tag (it
+     * still resolves; with duplicate tags the reference was ambiguous
+     * to begin with). Renames to/from a builtin outbound name are not
+     * remapped by callers: the old tag is treated as removed instead.
+     * Returns ['remapped' => n, 'remapped_enabled' => n].
+     */
+    private function remapRenamedNodeRefs($mdl, $renameMap, $renamedUuids)
+    {
+        if (empty($renameMap)) {
+            return ['remapped' => 0, 'remapped_enabled' => 0];
+        }
+        $remaining = $this->enabledNodeTags($mdl, $renamedUuids);
+        $builtins = $this->builtinOutbounds();
+        $remapped = 0;
+        $remappedEnabled = 0;
+        foreach ($mdl->rules->rule->iterateItems() as $rule) {
+            $t = (string)$rule->outbound_tag;
+            if (!isset($renameMap[$t]) || in_array($t, $builtins, true)
+                || isset($remaining[$t])) {
+                continue;
+            }
+            $rule->outbound_tag = $renameMap[$t];
+            $remapped++;
+            if ((string)$rule->enabled == '1') {
+                $remappedEnabled++;
+            }
+        }
+        return ['remapped' => $remapped, 'remapped_enabled' => $remappedEnabled];
+    }
+
+    /**
+     * Persist the whole model in one save. Deletion paths mutate
+     * subscriptions + nodes + rules + active_node together; saving via
+     * delBase first and the cascade second (the old delSubscription)
+     * left a window where the subscription deletion was already on disk
+     * but a failure in the second, validation-enabled serialize lost
+     * the node deletions - orphan nodes with a dead sub_id. Validation
+     * is disabled like delBase's own save(false, true): a deletion must
+     * not be blocked by an unrelated changed field.
+     */
+    private function saveModel($mdl)
+    {
+        $mdl->serializeToConfig(false, true);
+        \OPNsense\Core\Config::getInstance()->save();
+    }
+
+    /**
      * Search nodes/inbounds/rules/subscriptions (bootgrid).
      * GET /api/xray/settings/searchNodes etc. are auto-provided by
      * ApiMutableModelControllerBase via getModel()->nodes->... ?
@@ -95,24 +249,159 @@ class SettingsController extends ApiMutableModelControllerBase
 
     public function setNodeAction($uuid)
     {
-        return $this->setBase('node', 'nodes.node', $uuid);
-    }
-
-    public function delNodeAction($uuid)
-    {
+        \OPNsense\Core\Config::getInstance()->lock();
         $mdl = $this->getModel();
-        $activeUuid = (string)$mdl->general->active_node;
-        $result = $this->delBase('nodes.node', $uuid);
-        // same dangling-reference class as delSubscription: deleting the
-        // active node must not leave an active_node the generator would
-        // fail closed on at the next Apply
-        if ($result['result'] != 'failed' && $activeUuid !== '' && $activeUuid === $uuid) {
-            $mdl->general->active_node = '';
-            $mdl->serializeToConfig();
-            \OPNsense\Core\Config::getInstance()->save();
-            $result['active_cleared'] = true;
+        $node = $this->findByUuid($mdl->nodes->node, $uuid);
+        $oldTag = $node != null ? (string)$node->tag : null;
+        $result = $this->setBase('node', 'nodes.node', $uuid);
+        // Manual rename is the same dangling-reference class as a
+        // subscription rename: rules reference the node by tag, so follow
+        // the rename instead of leaving them pointing at a dead tag.
+        if (($result['result'] ?? '') === 'saved' && $oldTag !== null) {
+            $node = $this->findByUuid($mdl->nodes->node, $uuid);
+            $newTag = $node != null ? (string)$node->tag : $oldTag;
+            if ($newTag !== $oldTag) {
+                $builtins = $this->builtinOutbounds();
+                if (!in_array($oldTag, $builtins, true)
+                    && !in_array($newTag, $builtins, true)) {
+                    $remap = $this->remapRenamedNodeRefs(
+                        $mdl, [$oldTag => $newTag], [$uuid]);
+                    $result['rules_remapped'] = $remap['remapped'];
+                } else {
+                    // renamed to/from a builtin name: the old tag is gone
+                    // as a node reference, rewrite rules to the default
+                    // node rather than silently retargeting them at the
+                    // builtin (e.g. 'direct').
+                    $fix = $this->handleRemovedNodeRefs(
+                        $mdl, [$oldTag => true], 'default');
+                    $result['rules_rewritten'] = $fix['rewritten'];
+                }
+                if (($result['rules_remapped'] ?? 0) > 0
+                    || ($result['rules_rewritten'] ?? 0) > 0) {
+                    $this->saveModel($mdl);
+                }
+            }
         }
         return $result;
+    }
+
+    /**
+     * Delete node(s). $uuid may be comma-separated (bootgrid batch
+     * delete, same convention as delBase). Body param mode decides what
+     * happens to references: '' refuses the deletion when routing rules
+     * or the active node reference a node being deleted (the UI prompts
+     * with the rule list first, see nodeRefsAction; a direct API delete
+     * can therefore never leave a dangling reference), 'default'
+     * rewrites referencing rules to the default node, 'delete_rules'
+     * deletes them. Either mode clears active_node if it was deleted.
+     */
+    public function delNodeAction($uuid)
+    {
+        if (!$this->request->isPost()) {
+            return ['result' => 'failed'];
+        }
+        $mode = (string)$this->request->getPost('mode', 'string', '');
+        \OPNsense\Core\Config::getInstance()->lock();
+        $mdl = $this->getModel();
+        $uuids = array_filter(array_map('trim', explode(',', (string)$uuid)));
+        $targets = [];
+        $removedTags = [];
+        foreach ($uuids as $u) {
+            $node = $this->findByUuid($mdl->nodes->node, $u);
+            if ($node != null) {
+                $targets[] = $u;
+                $removedTags[(string)$node->tag] = true;
+            }
+        }
+        if (empty($targets)) {
+            return ['result' => 'not found'];
+        }
+        $activeUuid = (string)$mdl->general->active_node;
+        $isActive = $activeUuid !== '' && in_array($activeUuid, $targets, true);
+        $dangling = $this->danglingRules($mdl, $removedTags, $targets);
+        if ($mode !== 'default' && $mode !== 'delete_rules'
+            && (!empty($dangling) || $isActive)) {
+            return [
+                'result' => 'failed',
+                'referenced' => true,
+                'is_active' => $isActive,
+                'rules' => $dangling,
+                'error' => '节点被路由规则或活动节点引用，未删除；'
+                    . '请先处理引用，或带 mode=default / mode=delete_rules 删除。',
+            ];
+        }
+        foreach ($targets as $u) {
+            $mdl->nodes->node->del($u);
+        }
+        $fix = $this->handleRemovedNodeRefs(
+            $mdl, $removedTags, $mode === 'delete_rules' ? 'delete_rules' : 'default');
+        $activeCleared = false;
+        if ($isActive) {
+            $mdl->general->active_node = '';
+            $activeCleared = true;
+        }
+        $this->saveModel($mdl);
+        return [
+            'result' => 'deleted',
+            'nodes_deleted' => count($targets),
+            'rules_rewritten' => $fix['rewritten'],
+            'rules_deleted' => $fix['deleted_rules'],
+            'active_cleared' => $activeCleared,
+        ];
+    }
+
+    /**
+     * Reference check for the delete prompts (read-only). Body:
+     * {uuids: [node uuid...]} and/or {subscriptions: [sub uuid...]}.
+     * Returns the nodes that would be deleted, the routing rules that
+     * would dangle, and whether the active node is among them, so the
+     * UI can list exactly what a deletion affects before asking.
+     */
+    public function nodeRefsAction()
+    {
+        if (!$this->request->isPost()) {
+            return ['result' => 'failed'];
+        }
+        $mdl = $this->getModel();
+        $uuids = $this->request->getPost('uuids');
+        $uuids = is_array($uuids) ? $uuids
+            : array_filter(array_map('trim', explode(',', (string)$uuids)));
+        $subs = $this->request->getPost('subscriptions');
+        $subs = is_array($subs) ? $subs
+            : array_filter(array_map('trim', explode(',', (string)$subs)));
+        $subNames = [];
+        foreach ($mdl->subscriptions->subscription->iterateItems() as $subUuid => $sub) {
+            $subNames[$subUuid] = (string)$sub->name;
+        }
+        $activeUuid = (string)$mdl->general->active_node;
+        $nodes = [];
+        $targetUuids = [];
+        $removedTags = [];
+        foreach ($mdl->nodes->node->iterateItems() as $nodeUuid => $node) {
+            if (!in_array($nodeUuid, $uuids, true)
+                && !in_array((string)$node->sub_id, $subs, true)) {
+                continue;
+            }
+            $targetUuids[] = $nodeUuid;
+            $removedTags[(string)$node->tag] = true;
+            $subId = (string)$node->sub_id;
+            $nodes[] = [
+                'uuid' => $nodeUuid,
+                'tag' => (string)$node->tag,
+                'sub_id' => $subId,
+                'source' => ($subId === '' || $subId === 'manual')
+                    ? '手动' : ($subNames[$subId] ?? '订阅已删除'),
+                'is_active' => $nodeUuid === $activeUuid,
+            ];
+        }
+        return [
+            'result' => 'ok',
+            'nodes' => $nodes,
+            'node_count' => count($nodes),
+            'rules' => $this->danglingRules($mdl, $removedTags, $targetUuids),
+            'is_active' => $activeUuid !== ''
+                && in_array($activeUuid, $targetUuids, true),
+        ];
     }
 
     public function toggleNodeAction($uuid, $enabled = null)
@@ -186,30 +475,86 @@ class SettingsController extends ApiMutableModelControllerBase
         return $this->addBase('subscription', 'subscriptions.subscription');
     }
 
+    /**
+     * Delete subscription(s) AND their nodes, in one save. $uuid may be
+     * comma-separated (bootgrid batch delete). The old implementation
+     * called delBase first (which saved the subscription deletion to
+     * disk immediately), then cascaded to nodes and saved again with
+     * validation enabled, gated on the subscription row being found:
+     * a comma-joined batch uuid never matched findByUuid, and any
+     * failure in the second serialize lost the node deletions, leaving
+     * orphan nodes whose sub_id points at a deleted subscription.
+     * Nodes are matched by sub_id whether or not the subscription row
+     * still exists, so deleting by a dead subscription uuid also
+     * cleans up its orphans. Reference handling matches delNode:
+     * mode '' refuses when rules/active reference the cascaded nodes,
+     * 'default' rewrites those rules to the default node,
+     * 'delete_rules' deletes them; active_node is cleared if deleted.
+     */
     public function delSubscriptionAction($uuid)
     {
-        // delete subscription and its nodes
-        $mdl = $this->getModel();
-        $sub = $this->findByUuid($mdl->subscriptions->subscription, $uuid);
-        $activeUuid = (string)$mdl->general->active_node;
-        $result = $this->delBase('subscriptions.subscription', $uuid);
-        if ($result['result'] != 'failed' && $sub != null) {
-            foreach ($mdl->nodes->node->iterateItems() as $nodeUuid => $node) {
-                if ((string)$node->sub_id == $uuid) {
-                    $mdl->nodes->node->del($nodeUuid);
-                }
-            }
-            // same dangling-reference class as P0-3: if the active node
-            // belonged to this subscription, clear it instead of leaving
-            // a reference the generator would fail closed on
-            if ($activeUuid !== '' && $this->findByUuid($mdl->nodes->node, $activeUuid) == null) {
-                $mdl->general->active_node = '';
-                $result['active_cleared'] = true;
-            }
-            $mdl->serializeToConfig();
-            \OPNsense\Core\Config::getInstance()->save();
+        if (!$this->request->isPost()) {
+            return ['result' => 'failed'];
         }
-        return $result;
+        $mode = (string)$this->request->getPost('mode', 'string', '');
+        \OPNsense\Core\Config::getInstance()->lock();
+        $mdl = $this->getModel();
+        $subUuids = array_filter(array_map('trim', explode(',', (string)$uuid)));
+        // collect first, delete after: never mutate while iterating
+        $nodeUuids = [];
+        $removedTags = [];
+        foreach ($mdl->nodes->node->iterateItems() as $nodeUuid => $node) {
+            if (in_array((string)$node->sub_id, $subUuids, true)) {
+                $nodeUuids[] = $nodeUuid;
+                $removedTags[(string)$node->tag] = true;
+            }
+        }
+        $existingSubs = [];
+        foreach ($subUuids as $u) {
+            if ($this->findByUuid($mdl->subscriptions->subscription, $u) != null) {
+                $existingSubs[] = $u;
+            }
+        }
+        if (empty($existingSubs) && empty($nodeUuids)) {
+            return ['result' => 'not found'];
+        }
+        $activeUuid = (string)$mdl->general->active_node;
+        $isActive = $activeUuid !== '' && in_array($activeUuid, $nodeUuids, true);
+        $dangling = $this->danglingRules($mdl, $removedTags, $nodeUuids);
+        if ($mode !== 'default' && $mode !== 'delete_rules'
+            && (!empty($dangling) || $isActive)) {
+            return [
+                'result' => 'failed',
+                'referenced' => true,
+                'is_active' => $isActive,
+                'node_count' => count($nodeUuids),
+                'rules' => $dangling,
+                'error' => '该订阅的节点被路由规则或活动节点引用，未删除；'
+                    . '请先处理引用，或带 mode=default / mode=delete_rules 删除。',
+            ];
+        }
+        foreach ($existingSubs as $u) {
+            $mdl->subscriptions->subscription->del($u);
+        }
+        foreach ($nodeUuids as $u) {
+            $mdl->nodes->node->del($u);
+        }
+        $fix = $this->handleRemovedNodeRefs(
+            $mdl, $removedTags, $mode === 'delete_rules' ? 'delete_rules' : 'default');
+        $activeCleared = false;
+        if ($isActive) {
+            $mdl->general->active_node = '';
+            $activeCleared = true;
+        }
+        $this->saveModel($mdl);
+        return [
+            'result' => 'deleted',
+            'subscriptions_deleted' => count($existingSubs),
+            'nodes_deleted' => count($nodeUuids),
+            'rules_rewritten' => $fix['rewritten'],
+            'rules_deleted' => $fix['deleted_rules'],
+            'active_cleared' => $activeCleared,
+        ];
     }
 
     /**
@@ -418,6 +763,12 @@ class SettingsController extends ApiMutableModelControllerBase
         $added = 0; $updated = 0; $removed = 0; $skipped = 0;
         $touched = false;
         $seenFp = [];
+        // tag renames / removals in this refresh, for rule reference
+        // fix-up below: rules reference nodes by tag, so a feed rename
+        // or a vanished node must not leave them dangling
+        $renameMap = [];
+        $renamedUuids = [];
+        $removedTags = [];
         foreach ($nodes as $ndata) {
             $ndata['sub_id'] = $uuid;
             $fp = $this->nodeFingerprint($ndata);
@@ -449,6 +800,22 @@ class SettingsController extends ApiMutableModelControllerBase
                         || isset($refTags[$newTag])) {
                         $touched = true;
                     }
+                    $oldTag = $oldRows[$nodeUuid]['tag'];
+                    if ($newTag !== $oldTag) {
+                        $builtins = $this->builtinOutbounds();
+                        if (!in_array($oldTag, $builtins, true)
+                            && !in_array($newTag, $builtins, true)
+                            && !isset($renameMap[$oldTag])) {
+                            $renameMap[$oldTag] = $newTag;
+                            $renamedUuids[] = $nodeUuid;
+                        } else {
+                            // rename to/from a builtin name (or a second
+                            // node renamed away from the same tag): the
+                            // old tag stops being this node's reference,
+                            // rules fall back to the default node below
+                            $removedTags[$oldTag] = true;
+                        }
+                    }
                 }
             } else {
                 $node = $mdl->nodes->node->add();
@@ -469,8 +836,26 @@ class SettingsController extends ApiMutableModelControllerBase
             if ($nodeUuid === $activeUuid || isset($refTags[$oldRows[$nodeUuid]['tag']])) {
                 $touched = true;
             }
+            $removedTags[$oldRows[$nodeUuid]['tag']] = true;
             $mdl->nodes->node->del($nodeUuid);
             $removed++;
+        }
+
+        // Rule reference fix-up, against the post-refresh node set:
+        // renamed tags remap to the new tag; tags whose node vanished
+        // (and that no remaining enabled node carries) rewrite to the
+        // default node, so traffic stays proxied instead of the rule
+        // pointing at a nonexistent outbound and failing generation.
+        $remap = $this->remapRenamedNodeRefs($mdl, $renameMap, $renamedUuids);
+        $fix = $this->handleRemovedNodeRefs($mdl, $removedTags, 'default');
+        $rulesRewrittenEnabled = 0;
+        foreach ($fix['rules'] as $desc) {
+            if ($desc['enabled'] == '1') {
+                $rulesRewrittenEnabled++;
+            }
+        }
+        if ($remap['remapped_enabled'] > 0 || $rulesRewrittenEnabled > 0) {
+            $touched = true;
         }
 
         // Active node remap / clear (defense: with upsert the active row
@@ -510,6 +895,8 @@ class SettingsController extends ApiMutableModelControllerBase
             'touched' => $touched,
             'reloaded' => false,
             'active_cleared' => $activeCleared,
+            'rules_remapped' => $remap['remapped'],
+            'rules_rewritten' => $fix['rewritten'],
         ];
         if ($warning !== '') {
             $result['warning'] = $warning;
