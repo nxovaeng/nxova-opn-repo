@@ -22,6 +22,101 @@ class SettingsController extends ApiMutableModelControllerBase
     const MAX_GROUPS = 16;
 
     /**
+     * Validate a plain http/https URL (cfpool primary/fallback,
+     * COLO trace): no whitespace/control/shell metacharacters, no
+     * userinfo, no fragment, a real host. Same rules as the
+     * os-xray speed-test URL; the Python side re-validates.
+     * Returns an error string, or null when valid.
+     */
+    private function poolUrlError($url, $allowEmpty)
+    {
+        if ($url === '') {
+            return $allowEmpty ? null : '不能为空（填 IP 列表直链 http/https 地址）';
+        }
+        if (preg_match('/[\s\x00-\x1F\x7F\\\\"\'`$<>^{|}#]/', $url)) {
+            return '含空格或非法字符，只接受 http/https 直链';
+        }
+        if (!preg_match('#^https?://#i', $url)) {
+            return '只接受 http:// 或 https:// 地址';
+        }
+        $parts = parse_url($url);
+        if ($parts === false || empty($parts['host'])) {
+            return '地址格式无效，缺少主机名';
+        }
+        if (isset($parts['user']) || isset($parts['pass'])) {
+            return '地址不能带用户名/密码';
+        }
+        if (isset($parts['port']) && ($parts['port'] < 1 || $parts['port'] > 65535)) {
+            return '端口无效';
+        }
+        $host = $parts['host'];
+        if ($host[0] === '[') {
+            if (!filter_var(trim($host, '[]'), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
+                return 'IPv6 主机地址无效';
+            }
+        } elseif (!filter_var($host, FILTER_VALIDATE_IP)
+            && !preg_match('/^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$/', $host)) {
+            return '主机名无效';
+        }
+        return null;
+    }
+
+    /**
+     * Settings save: reject bad cfpool / COLO values with a
+     * field-level message before the base class persists anything.
+     * Only fields actually present in the POST are checked, so
+     * partial tab saves are untouched.
+     */
+    public function setAction()
+    {
+        if ($this->request->isPost() && $this->request->hasPost('cfst')) {
+            $data = $this->request->getPost('cfst');
+            $probe = (is_array($data) && isset($data['probe']) && is_array($data['probe']))
+                ? $data['probe'] : [];
+            $validations = [];
+            foreach (['cfpool_url_primary' => false,
+                      'cfpool_url_fallback' => true] as $field => $allowEmpty) {
+                if (isset($probe[$field])) {
+                    $err = $this->poolUrlError((string)$probe[$field], $allowEmpty);
+                    if ($err !== null) {
+                        $validations['cfst.probe.' . $field] = $err;
+                    }
+                }
+            }
+            if (isset($probe['colo_filter'])) {
+                $filter = trim((string)$probe['colo_filter']);
+                if ($filter !== ''
+                    && !preg_match('/^[A-Za-z]{3}([, ]+[A-Za-z]{3})*$/', $filter)) {
+                    $validations['cfst.probe.colo_filter'] =
+                        '只接受逗号分隔的 3 字母机场码，如 NRT,SIN（留空不筛选）';
+                }
+            }
+            if (isset($probe['colo_trace_url'])) {
+                $trace = trim((string)$probe['colo_trace_url']);
+                if ($trace !== '') {
+                    $err = $this->poolUrlError($trace, true);
+                    if ($err === null && !preg_match('#^https://#i', $trace)) {
+                        $err = '追踪 URL 须为 https://<橙云域名>/cdn-cgi/trace';
+                    }
+                    if ($err === null) {
+                        $path = (string)(parse_url($trace)['path'] ?? '');
+                        if (rtrim($path, '/') !== '/cdn-cgi/trace') {
+                            $err = '追踪 URL 路径须为 /cdn-cgi/trace（勿填 cfpool 域名）';
+                        }
+                    }
+                    if ($err !== null) {
+                        $validations['cfst.probe.colo_trace_url'] = $err;
+                    }
+                }
+            }
+            if (!empty($validations)) {
+                return ['result' => 'failed', 'validations' => $validations];
+            }
+        }
+        return parent::setAction();
+    }
+
+    /**
      * Apply: re-render the configd templates (config.json + cron file).
      * No service to (re)start: cfst is cron-driven + on-demand only.
      * POST /api/cfst/settings/apply

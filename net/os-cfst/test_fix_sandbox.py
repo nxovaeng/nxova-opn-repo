@@ -22,7 +22,6 @@ print("tmp:", TMP)
 import run_async
 run_async.STATE_DIR = TMP
 run_async.LOCK_PATH = os.path.join(TMP, "run.lock")
-run_async.RUN_LOG = os.path.join(TMP, "run.log")
 # run_async pre-flight reads the rendered config.json: point it at a
 # temp enabled config, otherwise it refuses with config_error.
 run_async.CONFIG_PATH = os.path.join(TMP, "config.json")
@@ -32,7 +31,7 @@ with open(run_async.CONFIG_PATH, "w") as f:
 STUB = os.path.join(TMP, "run_cfst.py")
 with open(STUB, "w") as f:
     f.write("import sys, time\n"
-            "open(%r, 'w').write('stub ran mode=' + sys.argv[-1])\n"
+            "open(%r, 'w').write('stub ran ' + ' '.join(sys.argv[1:]))\n"
             "time.sleep(2)\n" % os.path.join(TMP, "stub.out"))
 run_async.BASE = TMP
 sys.argv = ["run_async.py", "--mode", "latency"]
@@ -43,8 +42,8 @@ print(f"1a starter rc={rc} dt={dt:.2f}s (must be <1s, rc 0)")
 assert rc == 0 and dt < 1.0, "starter must return immediately"
 time.sleep(3)
 print("1b stub marker:", open(os.path.join(TMP, "stub.out")).read())
-assert "stub ran mode=latency" in open(os.path.join(TMP, "stub.out")).read()
-print("1c run.log exists:", os.path.exists(run_async.RUN_LOG))
+assert "stub ran --mode latency --trigger manual" in open(os.path.join(TMP, "stub.out")).read()
+print("1c no shared run.log:", not os.path.exists(os.path.join(TMP, "run.log")))
 
 # ---------- 2. run_async.py: already_running when lock held ----------
 lock_fd = os.open(run_async.LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)

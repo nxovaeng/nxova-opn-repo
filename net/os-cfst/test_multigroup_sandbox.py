@@ -26,6 +26,14 @@ import resolve_candidates
 import run_cfst
 import cf_update
 import run_async
+import colo_probe
+
+# Latency rounds always run the COLO stage (distribution display);
+# stub the trace so tests never touch the network / box paths.
+colo_probe.probe_colos = lambda ips, url, **k: {
+    ip: {"ip": ip, "colo": "NRT", "code": "200", "reason": ""}
+    for ip in ips}
+run_cfst.COLO_CACHE_PATH = os.path.join(TMP, "colo_cache.json")
 
 # ---------- helpers ----------
 class FakeResp:
@@ -64,7 +72,7 @@ try:
     assert tags["104.16.0.12"] == {"cu"} and tags["104.16.0.13"] == {"cm"}
 
     ips, stats = resolve_candidates.build_candidates(
-        cnames=[], use_vps789=True, use_official=False)
+        cnames=[], use_vps789=True, use_cfpool=False)
     print("1b stats isp_tags:", stats["isp_tags"])
     assert stats["isp_tags"] == {
         "104.16.0.10": ["all"], "104.16.0.11": ["ct"],
@@ -199,57 +207,46 @@ orig_resolve = resolve_candidates.resolve_domain
 resolve_candidates.resolve_domain = lambda d: {"104.16.0.1", "104.16.0.2"}
 try:
     ips, stats = resolve_candidates.build_candidates(
-        cnames=["x.example.com"], use_vps789=False, use_official=True,
-        official_step=32)
+        cnames=["x.example.com"], use_vps789=False, use_cfpool=False)
 finally:
     resolve_candidates.resolve_domain = orig_resolve
 print("5 pool size:", len(ips), "skipped_dot1:", stats["skipped_dot1"])
 assert "104.16.0.1" not in ips, "CNAME .1 IP must not enter the pool"
 assert "104.16.0.2" in ips
 assert stats["skipped_dot1"] >= 1, "the dropped .1 must be counted"
-assert not any(ip.endswith(".1") for ip in ips), "no sampled IP may end with .1"
+assert not any(ip.endswith(".1") for ip in ips), "no pool IP may end with .1"
 print("5 OK")
 
 # ---------- 6. extra_ips ----------
 ips, stats = resolve_candidates.build_candidates(
-    cnames=[], use_vps789=False, use_official=False, extra_ips="104.16.0.5")
+    cnames=[], use_vps789=False, use_cfpool=False, extra_ips="104.16.0.5")
 assert ips == ["104.16.0.5"] and stats["seed"] == 1, (ips, stats)
-# 104.16.0.5 is not sampled (deterministic random host per /24;
-# 104.16.0.0/24 samples .111, not .5)
+# without the seed the pool is empty (no official sampling anymore)
 ips2, _ = resolve_candidates.build_candidates(
-    cnames=[], use_vps789=False, use_official=True, official_step=32)
-assert "104.16.0.5" not in ips2, "104.16.0.5 must come from the seed, not sampling"
+    cnames=[], use_vps789=False, use_cfpool=False)
+assert ips2 == [], ips2
 # hand-filled .1 bypasses the filter
 ips3, stats3 = resolve_candidates.build_candidates(
-    cnames=[], use_vps789=False, use_official=False, extra_ips="104.16.0.1")
+    cnames=[], use_vps789=False, use_cfpool=False, extra_ips="104.16.0.1")
 assert ips3 == ["104.16.0.1"] and stats3["seed"] == 1
 assert stats3["skipped_dot1"] == 0, "seed .1 must not be counted as skipped"
 # non-CF / commercial seeds are still rejected by allowlist + exclusion
 ips4, stats4 = resolve_candidates.build_candidates(
-    cnames=[], use_vps789=False, use_official=False,
+    cnames=[], use_vps789=False, use_cfpool=False,
     extra_ips="8.8.8.8, 162.159.0.5")
 assert ips4 == [] and stats4["seed"] == 0, (ips4, stats4)
 print("6 OK")
 
-# ---------- 7. custom official_ranges ----------
+# ---------- 7. custom official_ranges (allowlist only) ----------
 ips, stats = resolve_candidates.build_candidates(
-    cnames=[], use_vps789=False, use_official=True,
-    cf_ranges="104.16.0.0/24", official_step=1)
+    cnames=[], use_vps789=False, use_cfpool=False,
+    cf_ranges="104.16.0.0/24", extra_ips="104.16.0.5,104.17.0.5")
 print("7 custom range pool:", ips)
-assert len(ips) == 1, "only one IP is sampled from the single /24"
-last = int(ips[0].rsplit(".", 1)[1])
-assert 2 <= last <= 254 and not ips[0].endswith(".1"), \
-    "sampled host must be a deterministic random 2..254, never .1"
-assert ips[0].startswith("104.16.0."), ips
-# determinism: the same /24 samples the same IP every round
-ips_again, _ = resolve_candidates.build_candidates(
-    cnames=[], use_vps789=False, use_official=True,
-    cf_ranges="104.16.0.0/24", official_step=1)
-assert ips_again == ips, "same /24 must sample the same IP every round"
+assert ips == ["104.16.0.5"], "only the in-range seed survives the allowlist"
 resolve_candidates.resolve_domain = lambda d: {"104.18.0.5"}
 try:
     ips2, _ = resolve_candidates.build_candidates(
-        cnames=["x.example.com"], use_vps789=False, use_official=False,
+        cnames=["x.example.com"], use_vps789=False, use_cfpool=False,
         cf_ranges="104.16.0.0/24")
 finally:
     resolve_candidates.resolve_domain = orig_resolve
@@ -270,7 +267,6 @@ print("8 OK")
 # ---------- 9. run_async --status ----------
 run_async.STATE_DIR = TMP
 run_async.LOCK_PATH = os.path.join(TMP, "run.lock")
-run_async.RUN_LOG = os.path.join(TMP, "run.log")
 buf = io.StringIO()
 sys.argv = ["run_async.py", "--status"]
 with contextlib.redirect_stdout(buf):
@@ -311,8 +307,8 @@ _orig_build = resolve_candidates.build_candidates
 _orig_probes = _tcping.run_probes
 resolve_candidates.build_candidates = lambda **k: (
     ["104.16.0.10", "104.16.0.11"],
-    {"cname": 0, "vps789": 2, "seed": 0, "official": 0, "excluded": 0,
-     "isp_tags": {}})
+    {"cname": 0, "vps789": 2, "cfpool": 0, "seed": 0, "excluded": 0,
+     "isp_tags": {}, "sources": {}})
 _tcping.run_probes = _fake_probes
 run_cfst.STATE_DIR = TMP
 run_cfst.HISTORY_PATH = os.path.join(TMP, "history.jsonl")
@@ -345,7 +341,7 @@ print("10 OK")
 # (home-box report 2026-11-28: plugin not enabled, clicked full round,
 # UI polled history for 8 min and found nothing, because the starter
 # returned "started" while the runner exited at once with the
-# disabled message only in run.log.)
+# disabled message only in the round log.)
 run_async.CONFIG_PATH = os.path.join(TMP, "config.json")
 run_async.BASE = TMP
 if os.path.exists(run_async.LOCK_PATH):
@@ -354,7 +350,7 @@ _marker = os.path.join(TMP, "stub.out")
 if os.path.exists(_marker):
     os.unlink(_marker)
 with open(os.path.join(TMP, "run_cfst.py"), "w") as f:
-    f.write("import sys\nopen(%r, 'w').write('stub ran mode=' + sys.argv[-1])\n" % _marker)
+    f.write("import sys\nopen(%r, 'w').write('stub ran ' + ' '.join(sys.argv[1:]))\n" % _marker)
 with open(run_async.CONFIG_PATH, "w") as f:
     json.dump({"enabled": False}, f)
 buf = io.StringIO()
@@ -383,41 +379,45 @@ res = json.loads(buf.getvalue())
 print("11 enabled:", res)
 assert res["result"] == "started"
 time.sleep(2)
-assert open(_marker).read() == "stub ran mode=latency"
+assert open(_marker).read() == "stub ran --mode latency --trigger manual"
 print("11 OK")
 
-# ---------- 12. log_tail: live log for manual rounds ----------
+# ---------- 12. log_tail: newest-log tail + per-round full log ----------
 import log_tail
-log_tail.LOG_PATH = os.path.join(TMP, "run.log")
+log_tail.LOGS_DIR = os.path.join(TMP, "logs")
+os.makedirs(log_tail.LOGS_DIR, exist_ok=True)
 buf = io.StringIO()
 sys.argv = ["log_tail.py"]
 with contextlib.redirect_stdout(buf):
     rc = log_tail.main()
 res = json.loads(buf.getvalue())
-print("12 missing file:", res)
-assert res == {"lines": [], "total": 0} and rc == 0
-with open(log_tail.LOG_PATH, "w") as f:
-    f.write("\n".join(f"line {i}" for i in range(5)) + "\n")
-buf = io.StringIO()
-sys.argv = ["log_tail.py"]
-with contextlib.redirect_stdout(buf):
-    log_tail.main()
-res = json.loads(buf.getvalue())
-assert res["lines"] == [f"line {i}" for i in range(5)] and res["total"] == 5
-with open(log_tail.LOG_PATH, "w") as f:
+print("12 missing logs:", res)
+assert res == {"lines": [], "total": 0, "run_id": ""} and rc == 0
+with open(os.path.join(log_tail.LOGS_DIR,
+                       "20261215-010000-latency-manual.log"), "w") as f:
+    f.write("\n".join(f"old {i}" for i in range(5)) + "\n")
+with open(os.path.join(log_tail.LOGS_DIR,
+                       "20261215-020000-full-cron.log"), "w") as f:
     f.write("\n".join(f"line {i}" for i in range(120)) + "\n")
 buf = io.StringIO()
 sys.argv = ["log_tail.py", "80"]
 with contextlib.redirect_stdout(buf):
     log_tail.main()
 res = json.loads(buf.getvalue())
+assert res["run_id"] == "20261215-020000-full-cron", res
 assert res["lines"] == [f"line {i}" for i in range(40, 120)] and res["total"] == 120
 buf = io.StringIO()
-sys.argv = ["log_tail.py", "10"]
+sys.argv = ["log_tail.py", "20261215-010000-latency-manual"]
 with contextlib.redirect_stdout(buf):
     log_tail.main()
 res = json.loads(buf.getvalue())
-assert res["lines"] == [f"line {i}" for i in range(110, 120)] and res["total"] == 120
+assert res["lines"] == [f"old {i}" for i in range(5)] and res["total"] == 5
+buf = io.StringIO()
+sys.argv = ["log_tail.py", "../../etc/passwd"]
+with contextlib.redirect_stdout(buf):
+    log_tail.main()
+res = json.loads(buf.getvalue())
+assert res["lines"][-1] == "line 119", "bad run_id must not traverse paths"
 print("12 OK")
 
 # ---------- 13. latency-banded sampling + pick_best ----------
@@ -500,20 +500,23 @@ print("13 OK")
 import pool as _pool
 import resolve_candidates as _rc
 _orig_resolve2 = _rc.resolve_domain
+_orig_fetch_pool = _rc.fetch_cfpool_ips
 _rc.resolve_domain = lambda d: {"104.16.0.55"} if d == "x.example.com" else set()
+_rc.fetch_cfpool_ips = lambda primary=None, fallback=None: (
+    ["104.16.0.66", "104.16.0.55", "104.16.0.1", "104.16.0.0"], {})
 try:
     ips, st = _rc.build_candidates(
-        cnames=["x.example.com"], isp="all", official_step=32,
-        cf_ranges="104.16.0.0/24", use_vps789=False, use_official=True)
+        cnames=["x.example.com"], isp="all",
+        cf_ranges="104.16.0.0/24", use_vps789=False, use_cfpool=True)
 finally:
     _rc.resolve_domain = _orig_resolve2
+    _rc.fetch_cfpool_ips = _orig_fetch_pool
 print("14 build_candidates sources:", st["sources"])
 assert st["sources"]["104.16.0.55"] == "cname"
-official_ips = [ip for ip, s in st["sources"].items() if s == "official"]
-assert len(official_ips) == 1, official_ips
-last14 = int(official_ips[0].rsplit(".", 1)[1])
-assert 2 <= last14 <= 254 and official_ips[0].startswith("104.16.0."), official_ips
+assert st["sources"]["104.16.0.66"] == "cfpool"
+assert st["cfpool"] == 2, st
 assert "104.16.0.1" not in st["sources"], ".1 must be filtered"
+assert "104.16.0.0" not in st["sources"], ".0 must be filtered"
 
 _pool.POOL_PATH = os.path.join(TMP, "pool.json")
 with open(_pool.POOL_PATH, "w") as f:
@@ -521,7 +524,7 @@ with open(_pool.POOL_PATH, "w") as f:
         {"ip": "1.1.1.1", "latency": 12.0, "loss": 0.0, "isp": ["all"], "source": "cname"},
         {"ip": "2.2.2.2", "latency": 90.0, "loss": 0.0, "isp": ["ct"], "source": "vps789"},
         {"ip": "3.3.3.3", "latency": 150.0, "loss": 0.1, "isp": ["cu"], "source": "vps789"},
-        {"ip": "4.4.4.4", "latency": None, "loss": None, "isp": ["cm"], "source": "official"},
+        {"ip": "4.4.4.4", "latency": None, "loss": None, "isp": ["cm"], "source": "cfpool"},
     ]}, f)
 # missing file -> empty
 _pool.POOL_PATH = os.path.join(TMP, "no-such-pool.json")
@@ -553,8 +556,9 @@ if os.path.exists(run_cfst.POOL_PATH):
     os.remove(run_cfst.POOL_PATH)
 resolve_candidates.build_candidates = lambda **k: (
     ["104.16.0.10", "104.16.0.11"],
-    {"cname": 0, "vps789": 2, "seed": 0, "official": 0, "excluded": 0,
-     "isp_tags": {}})
+    {"cname": 0, "vps789": 2, "cfpool": 2, "seed": 0, "excluded": 0,
+     "isp_tags": {}, "sources": {"104.16.0.10": "cfpool",
+                                 "104.16.0.11": "cfpool"}})
 _tcping.run_probes = _fake_probes
 try:
     cfg = {"preferred_cnames": "",
@@ -567,8 +571,8 @@ finally:
 pj = json.load(open(run_cfst.POOL_PATH))
 print("14 pool.json:", [(r["ip"], r["latency"], r["isp"], r["source"]) for r in pj["ips"]])
 assert pj["total"] == 2
-assert pj["ips"][0] == {"ip": "104.16.0.10", "latency": 10.0, "loss": 0.0,
-                        "isp": ["all"], "source": "official"}
+assert pj["ips"][0] == {"ip": "104.16.0.10", "latency": 10, "loss": 0.0,
+                        "isp": ["all"], "source": "cfpool", "colo": "NRT"}
 assert pj["ips"][1]["ip"] == "104.16.0.11" and pj["ips"][1]["latency"] == 20.0
 print("14 OK")
 
@@ -609,12 +613,11 @@ def _boom_fetch(**k):
 _rc.fetch_vps789_ips = _boom_fetch
 try:
     ips, st = _rc.build_candidates(
-        cnames=[], isp="all", official_step=32,
-        cf_ranges="104.16.0.0/24", use_vps789=False, use_official=True)
+        cnames=[], isp="all",
+        cf_ranges="104.16.0.0/24", use_vps789=False, use_cfpool=False)
 finally:
     _rc.fetch_vps789_ips = _orig_fetch
-assert len(ips) == 1 and ips[0].startswith("104.16.0.") \
-    and 2 <= int(ips[0].rsplit(".", 1)[1]) <= 254, ips
+assert ips == [], ips
 assert st["vps789"] == 0 and st["isp_tags"] == {}
 
 # run_round passes cfg use_vps789 through to build_candidates
@@ -622,7 +625,7 @@ _seen = {}
 def _spy_build(**k):
     _seen.update(k)
     return (["104.16.0.10", "104.16.0.11"],
-            {"cname": 0, "vps789": 0, "seed": 0, "official": 0, "excluded": 0,
+            {"cname": 0, "vps789": 0, "cfpool": 0, "seed": 0, "excluded": 0,
              "isp_tags": {}})
 resolve_candidates.build_candidates = _spy_build
 _tcping.run_probes = _fake_probes
@@ -652,7 +655,7 @@ async def _probes16(ips, *a, **k):
             for ip in ips if not ip.endswith(".12")]
 resolve_candidates.build_candidates = lambda **k: (
     ["104.16.0.10", "104.16.0.11", "104.16.0.12"],
-    {"cname": 0, "vps789": 0, "seed": 0, "official": 0, "excluded": 0,
+    {"cname": 0, "vps789": 0, "cfpool": 0, "seed": 0, "excluded": 0,
      "isp_tags": {}})
 _tcping.run_probes = _probes16
 run_cfst.STATE_DIR = TMP
@@ -795,8 +798,8 @@ print("17b fetch_third_party_ips OK")
 resolve_candidates.urllib.request.urlopen = _tp_fake
 try:
     ips, st = _rc17.build_candidates(
-        cnames=[], isp="all", official_step=32,
-        cf_ranges="104.16.0.0/24", use_vps789=False, use_official=False,
+        cnames=[], isp="all",
+        cf_ranges="104.16.0.0/24", use_vps789=False, use_cfpool=False,
         use_third_party=True,
         third_party_urls=[
             "https://cdn.jsdelivr.net/gh/DustinWin/BestCF@bestcf/ctcc-ip.txt",
@@ -822,8 +825,8 @@ def _tp_boom_fetch(**k):
 _rc17.fetch_third_party_ips = _tp_boom_fetch
 try:
     ips, st = _rc17.build_candidates(
-        cnames=[], isp="all", official_step=32,
-        cf_ranges="104.16.0.0/24", use_vps789=False, use_official=True,
+        cnames=[], isp="all",
+        cf_ranges="104.16.0.0/24", use_vps789=False, use_cfpool=False,
         use_third_party=False)
 finally:
     _rc17.fetch_third_party_ips = _orig_tp_fetch
@@ -841,7 +844,7 @@ _seen17 = {}
 def _spy_build17(**k):
     _seen17.update(k)
     return (["104.16.0.10", "104.16.0.11"],
-            {"cname": 0, "vps789": 0, "seed": 0, "official": 0, "excluded": 0,
+            {"cname": 0, "vps789": 0, "cfpool": 0, "seed": 0, "excluded": 0,
              "isp_tags": {}})
 
 

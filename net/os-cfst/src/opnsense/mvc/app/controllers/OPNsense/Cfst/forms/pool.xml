@@ -1,9 +1,9 @@
 <form>
     <field>
         <id>cfst.probe.official_ranges</id>
-        <label>官方网段（白名单+抽样）</label>
+        <label>官方网段（白名单）</label>
         <type>textbox</type>
-        <help>逗号分隔的 CIDR。既是候选 IP 的白名单（所有来源的 IP 都必须落在这张表里），也是官方抽样段。改小可以缩小抽样范围；清空则用内置默认的 15 个官方段。</help>
+        <help>逗号分隔的 CIDR。候选 IP 的白名单：所有来源的 IP 都必须落在这张表里。清空则用内置默认的 15 个官方段。</help>
     </field>
     <field>
         <id>cfst.probe.preferred_cnames</id>
@@ -15,13 +15,43 @@
         <id>cfst.probe.extra_ips</id>
         <label>手填种子 IP</label>
         <type>textbox</type>
-        <help>逗号分隔。随机抽样抽不到的 IP 可以直接填进来进池（仍过官方段白名单与商用排除，但不过 .1 过滤——手填的算明确要的）。</help>
+        <help>逗号分隔。想指定测的 IP 直接填进来进池（仍过官方段白名单与商用排除，但不过 .1 过滤——手填的算明确要的；.0 仍滤）。</help>
+    </field>
+    <field>
+        <id>cfst.probe.use_cfpool</id>
+        <label>启用 cfpool 自部署 IP 池</label>
+        <type>checkbox</type>
+        <help>每轮从主地址拉取一行一个的 IPv4 优选列表进池（仍过官方段白名单与商用排除）。主地址失败才切备地址，都失败当轮跳过这一来源、其余来源照常。</help>
+    </field>
+    <field>
+        <id>cfst.probe.cfpool_url_primary</id>
+        <label>cfpool 主地址</label>
+        <type>text</type>
+        <help>IP 列表直链（http/https，一行一个 IPv4）。先拉主地址，成功就不再拉备地址；失败或无可用 IP 才切备地址。地址失效时改这里即可。</help>
+    </field>
+    <field>
+        <id>cfst.probe.cfpool_url_fallback</id>
+        <label>cfpool 备地址</label>
+        <type>text</type>
+        <help>主地址失败时才拉。留空表示不兜底（主地址失败则当轮跳过 cfpool 来源，其余来源不受影响）。</help>
+    </field>
+    <field>
+        <id>cfst.probe.colo_filter</id>
+        <label>COLO 白名单</label>
+        <type>text</type>
+        <help>逗号分隔的机场码，如 NRT,SIN（自动大写去重）。留空 = 不筛选。设置后只保留 colo 在白名单内的 IP 进测速，筛后为空当轮中止不更新 DNS。只测延迟模式会展示 colo 分布方便调白名单。</help>
+    </field>
+    <field>
+        <id>cfst.probe.colo_trace_url</id>
+        <label>COLO 追踪 URL</label>
+        <type>text</type>
+        <help>填客户端实际连的橙云域名 https://&lt;域名&gt;/cdn-cgi/trace。留空从测速 URL 域名派生（分组优先，其次通用，再其次 Zone 域名）。勿填 cfpool 域名（Vercel 无此路径）；官方 speed.cloudflare.com 筛不出 1034。</help>
     </field>
     <field>
         <id>cfst.probe.use_vps789</id>
         <label>启用第三方优选 API</label>
         <type>checkbox</type>
-        <help>从 VPS789 云端优选 API 拉取按运营商分好的优选 IP 进池，并带运营商 tag（用于按组过滤）。关掉则只用 CNAME / 手填种子 / 官方抽样三个来源。</help>
+        <help>从 VPS789 云端优选 API 拉取按运营商分好的优选 IP 进池，并带运营商 tag（用于按组过滤）。关掉则不用这一来源。</help>
     </field>
     <field>
         <id>cfst.probe.vps789_api_url</id>

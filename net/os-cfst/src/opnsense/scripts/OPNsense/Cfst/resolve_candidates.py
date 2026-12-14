@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """
-多源候选池智能构建工具 (优选 CNAME + VPS789 云端分网优选 API + 手填种子 IP + 官方段低密度抽样):
+多源候选池智能构建工具 (优选 CNAME + VPS789 云端分网优选 API + cfpool 自部署 IP 池 + 手填种子 IP):
 1. 优选 CNAME 精准收录:
    - 自动解析 cnames.txt 中的精选域名 (如 saas.sin.fan、cloudflare.182682.xyz 等);
    - 支持多公共 DNS 交叉查询 (阿里/腾讯/114/Google/Cloudflare), 捕获优质 Anycast IP;
 2. VPS789 云端分网优选 API (https://vps789.com/openApi/cfIpApi):
    - 结构化解析电信 (CT: dxLatency ~112ms)、联通 (CU: ltLatency ~180ms)、移动 (CM: ydLatency ~82ms) 与三网综合 (AllAvg);
    - 支持根据本地宽带运营商 (--isp ct/cu/cm/all) 精准筛选最优线路 IP;
-3. 官方 IP 段抽样兜底:
-   - 结合官方网段抽样 (默认 step=32, 约 192 个代表 IP), 形成三维立体候选池;
+3. cfpool 自部署 IP 池:
+   - 主备 URL 拉取 (默认 cfpool.nxova.de5.net + Vercel 直连域名),
+     一行一个 IPv4, 主失败才切备, 都失败当轮跳过不崩;
 4. 手填种子 IP:
    - 界面 extra_ips 直接进池 (仍过白名单与商用排除, 但不过 .1 过滤);
 5. .1 过滤:
    - x.x.x.1 在国内部分网络不可用/被 ban, 候选池一律跳过 (手填种子除外);
-   官方抽样每个 /24 取一个确定性随机主机位（2..254），不再全是 .2;
+   .0 网络地址同样跳过 (手填种子也滤 .0, 只绕 .1);
 6. 严格安全合规:
    - 对外部引入的所有 IP 进行 Cloudflare 官方网段合法性校验, 彻底杜绝恶意伪造或劫持风险.
 """
@@ -21,12 +22,12 @@ import argparse
 import ipaddress
 import json
 import os
-import random
 import re
 import socket
 import struct
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -74,6 +75,12 @@ THIRDPARTY_DEFAULT_URLS = [
     "https://cdn.jsdelivr.net/gh/DustinWin/BestCF@bestcf/cmcc-ip.txt",
     "https://cdn.jsdelivr.net/gh/DustinWin/BestCF@bestcf/bestcf-ip.txt",
 ]
+
+# cfpool 自部署 IP 池 (主备): 一行一个 IPv4 + 注释首行, 与
+# parse_third_party_line 格式兼容。主地址失效时切备地址; 界面
+# cfpool_url_primary / cfpool_url_fallback 可改, 备留空 = 不兜底。
+CFPOOL_DEFAULT_PRIMARY = "https://cfpool.nxova.de5.net/pool/ipv4.txt"
+CFPOOL_DEFAULT_FALLBACK = "https://cfst-ip-pool.vercel.app/pool/ipv4.txt"
 
 # 内置离线种子: 当网络无法连通外部 API 时, 仍能提供经过验证的低延迟核心 IP
 # 注意: 所有种子严格排除 162.159.* 等企业/商用段, 确保个人域名测速 100% 畅通无 403
@@ -315,82 +322,138 @@ def _third_party_fallback_url(url):
     return None
 
 
+def _fetch_list_text(url, timeout=4.0):
+    """GET one IP-list URL, return text or None. A jsDelivr URL is
+    retried once against its raw.githubusercontent mirror."""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)",
+        "Accept": "text/plain, */*",
+    }
+    tries = [url]
+    fb = _third_party_fallback_url(url)
+    if fb and fb not in tries:
+        tries.append(fb)
+    for attempt in tries:
+        try:
+            req = urllib.request.Request(attempt, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status == 200:
+                    return resp.read().decode("utf-8", errors="ignore")
+                print(f"IP 列表拉取失败: {attempt} (HTTP {resp.status})",
+                      file=sys.stderr)
+        except Exception as e:
+            print(f"IP 列表拉取失败: {attempt} ({e})", file=sys.stderr)
+    return None
+
+
+def _parse_list_text(text):
+    """Parse list text with the specified format template.
+    Returns (ips, tags) like fetch_third_party_ips."""
+    ips = []
+    tags = {}
+    for line in (text or "").splitlines():
+        ip, isp = parse_third_party_line(line)
+        if ip:
+            ips.append(ip)
+            if isp:
+                tags.setdefault(ip, set()).add(isp)
+    return list(dict.fromkeys(ips)), tags
+
+
 def fetch_third_party_ips(urls=None, timeout=4.0):
     """Fetch third-party preferred-IP lists, parsed with the specified
     format template (see parse_third_party_line).
     urls: one list URL per entry (the IP源配置 tab's third_party_urls,
     one per line); empty/None falls back to THIRDPARTY_DEFAULT_URLS
-    (DustinWin's 4 jsDelivr files). Each URL is tried once; on failure
-    a jsDelivr URL is retried once against its raw.githubusercontent
-    mirror. A URL that stays down is logged and skipped — the round
-    never fails because one list is down. Returns (ips, tags):
-    ips = deduped IP list, tags = {ip: {ct|cu|cm}} (an IP in several
-    lists takes the union; untagged IPs are absent = usable by every
-    group, same convention as the VPS789 tags).
+    (DustinWin's 4 jsDelivr files). Each URL is tried once (plus the
+    jsDelivr mirror retry). A URL that stays down is logged and
+    skipped — the round never fails because one list is down.
+    Returns (ips, tags): ips = deduped IP list, tags = {ip:
+    {ct|cu|cm}} (an IP in several lists takes the union; untagged
+    IPs are absent = usable by every group, same convention as the
+    VPS789 tags).
     """
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)",
-        "Accept": "text/plain, */*",
-    }
     api_urls = [u.strip() for u in (urls or []) if u and u.strip()]
     if not api_urls:
         api_urls = list(THIRDPARTY_DEFAULT_URLS)
     ips = []
     tags = {}
     for api_url in api_urls:
-        text = None
-        tries = [api_url]
-        fb = _third_party_fallback_url(api_url)
-        if fb and fb not in tries:
-            tries.append(fb)
-        for attempt in tries:
-            try:
-                req = urllib.request.Request(attempt, headers=headers)
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    if resp.status == 200:
-                        text = resp.read().decode("utf-8", errors="ignore")
-                        break
-            except Exception as e:
-                print(f"第三方优选列表拉取失败: {attempt} ({e})", file=sys.stderr)
-                continue
+        text = _fetch_list_text(api_url, timeout=timeout)
         if text is None:
             continue
-        for line in text.splitlines():
-            ip, isp = parse_third_party_line(line)
-            if ip:
-                ips.append(ip)
-                if isp:
-                    tags.setdefault(ip, set()).add(isp)
+        got, got_tags = _parse_list_text(text)
+        ips.extend(got)
+        for ip, t in got_tags.items():
+            tags.setdefault(ip, set()).update(t)
     return list(dict.fromkeys(ips)), tags
 
 
-def sample_official_networks(nets, step=32):
-    """对官方网段按步长低密度抽样 (step=32 约 192 个代表 IP)。
+def pool_url_error(url, allow_empty=False):
+    """Validate a cfpool URL (same rules as the os-xray speed-test
+    URL, mirrored in the PHP settings controller): plain http/https,
+    no whitespace/control/shell metacharacters, no userinfo, no
+    fragment, a real host. Returns an error string or None."""
+    url = (url or "").strip()
+    if not url:
+        return None if allow_empty else "不能为空"
+    if re.search(r"[\s\x00-\x1f\x7f\\\"'`$<>^{|}#]", url):
+        return "含空格或非法字符"
+    if not re.match(r"https?://", url, re.IGNORECASE):
+        return "只接受 http:// 或 https:// 地址"
+    try:
+        parts = urllib.parse.urlparse(url)
+        port = parts.port
+    except ValueError:
+        return "地址格式无效"
+    if not parts.hostname:
+        return "地址格式无效，缺少主机名"
+    if parts.username or parts.password:
+        return "地址不能带用户名/密码"
+    if port is not None and not (1 <= port <= 65535):
+        return "端口无效"
+    host = parts.hostname
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        if not re.fullmatch(
+                r"[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?"
+                r"(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*", host):
+            return "主机名无效"
+    return None
 
-    每个被抽到的 /24 取一个确定性随机主机位（2..254）：随机数
-    按 /24 网段地址做种子（random.Random(int(网段地址))），同一
-    /24 每轮抽到同一个 IP，池子才稳定、延迟缓存才有效——如果每
-    轮重新随机，池子每轮都变，缓存基本失效，每轮都要全量重测。
-    排除 .0（网络地址）、.1（国内部分网络对 x.x.x.1 有 ban/
-    不可用，见 check_and_add 的 .1 过滤）、.255（广播）。小网段
-    （prefixlen > 24）同样在主机里随机挑一个，排除 .1 结尾的。
-    注意：从全 .2 换成随机尾数后，升级后第一轮池子会变，延迟
-    缓存基本失效，会全量重测一轮，之后就稳了。"""
-    sampled = []
-    for net in nets:
-        if net.prefixlen <= 24:
-            subnets = list(net.subnets(new_prefix=24))
-            for i in range(0, len(subnets), step):
-                sub = subnets[i]
-                host = random.Random(int(sub.network_address)).randint(2, 254)
-                sampled.append(str(sub.network_address + host))
-        else:
-            hosts = [h for h in net.hosts()
-                     if not str(h).endswith(".1")]
-            if hosts:
-                pick = random.Random(int(net.network_address)).choice(hosts)
-                sampled.append(str(pick))
-    return sampled
+
+def fetch_cfpool_ips(primary=None, fallback=None, timeout=4.0):
+    """Fetch the self-hosted cfpool IPv4 pool, primary first.
+
+    The fallback is tried only when the primary is invalid,
+    unreachable, or yields no usable IPs; both failing returns
+    ([], {}) and the round carries on with the other sources.
+    primary empty/None = CFPOOL_DEFAULT_PRIMARY; fallback None =
+    CFPOOL_DEFAULT_FALLBACK, fallback "" = no fallback.
+    Returns (ips, tags) like fetch_third_party_ips (cfpool lines
+    carry no ISP tag, so tags is normally empty)."""
+    attempts = []
+    primary = (primary or "").strip() or CFPOOL_DEFAULT_PRIMARY
+    attempts.append((primary, False))
+    if fallback is None:
+        fallback = CFPOOL_DEFAULT_FALLBACK
+    fallback = (fallback or "").strip()
+    if fallback and fallback != primary:
+        attempts.append((fallback, True))
+    for url, allow_empty in attempts:
+        err = pool_url_error(url, allow_empty=allow_empty)
+        if err:
+            print(f"cfpool 地址无效，跳过: {url} ({err})", file=sys.stderr)
+            continue
+        text = _fetch_list_text(url, timeout=timeout)
+        if text is None:
+            continue
+        ips, tags = _parse_list_text(text)
+        if ips:
+            return ips, tags
+        print(f"cfpool 地址无可用 IP，尝试下一地址: {url}", file=sys.stderr)
+    return [], {}
 
 
 def parse_exclude_cidrs(text):
@@ -426,34 +489,36 @@ def build_exclude_nets(extra_cidrs="", skip_commercial=True):
     return nets
 
 
-def build_candidates(cnames=None, isp="all", official_step=32,
-                     exclude_cidrs=None, use_vps789=True, use_official=True,
+def build_candidates(cnames=None, isp="all",
+                     exclude_cidrs=None, use_vps789=True,
                      skip_commercial=True, cf_ranges=None, extra_ips=None,
                      vps789_urls=None, use_third_party=False,
-                     third_party_urls=None):
+                     third_party_urls=None, use_cfpool=True,
+                     cfpool_url_primary=None, cfpool_url_fallback=None):
     """Build the merged candidate pool (library entry for run_cfst.py).
 
     Sources: CNAME domains, VPS789 API (ISP-directed, offline seeds on
+    failure), the self-hosted cfpool pool (use_cfpool +
+    cfpool_url_primary/fallback, primary first, fallback only on
     failure), third-party preferred-IP lists (use_third_party +
     third_party_urls, specified format template — see
-    parse_third_party_line), hand-filled seed IPs (extra_ips),
-    official-range step sampling. Every IP must pass the Cloudflare
+    parse_third_party_line), hand-filled seed IPs (extra_ips).
+    Every IP must pass the Cloudflare
     official-range allowlist AND must not match any exclusion CIDR
     (built-in DEFAULT_COMMERCIAL_V4_RANGES plus the caller's extra
     CIDRs). The built-in list starts with 162.159.0.0/16 (Enterprise /
     Baidu / Pages; a normal domain on it answers HTTP 403 / Error 1034)
     and the 198.41.128-130/24 DNS infrastructure ranges.
     cf_ranges (comma-separated string or list of CIDRs) overrides
-    the allowlist + sampling ranges; empty/None means
-    DEFAULT_CF_V4_RANGES. extra_ips (comma-separated string or list
+    the allowlist; empty/None means DEFAULT_CF_V4_RANGES. extra_ips (comma-separated string or list
     of IPs) is a 4th source straight into the pool; it still passes
     the allowlist + exclusion checks but skips the .1 filter (a
     hand-filled IP is explicitly wanted). Returns
     (sorted_ip_list, stats_dict); stats gains "isp_tags" {ip: [tag,
     ...]} for VPS789 API / third-party-list IPs that passed the checks
-    (CNAME / official / offline-seed IPs are absent = usable by every
-    group), "seed" (extra_ips count) and "skipped_dot1" (IPs dropped
-    by the .1 filter).
+    (CNAME / cfpool / offline-seed IPs are absent = usable by every
+    group), "seed" (extra_ips count) and "skipped_dot1"/"skipped_dot0"
+    (IPs dropped by the .1/.0 filters).
     """
     if cf_ranges:
         if isinstance(cf_ranges, str):
@@ -482,13 +547,18 @@ def build_candidates(cnames=None, isp="all", official_step=32,
     vps789_candidates = set()
     thirdparty_candidates = set()
     seed_candidates = set()
-    official_candidates = set()
+    cfpool_candidates = set()
     isp_tags = {}
     rejected_non_cf = []
     skipped_commercial = []
     skipped_dot1 = []
+    skipped_dot0 = []
 
     def check_and_add(ip_str, target_set, source_name, allow_dot1=False):
+        # .0 过滤: 网络地址不是可用边缘 IP, 一律跳过 (手填种子也滤)。
+        if ip_str.endswith(".0"):
+            skipped_dot0.append((source_name, ip_str))
+            return False
         # .1 过滤: x.x.x.1 在国内部分网络不可用/被 ban, 一律跳过;
         # 只有手填种子 (allow_dot1=True) 绕过, 算用户明确要的。
         if not allow_dot1 and ip_str.endswith(".1"):
@@ -515,7 +585,7 @@ def build_candidates(cnames=None, isp="all", official_step=32,
     # 2. VPS789 API (ISP-directed), offline seeds on failure.
     # The pool is always built with the full union (callers filter
     # per group afterwards); only IPs that pass the allowlist keep
-    # their tags. CNAME / official / offline-seed IPs get no tag
+    # their tags. CNAME / cfpool / offline-seed IPs get no tag
     # (absent from isp_tags = usable by every group).
     if use_vps789:
         used_url, raw_ips, detail, vps789_tags = fetch_vps789_ips(
@@ -530,7 +600,23 @@ def build_candidates(cnames=None, isp="all", official_step=32,
             for ip in OFFLINE_SEED_IPS:
                 check_and_add(ip, vps789_candidates, "OFFLINE_SEED")
 
-    # 2.5. Third-party preferred-IP lists (DustinWin / free-nodes ...):
+    # 2.5. Self-hosted cfpool pool (primary, fallback on failure).
+    # Lines carry no ISP tag: untagged = usable by every group.
+    # Both addresses down -> empty here, other sources carry on.
+    if use_cfpool:
+        pool_ips, pool_tags = fetch_cfpool_ips(
+            primary=cfpool_url_primary, fallback=cfpool_url_fallback)
+        for ip in pool_ips:
+            if check_and_add(ip, cfpool_candidates, "CFPOOL"):
+                t = pool_tags.get(ip)
+                if t:
+                    cur = isp_tags.get(ip)
+                    if cur is None:
+                        isp_tags[ip] = sorted(t)
+                    else:
+                        isp_tags[ip] = sorted(set(cur) | set(t))
+
+    # 2.6. Third-party preferred-IP lists (DustinWin / free-nodes ...):
     # one IP per line, specified format template (first 2 columns:
     # IP + tag). Tags filter per group like the VPS789 tags; untagged
     # IPs are usable by every group. A list that stays down is skipped
@@ -555,45 +641,37 @@ def build_candidates(cnames=None, isp="all", official_step=32,
     for ip in extra_ip_list:
         check_and_add(ip, seed_candidates, "EXTRA_IP", allow_dot1=True)
 
-    # 4. Official-range step sampling (bottom coverage; skipped for
-    #    --cname-only when the other sources already produced IPs)
-    if use_official:
-        step = max(1, official_step)
-        sampled = sample_official_networks(nets, step=step)
-        for ip in sampled:
-            check_and_add(ip, official_candidates, "OFFICIAL_SAMPLE")
-
-    all_candidates = cname_candidates | vps789_candidates | thirdparty_candidates | seed_candidates | official_candidates
+    all_candidates = cname_candidates | vps789_candidates | cfpool_candidates | thirdparty_candidates | seed_candidates
     sorted_ips = sorted(all_candidates, key=lambda x: [int(p) for p in x.split(".")])
-    # Per-IP source (first match wins: CNAME > VPS789 > thirdparty >
-    # seed > official). An IP can come from several sources (e.g. a
-    # CNAME answer that the official sampler also hits); the most
-    # curated one is shown.
+    # Per-IP source (first match wins: CNAME > VPS789 > cfpool >
+    # thirdparty > seed). An IP can come from several sources; the
+    # most curated one is shown.
     sources = {}
     for ip in sorted_ips:
         if ip in cname_candidates:
             sources[ip] = "cname"
         elif ip in vps789_candidates:
             sources[ip] = "vps789"
+        elif ip in cfpool_candidates:
+            sources[ip] = "cfpool"
         elif ip in thirdparty_candidates:
             sources[ip] = "thirdparty"
-        elif ip in seed_candidates:
-            sources[ip] = "seed"
         else:
-            sources[ip] = "official"
+            sources[ip] = "seed"
     stats = {
         "cname": len(cname_candidates),
         "vps789": len(vps789_candidates),
         "thirdparty": len(thirdparty_candidates),
         "seed": len(seed_candidates),
-        "official": len(official_candidates),
+        "cfpool": len(cfpool_candidates),
         "total": len(sorted_ips),
         "rejected_non_cf": len(rejected_non_cf),
         "excluded": len(skipped_commercial),
         "excluded_ips": sorted({ip for _, ip in skipped_commercial}),
         "skipped_dot1": len(skipped_dot1),
+        "skipped_dot0": len(skipped_dot0),
         # {ip: [tag, ...]} for VPS789 API / third-party-list IPs that
-        # passed the checks; absent = no tag (CNAME / official /
+        # passed the checks; absent = no tag (CNAME / cfpool /
         # offline seeds), usable by every group. JSON-serializable
         # (sorted lists).
         "isp_tags": isp_tags,
@@ -611,12 +689,16 @@ def main():
                         help="输出候选 IP 文件路径 (默认 candidates.txt)")
     parser.add_argument("--isp", default="all", choices=["all", "ct", "cu", "cm", "ALL", "CT", "CU", "CM"],
                         help="指定本地宽带运营商: ct=中国电信, cu=中国联通, cm=中国移动, all=全网综合 (默认 all)")
-    parser.add_argument("--official-step", type=int, default=32,
-                        help="官方网段抽样步长 (/24 数量, 默认 32 即约 192 个代表 IP)")
+    parser.add_argument("--no-cfpool", action="store_true",
+                        help="禁用 cfpool 自部署 IP 池")
+    parser.add_argument("--cfpool-url-primary", default=None,
+                        help="cfpool 主地址 (默认 cfpool.nxova.de5.net/pool/ipv4.txt)")
+    parser.add_argument("--cfpool-url-fallback", default=None,
+                        help="cfpool 备地址 (默认 Vercel 直连域名; 传空字符串表示不兜底)")
     parser.add_argument("--no-vps789", action="store_true",
                         help="禁用从 VPS789 开放 API 动态拉取")
     parser.add_argument("--cname-only", action="store_true",
-                        help="仅收录 CNAME 解析出的优选 IP, 不合并官方抽样段与 API")
+                        help="仅收录 CNAME 解析出的优选 IP, 不合并 cfpool 与 API")
     parser.add_argument("--skip-commercial", dest="skip_commercial", action="store_true", default=True,
                         help="自动跳过 Cloudflare 商用/企业 IP 段 (162.159.0.0/16 等, 默认启用防 403)")
     parser.add_argument("--no-skip-commercial", dest="skip_commercial", action="store_false",
@@ -630,22 +712,14 @@ def main():
         with open(args.cnames, "r", encoding="utf-8") as f:
             domains = [line.strip() for line in f if line.strip() and not line.startswith("#")]
 
-    use_official = True
-    if args.cname_only:
-        use_official = False
     ips, stats = build_candidates(
-        cnames=domains, isp=args.isp, official_step=args.official_step,
+        cnames=domains, isp=args.isp,
         exclude_cidrs=args.exclude_ranges,
         use_vps789=not args.no_vps789 and not args.cname_only,
-        use_official=use_official,
+        use_cfpool=not args.no_cfpool and not args.cname_only,
+        cfpool_url_primary=args.cfpool_url_primary,
+        cfpool_url_fallback=args.cfpool_url_fallback,
         skip_commercial=args.skip_commercial)
-    # --cname-only still falls back to official sampling when the other
-    # sources came up empty (same rule as the standalone tool).
-    if args.cname_only and not ips:
-        ips, stats = build_candidates(
-            cnames=domains, isp=args.isp, official_step=args.official_step,
-            exclude_cidrs=args.exclude_ranges, use_vps789=False,
-            use_official=True, skip_commercial=args.skip_commercial)
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
@@ -662,8 +736,8 @@ def main():
     print(f"  - 优选 CNAME 节点 (如 saas.sin.fan): {stats['cname']} 个")
     print(f"  - VPS789 三网优选节点 (含分网优化):   {stats['vps789']} 个")
     print(f"  - 手填种子 IP 节点:                  {stats['seed']} 个")
-    print(f"  - 官方网段兜底抽样节点:             {stats['official']} 个")
-    print(f"  - .1 结尾跳过:                      {stats['skipped_dot1']} 个")
+    print(f"  - cfpool 自部署池节点:              {stats['cfpool']} 个")
+    print(f"  - .1/.0 结尾跳过:                   {stats['skipped_dot1'] + stats['skipped_dot0']} 个")
     print(f"  - 合并去重后总候选数:               {stats['total']} 个有效 IP (已 100% 净化商用 403 段)")
     print("==================================================")
     return 0

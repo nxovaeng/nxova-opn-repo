@@ -1,6 +1,6 @@
 <model>
     <mount>//OPNsense/cfst</mount>
-    <version>1.1.0</version>
+    <version>1.2.0</version>
     <description>Cloudflare preferred-IP prober (cron-driven, no daemon)</description>
     <items>
         <general>
@@ -107,18 +107,41 @@
             </exclude_cidrs>
             <official_ranges type="TextField">
                 <default>173.245.48.0/20,103.21.244.0/22,103.22.200.0/22,103.31.4.0/22,141.101.64.0/18,108.162.192.0/18,190.93.240.0/20,188.114.96.0/20,197.234.240.0/22,198.41.128.0/17,162.158.0.0/16,104.16.0.0/13,104.24.0.0/14,172.64.0.0/13,131.0.72.0/22</default>
-                <help>Cloudflare 官方 IPv4 网段，逗号分隔。既是候选 IP 的白名单（所有来源的 IP 都必须落在这张表里），也是官方抽样段。改小可以缩小抽样范围；清空则用内置默认值（上面 15 个段）。注意 162.158.0.0/16 已拆分，不含 162.159 段。</help>
+                <help>Cloudflare 官方 IPv4 网段，逗号分隔。候选 IP 的白名单：所有来源的 IP 都必须落在这张表里。清空则用内置默认值（上面 15 个段）。注意 162.158.0.0/16 已拆分，不含 162.159 段。</help>
             </official_ranges>
             <preferred_cnames type="TextField">
                 <default>saas.sin.fan,cloudflare.182682.xyz,cf.090227.xyz,cf.anycast.eu.org,bestcf.onecf.eu.org,speed.cloudflare.com</default>
                 <help>优选 CNAME 域名，逗号分隔。解析出的 A 记录进候选池（仍过官方段白名单与商用排除）。默认值即自带的 cnames.txt 内容；改了这里就不再读那个文件。</help>
             </preferred_cnames>
             <extra_ips type="TextField">
-                <help>手填的种子 IP，逗号分隔。随机抽样抽不到的 IP 可以直接填进来进池（仍过官方段白名单与商用排除，但不过 .1 过滤——手填的算明确要的）。</help>
+                <help>手填的种子 IP，逗号分隔。想指定测的 IP 直接填进来进池（仍过官方段白名单与商用排除，但不过 .1 过滤——手填的算明确要的；.0 仍滤）。</help>
             </extra_ips>
+            <use_cfpool type="BooleanField">
+                <default>1</default>
+                <help>启用 cfpool 自部署 IP 池：每轮从主地址拉取一行一个的 IPv4 优选列表进池（仍过官方段白名单与商用排除）。主地址失败才切备地址，都失败当轮跳过这一来源、其余来源照常。</help>
+            </use_cfpool>
+            <cfpool_url_primary type="TextField">
+                <default>https://cfpool.nxova.de5.net/pool/ipv4.txt</default>
+                <Required>Y</Required>
+                <Mask>/^https?:\/\/[A-Za-z0-9._~:\/?#\[\]@!&amp;()*+,;=%-]+$/</Mask>
+                <help>cfpool 主地址：IP 列表直链（http/https，一行一个 IPv4）。先拉主地址，成功就不再拉备地址；失败或无可用 IP 才切备地址。地址失效时改这里即可，不用等新版。</help>
+            </cfpool_url_primary>
+            <cfpool_url_fallback type="TextField">
+                <default>https://cfst-ip-pool.vercel.app/pool/ipv4.txt</default>
+                <Mask>/^(https?:\/\/[A-Za-z0-9._~:\/?#\[\]@!&amp;()*+,;=%-]+)?$/</Mask>
+                <help>cfpool 备地址：主地址失败时才拉。留空表示不兜底（主地址失败则当轮跳过 cfpool 来源，其余来源不受影响）。</help>
+            </cfpool_url_fallback>
+            <colo_filter type="TextField">
+                <Mask>/^([A-Za-z]{3}([, ]+[A-Za-z]{3})*)?$/</Mask>
+                <help>COLO 白名单：逗号分隔的机场码，如 NRT,SIN（自动大写去重）。留空 = 不筛选。设置后管线为 延时 -> COLO 筛选 -> 测速：只保留 colo 在白名单内的 IP 进测速，筛后为空当轮中止不更新 DNS（不回落未筛选池子）。只测延迟模式会展示 colo 分布方便调白名单。</help>
+            </colo_filter>
+            <colo_trace_url type="TextField">
+                <Mask>/^(https?:\/\/[A-Za-z0-9._~:\/?#\[\]@!&amp;()*+,;=%-]+)?$/</Mask>
+                <help>COLO 追踪 URL：填客户端实际连的橙云域名 https://&lt;域名&gt;/cdn-cgi/trace。留空时从测速 URL 的域名派生（分组测速 URL 优先，其次通用测速 URL，再其次域名 Zone）。勿填 cfpool 域名（Vercel 无此路径）；官方 speed.cloudflare.com 筛不出被边缘限制（1034）的 IP。</help>
+            </colo_trace_url>
             <use_vps789 type="BooleanField">
                 <default>1</default>
-                <help>启用第三方优选 API（VPS789 云端优选）：每轮从该 API 拉取按运营商分好的优选 IP 进池，并带运营商 tag（用于按组过滤）。关掉则只用 CNAME / 手填种子 / 官方抽样三个来源。</help>
+                <help>启用第三方优选 API（VPS789 云端优选）：每轮从该 API 拉取按运营商分好的优选 IP 进池，并带运营商 tag（用于按组过滤）。关掉则不用这一来源。</help>
             </use_vps789>
             <vps789_api_url type="TextField">
                 <help>第三方优选 API 地址（可选，留空用内置的 VPS789 地址）。填了先试这个地址，失败再回落内置地址。返回格式须与 VPS789 一致（data.CT/CU/CM/AllAvg 数组，每项含 ip）。</help>

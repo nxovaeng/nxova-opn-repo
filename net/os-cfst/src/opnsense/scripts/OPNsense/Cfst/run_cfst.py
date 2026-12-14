@@ -34,7 +34,9 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE)
 
 import cf_update
+import colo_probe
 import resolve_candidates
+import runlog
 import speed_probe
 import tcping
 
@@ -44,6 +46,8 @@ CONFIG_PATH = "/usr/local/etc/cfst/config.json"
 CACHE_PATH = os.path.join(STATE_DIR, "latency_cache.json")
 HISTORY_PATH = os.path.join(STATE_DIR, "history.jsonl")
 POOL_PATH = os.path.join(STATE_DIR, "pool.json")
+LOGS_DIR = os.path.join(STATE_DIR, "logs")
+COLO_CACHE_PATH = os.path.join(STATE_DIR, "colo_cache.json")
 
 
 def log(msg):
@@ -328,7 +332,8 @@ def write_pool(candidates, latency_results, isp_tags, sources):
             "latency": (r["latency"] if r else None),
             "loss": (r["loss"] if r else None),
             "isp": sorted(tags) if tags else ["all"],
-            "source": (sources or {}).get(ip, "official"),
+            "source": (sources or {}).get(ip, "seed"),
+            "colo": (r.get("colo", "") if r else ""),
         })
     try:
         with open(POOL_PATH, "w", encoding="utf-8") as f:
@@ -359,7 +364,7 @@ def resolve_group_dirs(groups):
     return dirs
 
 
-def run_round(cfg, mode, dry_run_flag):
+def run_round(cfg, mode, dry_run_flag, run_id=""):
     """One round. Returns the summary dict (also appended to history).
 
     The candidate pool and the latency round are shared by all
@@ -377,6 +382,7 @@ def run_round(cfg, mode, dry_run_flag):
     summary = {
         "result": "ok",
         "event": "",
+        "run_id": run_id,
         "ts": started,
         "isp": groups[0]["isp"] if len(groups) == 1 else "all",
         "candidates_tested": 0,
@@ -391,11 +397,16 @@ def run_round(cfg, mode, dry_run_flag):
     }
     hist_base = {
         "ts": started,
+        "run_id": run_id,
         "mode": mode,
         "group": "",
         "isp": summary["isp"],
         "candidates_tested": 0,
         "candidates_total": 0,
+        "colo_filter": "",
+        "colo_kept": None,
+        "colo_dist": {},
+        "best_colo": "",
         "best_ip": "",
         "best_latency": None,
         "previous_ip": "",
@@ -454,21 +465,30 @@ def run_round(cfg, mode, dry_run_flag):
     # without the key stay off); URLs are one per line in the textbox.
     use_third_party = cfg.get("use_third_party", False) not in (
         False, "0", 0, "false", "False", "")
+    # cfpool self-hosted pool: default ON (old configs without the
+    # keys get the default primary/fallback URLs); an explicitly
+    # empty fallback means no fallback, an empty primary falls back
+    # to the default primary inside fetch_cfpool_ips.
+    use_cfpool = cfg.get("use_cfpool", True) not in (
+        False, "0", 0, "false", "False", "")
     candidates, stats = resolve_candidates.build_candidates(
         cnames=cnames, isp="all",
         cf_ranges=cfg.get("official_ranges", ""),
         extra_ips=cfg.get("extra_ips", ""),
-        official_step=32,
         exclude_cidrs=cfg.get("exclude_cidrs", ""),
-        use_vps789=use_vps789, use_official=True, skip_commercial=True,
+        use_vps789=use_vps789, skip_commercial=True,
         vps789_urls=split_list(cfg.get("vps789_api_url", "")),
         use_third_party=use_third_party,
-        third_party_urls=split_lines(cfg.get("third_party_urls", "")))
+        third_party_urls=split_lines(cfg.get("third_party_urls", "")),
+        use_cfpool=use_cfpool,
+        cfpool_url_primary=cfg.get("cfpool_url_primary"),
+        cfpool_url_fallback=cfg.get("cfpool_url_fallback"))
     isp_tags = stats.get("isp_tags", {}) or {}
     hist_base["candidates_total"] = len(candidates)
+    _skip_tail = stats.get('skipped_dot1', 0) + stats.get('skipped_dot0', 0)
     log(f"候选池: {len(candidates)} 个 (CNAME {stats['cname']} / VPS789 {stats['vps789']} / "
-        f"第三方 {stats.get('thirdparty', 0)} / 种子 {stats['seed']} / 官方抽样 {stats['official']}，商用段排除 {stats['excluded']} 个"
-        f"{'，.1 跳过 ' + str(stats['skipped_dot1']) + ' 个' if stats.get('skipped_dot1') else ''})")
+        f"cfpool {stats.get('cfpool', 0)} / 第三方 {stats.get('thirdparty', 0)} / 种子 {stats['seed']}，商用段排除 {stats['excluded']} 个"
+        f"{'，.1/.0 跳过 ' + str(_skip_tail) + ' 个' if _skip_tail else ''})")
     if not candidates:
         summary["result"] = "error"
         return finish("no_candidates", "候选池为空 (CNAME 解析与 VPS789 API 均无结果)")
@@ -511,6 +531,60 @@ def run_round(cfg, mode, dry_run_flag):
         r["latency"] = int(round(r["latency"]))
     hist_base["candidates_tested"] = len(latency_results)
     summary["candidates_tested"] = len(latency_results)
+    # --- 2.5 COLO stage (cfst-gui funnel: latency -> COLO -> speed).
+    # Whitelist set: only whitelisted colo IPs go on to speed/DNS,
+    # fail-closed (empty after filtering aborts the round, never
+    # falls back to the unfiltered pool). Latency mode always runs
+    # the stage to show the distribution for whitelist tuning.
+    colo_codes, colo_err = colo_probe.parse_colo_filter(
+        cfg.get("colo_filter", ""))
+    hist_base["colo_filter"] = ",".join(colo_codes)
+    if colo_err:
+        summary["result"] = "error"
+        return finish("colo_config_error", colo_err)
+    if colo_codes or mode == "latency":
+        trace_url, trace_err = colo_probe.derive_trace_url(cfg, groups)
+        if trace_err or not trace_url:
+            if colo_codes:
+                summary["result"] = "error"
+                return finish("colo_config_error",
+                              trace_err or "追踪 URL 无效")
+            log(f"COLO 分布跳过: {trace_err}")
+        elif latency_results:
+            colo_results = colo_probe.probe_colos(
+                [r["ip"] for r in latency_results], trace_url,
+                concurrency=10, timeout=5.0,
+                cache_path=COLO_CACHE_PATH,
+                cache_ttl_s=cache_min * 60)
+            all_latency = latency_results
+            kept, dist, reasons = colo_probe.apply_colo_filter(
+                latency_results, colo_results, colo_codes)
+            hist_base["colo_dist"] = dist
+            hist_base["colo_kept"] = len(kept)
+            dist_txt = " / ".join(
+                f"{c} {n}" for c, n in sorted(
+                    dist.items(), key=lambda kv: -kv[1])) or "无"
+            reason_txt = " / ".join(
+                f"{r} {n}" for r, n in sorted(
+                    reasons.items(), key=lambda kv: -kv[1]))
+            log(f"COLO 筛选: 延时合格 {len(latency_results)} -> "
+                f"筛后 {len(kept)} (白名单 "
+                f"{','.join(colo_codes) if colo_codes else '未设,仅看分布'}; "
+                f"分布 {dist_txt}"
+                f"{'; 剔除 ' + reason_txt if reason_txt else ''}; "
+                f"追踪 {trace_url})")
+            if colo_codes:
+                latency_results = kept
+                hist_base["candidates_tested"] = len(latency_results)
+                summary["candidates_tested"] = len(latency_results)
+                if not latency_results:
+                    write_pool(candidates, all_latency, isp_tags,
+                               stats.get("sources", {}) or {})
+                    summary["result"] = "error"
+                    return finish(
+                        "colo_empty",
+                        f"COLO 筛选后为空 (白名单 {','.join(colo_codes)}, "
+                        f"分布 {dist_txt}), 本轮中止不更新 DNS")
     # Persist the pool for the IP池 tab + /api/cfst/run/pool: every
     # candidate with its latest latency (null when unqualified),
     # ISP tags (untagged = usable by every group) and source. The
@@ -545,6 +619,7 @@ def run_round(cfg, mode, dry_run_flag):
                 continue
             hist["best_ip"] = rows[0]["ip"]
             hist["best_latency"] = rows[0]["latency"]
+            hist["best_colo"] = rows[0].get("colo", "")
             gsum["best_ip"] = rows[0]["ip"]
             gsum["best_latency"] = rows[0]["latency"]
             cf_update.set_config(_cf_env(cfg, group))
@@ -622,6 +697,11 @@ def run_round(cfg, mode, dry_run_flag):
             cur_info = next((r for r in rows_f if r["ip"] == cur), None)
             if cur_info is not None:
                 selected.append(dict(cur_info))
+            elif colo_codes:
+                # Fail-closed: a current IP that did not pass the
+                # COLO whitelist is not speed-tested as a candidate.
+                log(f"  [{group['name']}] 当前 IP {cur} 未过 COLO 筛选, "
+                    f"不纳入测速")
             else:
                 selected.append({"ip": cur, "loss": 0.0, "latency": 0.0,
                                  "sent": 0, "recv": 0})
@@ -637,7 +717,7 @@ def run_round(cfg, mode, dry_run_flag):
             else:
                 log(f"  [{group['name']}] {c['ip']}: 测速失败 ({r['err'] or 'code=' + str(r['code'])}){tag}")
             rows.append({"ip": c["ip"], "loss": c["loss"], "latency": c["latency"],
-                         "speed": r["speed"]})
+                         "speed": r["speed"], "colo": c.get("colo", "")})
         # 选优与 decide() 同规则: 速度达标的里面取延迟最低, 无人达标
         # 时取最快 (多流测速与历史都以这个 best 为准)。
         best, _q = cf_update.pick_best(rows, speed_min)
@@ -678,6 +758,7 @@ def run_round(cfg, mode, dry_run_flag):
         gsum["speed_multi"] = (round(best_multi, 2) if best_multi is not None else None)
         hist["best_ip"] = best["ip"]
         hist["best_latency"] = best["latency"]
+        hist["best_colo"] = best.get("colo", "")
         hist["speed_single"] = round(best["speed"], 2)
         hist["speed_multi"] = (round(best_multi, 2) if best_multi is not None else None)
 
@@ -753,7 +834,10 @@ def main():
     ap.add_argument("--mode", choices=["full", "latency"], default="full",
                     help="full=完整轮 (延迟+测速+决策), latency=只测延迟")
     ap.add_argument("--scheduled", action="store_true",
-                    help="标记为定时触发 (行为与 full 相同)")
+                    help="标记为定时触发 (等价 --trigger cron, 旧 cron 文件兼容)")
+    ap.add_argument("--trigger", choices=["manual", "cron"],
+                    default="manual",
+                    help="触发方式, 进 log 文件名与 run_id")
     ap.add_argument("--dry-run", action="store_true",
                     help="强制影子模式, 不调用 Cloudflare API")
     args = ap.parse_args()
@@ -789,38 +873,77 @@ def main():
               file=real_stdout)
         return 0
 
+    trigger = "cron" if args.scheduled else args.trigger
+    # Per-round log file: progress (stderr, incl. stdout redirected
+    # there) is Tee'd into logs/<run_id>.log; manual rounds also
+    # mirror to the real stderr, cron rounds stay quiet (no cron
+    # mail). The final JSON summary goes to the real stdout for
+    # manual/configd callers and into the log either way.
+    run_id = ""
+    logf = None
+    real_stderr = sys.stderr
+    summary = None
     try:
-        with contextlib.redirect_stdout(sys.stderr):
-            summary = run_round(cfg, args.mode, args.dry_run)
-    except Exception as e:
-        # Last-resort guard: never crash, never leave configd hanging.
-        # Record the failure in history so the UI shows it.
+        os.makedirs(LOGS_DIR, exist_ok=True)
+        run_id = runlog.make_run_id(args.mode, trigger, LOGS_DIR)
+        logf = open(os.path.join(LOGS_DIR, run_id + ".log"), "a",
+                    encoding="utf-8")
+        sys.stderr = runlog.Tee(
+            logf, real_stderr if trigger == "manual" else None)
+        log(f"本轮开始 run_id={run_id} mode={args.mode} trigger={trigger}")
         try:
-            append_history_row({
-                "ts": int(time.time()), "mode": args.mode, "event": "error",
-                "group": "",
-                "isp": cfg.get("isp", "all"), "candidates_tested": 0,
-                "best_ip": "", "previous_ip": current_ip(STATE_DIR),
-                "speed_single": None, "speed_multi": None,
-                "changed": False, "error": f"本轮异常: {e}",
-            })
-        except Exception:
-            pass
-        summary = {"result": "error", "event": "error",
-                   "error": f"本轮异常: {e}",
-                   "ts": int(time.time()), "isp": cfg.get("isp", "all"),
-                   "candidates_tested": 0, "best_ip": "",
-                   "best_latency": None, "speed_single": None,
-                   "speed_multi": None, "changed": False,
-                   "previous_ip": current_ip(STATE_DIR)}
+            with contextlib.redirect_stdout(sys.stderr):
+                summary = run_round(cfg, args.mode, args.dry_run,
+                                    run_id=run_id)
+        except Exception as e:
+            # Last-resort guard: never crash, never leave configd
+            # hanging. Record the failure in history so the UI
+            # shows it.
+            log(f"本轮异常: {e}")
+            try:
+                append_history_row({
+                    "ts": int(time.time()), "run_id": run_id,
+                    "mode": args.mode, "event": "error",
+                    "group": "",
+                    "isp": cfg.get("isp", "all"), "candidates_tested": 0,
+                    "best_ip": "", "previous_ip": current_ip(STATE_DIR),
+                    "speed_single": None, "speed_multi": None,
+                    "changed": False, "error": f"本轮异常: {e}",
+                })
+            except Exception:
+                pass
+            summary = {"result": "error", "event": "error",
+                       "run_id": run_id,
+                       "error": f"本轮异常: {e}",
+                       "ts": int(time.time()), "isp": cfg.get("isp", "all"),
+                       "candidates_tested": 0, "best_ip": "",
+                       "best_latency": None, "speed_single": None,
+                       "speed_multi": None, "changed": False,
+                       "previous_ip": current_ip(STATE_DIR)}
+        summary.setdefault("run_id", run_id)
+        log("本轮汇总: " + json.dumps(summary, ensure_ascii=False))
+        # Retention, still under the run lock: newest 10 log files
+        # and newest 10 history rounds (legacy rows = one round).
+        try:
+            runlog.prune_logs(LOGS_DIR)
+            runlog.prune_history(HISTORY_PATH)
+        except Exception as e:
+            log(f"日志/历史清理失败 (忽略): {e}")
     finally:
+        sys.stderr = real_stderr
+        if logf is not None:
+            try:
+                logf.close()
+            except Exception:
+                pass
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
         except Exception:
             pass
         os.close(lock_fd)
 
-    print(json.dumps(summary, ensure_ascii=False), file=real_stdout)
+    if trigger == "manual":
+        print(json.dumps(summary, ensure_ascii=False), file=real_stdout)
     return 0
 
 

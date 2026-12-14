@@ -69,15 +69,21 @@ class RunController extends ApiControllerBase
     }
 
     /**
-     * Tail of the run log for the manual-run live log panel: the UI
-     * polls this every 15s while a round started from the page is in
-     * flight. GET /api/cfst/run/log -> {"lines": [...], "total": N}
-     * (last 80 lines). Scheduled rounds only append to the file.
+     * Run log: without parameters, the tail of the newest per-round
+     * log for the manual-run live panel (polled every 15s).
+     * With ?run=<run_id>, the full log of that round (history tab).
+     * GET /api/cfst/run/log[?run=...] -> {"lines", "total", "run_id"}
      */
     public function logAction()
     {
+        $run = trim((string)$this->request->get('run', 'string', ''));
+        if ($run !== '' && !preg_match(
+                '/^\d{8}-\d{6}-(full|latency)-(manual|cron)(-\d+)?$/', $run)) {
+            return ['lines' => [], 'total' => 0, 'run_id' => '',
+                    'error' => 'run_id 格式无效'];
+        }
         $backend = new Backend();
-        $raw = trim($backend->configdpRun('cfst log', ['80']));
+        $raw = trim($backend->configdpRun('cfst log', [$run !== '' ? $run : '80']));
         $data = json_decode($raw, true);
         if (!is_array($data) || !isset($data['lines'])) {
             return ['lines' => [], 'total' => 0,

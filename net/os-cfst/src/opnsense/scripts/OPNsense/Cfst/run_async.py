@@ -8,8 +8,9 @@ at 6 concurrency, then up to 5 x 50MB downloads). The synchronous
 path left the round running detached anyway, but the UI showed an
 error. So the configd actions [run]/[run-latency] no longer run the
 round themselves: they call this starter, which spawns run_cfst.py
-detached (new session, stdout+stderr appended to
-/var/db/cfst/run.log) and prints exactly one JSON object:
+detached (new session, output to the round's own log file
+/var/db/cfst/logs/<run_id>.log, written by run_cfst.py itself)
+and prints exactly one JSON object:
 {"result": "started", "mode": ...}. The UI then polls the history
 API until the new row appears. Cron is unaffected: it calls
 run_cfst.py directly, not through configd.
@@ -31,7 +32,6 @@ import sys
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATE_DIR = "/var/db/cfst"
 LOCK_PATH = os.path.join(STATE_DIR, "run.lock")
-RUN_LOG = os.path.join(STATE_DIR, "run.log")
 CONFIG_PATH = "/usr/local/etc/cfst/config.json"
 
 
@@ -73,7 +73,8 @@ def main():
     # the rendered config is missing/unreadable) instead of spawning
     # a runner that exits at once while the UI polls history for
     # 8 minutes waiting for a row that never comes. The runner's own
-    # disabled check prints to run.log, which the UI never sees; the
+    # disabled check would only land in the round log, which the UI
+    # never sees at start time; the
     # volt's run buttons already show a non-"started" result as
     # "启动失败: <error>" at once, so this is the message the user
     # actually reads.
@@ -102,15 +103,13 @@ def main():
         os.close(lock_fd)
 
     try:
-        logf = open(RUN_LOG, "ab")
-    except OSError as e:
-        return out({"result": "error", "event": "start_failed",
-                    "error": f"打不开运行日志 {RUN_LOG}: {e}"})
-    try:
+        # The runner opens its own per-round log file; the starter
+        # only passes the trigger. stdout/stderr go to DEVNULL so
+        # nothing leaks back into configd.
         subprocess.Popen(
             [sys.executable, os.path.join(BASE, "run_cfst.py"),
-             "--mode", args.mode],
-            stdout=logf, stderr=subprocess.STDOUT,
+             "--mode", args.mode, "--trigger", "manual"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True, close_fds=True)
     except Exception as e:
         return out({"result": "error", "event": "start_failed",

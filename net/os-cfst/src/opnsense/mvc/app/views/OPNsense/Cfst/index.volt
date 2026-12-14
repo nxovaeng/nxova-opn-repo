@@ -98,9 +98,8 @@ return lines.join("<br>");
 }
 function pollRunResult(startTs, mode, $btn, $prog) {
 var tries = 0, maxTries = 32; // 32 x 15s = 8 min
-// Live log: same 15s tick, last 80 lines of /var/db/cfst/run.log.
-// Only for manual rounds started from this page; scheduled rounds
-// just append to the file and never touch this endpoint.
+// Live log: same 15s tick, last 80 lines of the newest per-round
+// log (/var/db/cfst/logs/<run_id>.log).
 function fetchLog() {
 ajaxCall(url="/api/cfst/run/log", sendData={}, callback=function(ldata, lstatus) {
 var lines = (ldata && ldata.lines) || [];
@@ -220,12 +219,37 @@ return escHtml(String(v)) + ' MB/s';
 },
 eventFmt: function(column, row) {
 return '<span class="label label-default">' + escHtml(row.event || '') + '</span>';
+},
+coloFmt: function(column, row) {
+var parts = [];
+if (row.best_colo) { parts.push(escHtml(row.best_colo)); }
+if (row.colo_kept !== null && row.colo_kept !== undefined) {
+parts.push('<span class="text-muted">筛后 ' + escHtml(String(row.colo_kept)) + '</span>');
+}
+return parts.length? parts.join(' '): '<span class="text-muted">—</span>';
+},
+logFmt: function(column, row) {
+if (!row.run_id) { return '<span class="text-muted">—</span>'; }
+return '<button class="btn btn-default btn-xs cfst-log-btn" type="button" data-run-id="'
++ escHtml(row.run_id) + '">日志</button>';
 }
 }
 }
 });
 $('a[href="#tab-history"]').on('shown.bs.tab', function() {
 $("#grid-history").bootgrid("reload");
+});
+$(document).on('click', '.cfst-log-btn', function() {
+var runId = $(this).attr('data-run-id');
+$("#cfstLogTitle").text('本轮日志 ' + runId);
+$("#cfstLogBody").text('加载中……');
+$("#cfstLogModal").modal('show');
+ajaxCall(url="/api/cfst/run/log?run=" + encodeURIComponent(runId), sendData={},
+callback=function(data, status) {
+var lines = (data && data.lines) || [];
+$("#cfstLogBody").text(lines.length? lines.join("\n"):
+((data && data.error) || '该轮日志不存在（可能已被保留策略清理）。'));
+});
 });
 
 // ---- IP pool (ip源 tab): plain table, not bootgrid, so the ISP
@@ -238,7 +262,7 @@ for (var i = 0; i < tags.length; i++) { out.push(m[tags[i]] || tags[i]); }
 return out.join('、');
 }
 function srcLabel(s) {
-var m = {'cname': 'CNAME', 'vps789': 'VPS789', 'seed': '种子', 'official': '官方抽样'};
+var m = {'cname': 'CNAME', 'vps789': 'VPS789', 'cfpool': 'cfpool', 'thirdparty': '第三方', 'seed': '种子', 'official': '官方抽样(旧)'};
 return m[s] || s || '—';
 }
 // 25 rows per page: the tab stays glanceable (no 200-row scroll),
@@ -256,7 +280,7 @@ var r = poolRows[i];
 html += '<tr><td>' + escHtml(r.ip) + '</td><td>'
 + (r.latency == null? '<span class="text-muted">—</span>': escHtml(String(r.latency)))
 + '</td><td>' + (r.loss == null? '<span class="text-muted">—</span>': escHtml(String(Math.round(r.loss * 100))) + '%')
-+ '</td><td>' + escHtml(srcLabel(r.source)) + '</td><td>' + escHtml(ispLabel(r.isp)) + '</td></tr>';
++ '</td><td>' + escHtml(srcLabel(r.source)) + '</td><td>' + escHtml(r.colo || '—') + '</td><td>' + escHtml(ispLabel(r.isp)) + '</td></tr>';
 }
 $("#poolBody").html(html);
 $("#poolPager").text('第 ' + (poolPage + 1) + ' / ' + pages + ' 页，共 ' + total + ' 个');
@@ -366,7 +390,7 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 <p class="text-muted">上轮扫出来的候选 IP 池（存在 /var/db/cfst/pool.json，每轮刷新；未跑过一轮时为空）。延迟为空表示该 IP 本轮未合格。同一接口也可直接调：GET /api/cfst/run/pool?isp=ct。</p>
 <table class="table table-condensed table-hover table-striped">
 <thead>
-<tr><th>IP</th><th>延迟（ms）</th><th>丢包</th><th>来源</th><th>运营商</th></tr>
+<tr><th>IP</th><th>延迟（ms）</th><th>丢包</th><th>来源</th><th>COLO</th><th>运营商</th></tr>
 </thead>
 <tbody id="poolBody"></tbody>
 </table>
@@ -376,7 +400,7 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 <button class="btn btn-primary" id="saveScheduleAct" type="button"><b>保存</b></button>
 </div>
 <div class="tab-pane fade" id="tab-history">
-<p class="text-muted">每轮每组一行，存在 /var/db/cfst/history.jsonl。</p>
+<p class="text-muted">每轮每组一行，存在 /var/db/cfst/history.jsonl；只保留最近 10 轮，每轮日志单独存 /var/db/cfst/logs/，点「日志」看当轮全文。</p>
 <table id="grid-history" class="table table-condensed table-hover table-striped">
 <thead>
 <tr>
@@ -387,13 +411,32 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 <th data-column-id="speed_single" data-type="numeric" data-formatter="speedFmt">单流速度</th>
 <th data-column-id="speed_multi" data-type="numeric" data-formatter="speedFmt">多流速度</th>
 <th data-column-id="changed" data-type="string" data-formatter="changedFmt">DNS</th>
+<th data-column-id="best_colo" data-type="string" data-formatter="coloFmt">COLO</th>
 <th data-column-id="error" data-type="string">备注</th>
+<th data-column-id="run_id" data-type="string" data-formatter="logFmt" data-sortable="false">日志</th>
 </tr>
 </thead>
 <tbody></tbody>
 </table>
 </div>
 </div>
+</div>
+</div>
+</div>
+</div>
+
+<div class="modal fade" id="cfstLogModal" tabindex="-1" role="dialog">
+<div class="modal-dialog modal-lg" role="document">
+<div class="modal-content">
+<div class="modal-header">
+<button type="button" class="close" data-dismiss="modal" aria-label="关闭"><span aria-hidden="true">&times;</span></button>
+<h4 class="modal-title" id="cfstLogTitle">本轮日志</h4>
+</div>
+<div class="modal-body">
+<pre id="cfstLogBody" style="max-height: 60vh; overflow-y: auto; white-space: pre-wrap; word-break: break-all; margin-bottom: 0;"></pre>
+</div>
+<div class="modal-footer">
+<button type="button" class="btn btn-default" data-dismiss="modal">关闭</button>
 </div>
 </div>
 </div>

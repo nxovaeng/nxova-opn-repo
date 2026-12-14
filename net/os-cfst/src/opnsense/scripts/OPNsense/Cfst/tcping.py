@@ -8,7 +8,7 @@
    - 默认限制并发协程数为 6 (可在 4~8 之间自由调节), 彻底杜绝海外突发 SYN 扫描告警;
    - 发包间隙平滑延时 (默认 0.05s), 流量特征完全融入常规网页轻量访问;
 3. 兼容性:
-   - 输入兼容 candidates.txt / 内置官方抽样段;
+   - 输入兼容 candidates.txt / cnames.txt(官网抽样已移除);
    - 输出标准 CSV, 供 speed_probe.py 与 cf_update.py 消费.
 """
 import argparse
@@ -79,7 +79,7 @@ def load_default_candidates(step=32, skip_commercial=True, exclude_ranges=""):
     智能载入默认候选池:
     1. 若已生成 candidates.txt, 优先直接使用 (并自动二次过滤商用段);
     2. 若存在 cnames.txt (如 saas.sin.fan 等), 自动解析并优先加入队列;
-    3. 合并官方网段低密度抽样 (约 190 个代表 IP), 形成高精尖 + 广域覆盖双轨候选.
+    官网抽样已移除: 两者都没有则返回空, 调用方报错.
     """
     cand_file = os.path.join(BASE, "candidates.txt")
     if os.path.exists(cand_file):
@@ -116,21 +116,7 @@ def load_default_candidates(step=32, skip_commercial=True, exclude_ranges=""):
         except Exception:
             pass
 
-    sampled = []
-    for r in DEFAULT_CF_V4_RANGES:
-        net = ipaddress.ip_network(r)
-        if net.prefixlen <= 24:
-            subnets = list(net.subnets(new_prefix=24))
-            for i in range(0, len(subnets), step):
-                sampled.append(str(subnets[i].network_address + 1))
-        else:
-            hosts = list(net.hosts())
-            if hosts:
-                sampled.append(str(hosts[0]))
-
-    clean_sampled, _ = filter_commercial_ips(sampled, skip_commercial=skip_commercial, exclude_ranges=exclude_ranges)
-    merged = list(cname_ips) + [ip for ip in clean_sampled if ip not in cname_ips]
-    return merged
+    return list(cname_ips)
 
 
 async def tcp_ping_once(ip, port, timeout):
@@ -226,7 +212,7 @@ def main():
         print(f"从 {args.file} 载入 {len(ips)} 个候选 IP{extra}")
     else:
         ips = load_default_candidates(step=32, skip_commercial=args.skip_commercial, exclude_ranges=args.exclude_ranges)
-        print(f"使用内置官方抽样网段, 共 {len(ips)} 个候选 IP")
+        print(f"使用本地候选池/cnames, 共 {len(ips)} 个候选 IP")
 
     if not ips:
         print("错误: 候选池为空!", file=sys.stderr)

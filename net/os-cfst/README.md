@@ -10,9 +10,9 @@ OPNsense 插件，跑在盒子上。无守护进程、无 rc.d 服务：定时�
 可选多流）→ 防抖决策 → 需要时更新 Cloudflare DNS：
 
 1. **候选池**（`resolve_candidates.py`）：优选 CNAME 解析 +
-   VPS789 云端 24h 优选 API（按运营商定向）+ 手填种子 IP +
-   官方网段步长抽样兜底；离线种子做 API 不可达时的 fallback。
-   四个来源的输入都在「探测」页可配（官方网段、优选 CNAME、
+   VPS789 云端 24h 优选 API（按运营商定向）+ cfpool 自部署 IP 池
+   （主备 URL）+ 手填种子 IP；离线种子做 API 不可达时的 fallback。
+   来源的输入都在「IP源配置」页可配（官方网段白名单、优选 CNAME、
    手填种子 IP，见下），结构本身不动。
 2. **TCPing**（`tcping.py`）：纯 Python asyncio，默认 6 协程，
    443 端口握手 RTT + 丢包率，延迟/丢包阈值过滤。
@@ -42,7 +42,7 @@ OPNsense 插件，跑在盒子上。无守护进程、无 rc.d 服务：定时�
   1.1.1.1 / 1.0.0.1 / DoH 等 DNS 基础设施。
 
 模型里的 `exclude_cidrs` 字段是**额外**排除（逗号分隔 CIDR），
-叠加在内置表之上。官方抽样也不再采样 162.159 段；离线种子
+叠加在内置表之上。离线种子
 里原有的 4 个 162.159.* 地址在新版工具里已被清掉。
 
 ## 多分组（模型 1.1.0）
@@ -53,7 +53,7 @@ OPNsense 插件，跑在盒子上。无守护进程、无 rc.d 服务：定时�
 并集；延迟轮只跑一次，沿用按 IP 缓存）；每组测速前按组 isp
 过滤合格 IP（组 isp 为 all 则全过；否则只留无 tag、tag 含
 all、或 tag 含该组 isp 的 IP——tag 来自 VPS789 分类的
-AllAvg/CT/CU/CM，CNAME 与官方抽样、离线种子的 IP 无 tag，全组
+AllAvg/CT/CU/CM，CNAME 与 cfpool、离线种子的 IP 无 tag，全组
 可用）。过滤后为空时该组记一条 `no_candidates` 历史行，不中断
 整轮。
 
@@ -105,40 +105,55 @@ AllAvg/CT/CU/CM，CNAME 与官方抽样、离线种子的 IP 无 tag，全组
   放在页面右上角（全局生效，不用每个 tab 各放一个）。
   **顺手测一轮**在后台跑一轮（分组越多越久），页面轮询历史 +
   状态等结果出来；**只测延迟**跑延迟轮。点完可以离开页面，结果
-  会写进历史。手动跑轮时页面实时显示运行日志（每 15 秒取
-  `/var/db/cfst/run.log` 最近 80 行）；定时跑只往文件里写，不接页面。
+  会写进历史。每轮日志单独存
+  `/var/db/cfst/logs/<YYYYMMDD-HHMMSS>-<full|latency>-<manual|cron>.log`
+  （手动与定时同等落盘），手动跑轮时页面每 15 秒取最新 log 尾
+  80 行实时显示；历史行点「日志」看当轮全文。只保留最近 10 轮
+  log 与 history（旧 `run.log` / `cfst-cron.log` 不再写入）。
 - **ip源**：每轮跑完把候选池写进 `/var/db/cfst/pool.json`
   （IP、最新延迟/丢包、运营商 tag、来源），页面按运营商筛选查看，
   每页 25 个（200 行整表会把 tab 撑得要滚动，翻页保持一眼看全貌）；
   同一接口也可直接调：`GET /api/cfst/run/pool?isp=ct`（all/ct/cu/cm，
   延迟升序、未合格的排最后）。池子原来只在跑轮进程内部建，看不
   到也查不到，现在落盘 + API 可查。未跑过一轮时池为空。池的来源
-  配置在 **IP源配置** tab（官方网段、优选 CNAME、手填种子 IP、第三方优
-  选 API 开关 + 地址、第三方优选列表开关 + 地址、额外排除），经常改的都放一起，不用跨 tab 翻。
+  配置在 **IP源配置** tab（官方网段白名单、优选 CNAME、手填种子 IP、cfpool
+  开关 + 主备地址、COLO 白名单 + 追踪 URL、第三方优选 API/列表开关 + 地址、
+  额外排除），经常改的都放一起，不用跨 tab 翻。
 - **历史记录**：每轮每组一行，存在 `/var/db/cfst/history.jsonl`
- （ts、group、isp、candidates_tested、best_ip、best_latency、previous_ip、单流/多流
-  速度、changed、error、pick_rule）。状态在 `/var/db/cfst/groups/<组名>/current.json` /
+ （ts、run_id、group、isp、candidates_tested、colo_filter/colo_kept/colo_dist、
+  best_ip、best_latency、best_colo、previous_ip、单流/多流速度、changed、error、
+  pick_rule），按 run_id 只保留最近 10 轮（无 run_id 的旧行算一个 legacy 轮次）。状态在 `/var/db/cfst/groups/<组名>/current.json` /
   `previous.json`（未分组的 legacy 组是 `groups/default/`），延迟缓存在 `latency_cache.json`（按 IP 存，
   60 分钟内只测新增/过期 IP，见下）。
 
-## 候选池来源可配与 .1 过滤（模型 1.1.0，IP源配置 tab）
+## 候选池来源可配与 .1/.0 过滤（模型 1.2.0，IP源配置 tab）
 
-内置的 net 段与优选 CNAME 原来写死在代码/文件里，现在都展示
-到界面上，来源结构（CNAME / VPS789 / 第三方列表 / 手填种子 /
-官方抽样）不动，只换输入：
+来源结构为 CNAME / VPS789 / cfpool 自部署池 / 第三方列表 /
+手填种子（官网抽样已移除），输入都在界面上可配：
 
 - **官方网段（official_ranges）**：Cloudflare 官方 IPv4 网段，
-  逗号分隔。既是候选 IP 的白名单（所有来源的 IP 都必须落在这
-  张表里），也是官方抽样段。默认值即原来的
-  `DEFAULT_CF_V4_RANGES`（15 个段）；改小可以缩小抽样范围
-  （如只留 `104.16.0.0/24` 就只从该段抽样）；清空则用内置默认。
+  逗号分隔。候选 IP 的白名单（所有来源的 IP 都必须落在这张表
+  里）。默认值即 `DEFAULT_CF_V4_RANGES`（15 个段）；清空则用内置默认。
+- **cfpool 自部署池（use_cfpool / cfpool_url_primary / cfpool_url_fallback）**：
+  默认开，主 `https://cfpool.nxova.de5.net/pool/ipv4.txt`、备
+  `https://cfst-ip-pool.vercel.app/pool/ipv4.txt`（可改，备可留空）。
+  一行一个 IPv4，主失败才切备，都失败当轮跳过该来源不崩。只接
+  IPv4（全管线 v4-only）。
+- **COLO 筛选（colo_filter / colo_trace_url）**：延时合格后、测速
+  前的漏斗阶段。对每个候选 IP 本身钉连（curl `--resolve` 把追踪
+  域名钉到候选 IP，SNI/Host 为追踪域名）请求 `/cdn-cgi/trace`，
+  读 `colo=` 判断该 IP 当前边缘地区——不走追踪域名正常 DNS 解析。
+  白名单留空不筛选；设置后只留白名单内 colo 进测速，1034/非 200/
+  超时/无 colo 剔除并计数，筛后为空当轮中止不更新 DNS
+  （fail-closed）。追踪 URL 留空从测速 URL 域名派生；只测延迟模式
+  同样跑该阶段展示分布。成功结果按追踪域名缓存（TTL 同延迟缓存）。
 - **优选 CNAME（preferred_cnames）**：逗号分隔，默认值即自带
   的 `cnames.txt` 内容（6 个域名）。改了这里就不再读那个文件；
   老的 config.json 里没这个键时仍读文件回退一次，应用后即走配
   置。
-- **手填种子 IP（extra_ips）**：逗号分隔，默认空。随机抽样抽不
-  到的 IP 可以直接填进来进池（第 4 个来源）。仍过官方段白名单
-  与商用排除，但**不过 .1 过滤**——手填的算明确要的。
+- **手填种子 IP（extra_ips）**：逗号分隔，默认空。想指定测的 IP
+  直接填进来进池。仍过官方段白名单与商用排除，但**不过 .1 过滤**
+  ——手填的算明确要的（.0 仍滤）。
 - **第三方优选列表（use_third_party / third_party_urls）**：第 5
   个来源，默认关。打开后每轮从下面地址拉取 DustinWin /
   free-nodes 等 24 小时监测的 IP 列表进池，默认地址是 DustinWin
@@ -151,19 +166,11 @@ AllAvg/CT/CU/CM，CNAME 与官方抽样、离线种子的 IP 无 tag，全组
   轮；jsDelivr 地址失败时自动试 raw.githubusercontent 镜像。带 tag
   的 IP 按组过滤（与 VPS789 的 tag 同规则），无 tag 的全组可用。
 
-不要用 x.x.x.1 的地址（国内部分网络不可用/被 ban）：
-
-- 官方抽样每个被抽到的 /24 取一个确定性随机主机位（2..254，
-  `sample_official_networks` 按网段地址做种子，同一 /24 每轮
-  抽到同一个 IP），不再全是 `.2`——全 .2 太有规律，优选 CNAME
-  与 API 采集的 IP 很少是 .2。排除 .0（网络地址）、.1、.255
-  （广播）；升级后第一轮池子会变，延迟缓存基本失效，全量重
-  测一轮，之后就稳了。
-- 候选池入口 `check_and_add` 直接跳过所有末段为 `.1` 的 IP
-  （CNAME、VPS789、官方抽样、离线种子都走这条；离线种子本身没
-  有 `.1`，不用动），stats 里记 `skipped_dot1`，跑轮日志里提一
-  句（如 `，.1 跳过 1 个`）。
-- 只有 `extra_ips` 手填种子绕过这条过滤。
+不要用 x.x.x.1 的地址（国内部分网络不可用/被 ban），.0 是网络
+地址同样不可用：候选池入口 `check_and_add` 直接跳过末段为
+`.1` / `.0` 的 IP（所有来源都走这条），stats 里记
+`skipped_dot1` / `skipped_dot0`，跑轮日志里提一句。只有
+`extra_ips` 手填种子绕过 .1 过滤（.0 仍滤）。
 
 ## 定时机制（已在 cloudopn 验证）
 
@@ -207,8 +214,8 @@ already_running，不起新进程。
 （`error in configd communication`），脚本虽然会脱离 configd
 继续跑完、历史照常落盘，UI 上却先看到报错。所以 configd 的
 [run]/[run-latency] 不再同步跑 `run_cfst.py`，而是调
-`run_async.py`：探锁 → 脱离会话起子进程（输出到
-`/var/db/cfst/run.log`）→ 立刻回 `{"result": "started"}`；
+`run_async.py`：探锁 → 脱离会话起子进程（runner 自写
+`/var/db/cfst/logs/<run_id>.log`）→ 立刻回 `{"result": "started"}`；
 页面每 15 秒轮询一次历史 API **与 `cfst status`（run.lock 探
 锁）**，有本轮新行且 status 报 not running 才展示（最多 8 分
 钟）。cron 不走 configd，直接调 `run_cfst.py`，不受影响。
@@ -228,7 +235,7 @@ latency_max/loss_max 再过滤一次）。旧格式（results 是 list）
 不再探测，到期自动重测。死标记按自己的冷却期算，不受上面
 60 分钟结果窗口影响（定时轮 16 小时一隔，结果缓存早过期
 了，死标记还得留着）；只有实际探测过的 IP 才会被标死，缓
-存命中的合格 IP 永远不会误标。跳过死 IP 时 run.log 里记一
+存命中的合格 IP 永远不会误标。跳过死 IP 时本轮 log 里记一
 行（如 `跳过冷却期内死 IP 12 个`）。池子 `pool.json` 不变，
 死 IP 照样 latency 为 null。
 
