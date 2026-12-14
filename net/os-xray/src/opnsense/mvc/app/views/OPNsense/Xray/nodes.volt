@@ -791,21 +791,40 @@
                 var known = {};
                 $.each(rows, function(i, r) { known[r.uuid] = true; });
 
+                // checkbox list instead of a <select multiple>: no
+                // Ctrl/Cmd-click needed, selected count always visible
                 var $msel = $('#groupMembersSelect');
                 if (!$msel.length) {
-                    $msel = $('<select class="form-control" id="groupMembersSelect" multiple size="10"></select>');
+                    $msel = $('<div id="groupMembersSelect" style="border:1px solid #ccc;border-radius:4px;padding:6px 10px;max-height:220px;overflow-y:auto;"></div>');
                     $members.hide().after($msel);
                 }
                 $msel.empty();
+                var $mcount = $('<div class="text-muted" style="margin-bottom:4px;"></div>');
+                $msel.append($mcount);
+                function memberCheckbox(uuid, text) {
+                    var $label = $('<label style="display:block;font-weight:normal;margin:2px 0;cursor:pointer;"></label>');
+                    var $cb = $('<input type="checkbox" class="group-member-cb">').val(uuid);
+                    if ($.inArray(uuid, curMembers) !== -1) $cb.prop('checked', true);
+                    $label.append($cb).append(document.createTextNode(' ' + text));
+                    return $label;
+                }
                 $.each(rows, function(i, r) {
-                    $msel.append($('<option>').val(r.uuid).text(optText(r)));
+                    $msel.append(memberCheckbox(r.uuid, optText(r)));
                 });
                 $.each(curMembers, function(i, u) {
                     if (!known[u]) {
-                        $msel.append($('<option>').val(u).text(u + '（节点已不存在）'));
+                        $msel.append(memberCheckbox(u, u + '（节点已不存在）'));
                     }
                 });
-                $msel.val(curMembers);
+                function selectedMembers() {
+                    return $msel.find('.group-member-cb:checked').map(function() {
+                        return $(this).val();
+                    }).get();
+                }
+                function refreshMemberCount() {
+                    $mcount.text('勾选成员（至少 1 个），已选 ' + selectedMembers().length + ' 个');
+                }
+                refreshMemberCount();
 
                 var $fsel = $('#groupFallbackSelect');
                 if (!$fsel.length) {
@@ -813,7 +832,7 @@
                     $fallback.hide().after($fsel);
                 }
                 function buildFallbackOptions() {
-                    var selected = $msel.val() || [];
+                    var selected = selectedMembers();
                     var cur = $fsel.data('cur');
                     if (cur === undefined) cur = curFallback;
                     $fsel.empty();
@@ -845,8 +864,9 @@
                 }
                 $fsel.data('cur', curFallback);
                 buildFallbackOptions();
-                $msel.off('change.groupdlg').on('change.groupdlg', function() {
-                    $members.val(($msel.val() || []).join(','));
+                $msel.off('change.groupdlg').on('change.groupdlg', '.group-member-cb', function() {
+                    $members.val(selectedMembers().join(','));
+                    refreshMemberCount();
                     $fsel.data('cur', $fsel.val() || '');
                     buildFallbackOptions();
                 });

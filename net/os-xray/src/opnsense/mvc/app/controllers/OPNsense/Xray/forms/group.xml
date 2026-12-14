@@ -15,7 +15,7 @@
         <id>group.members</id>
         <label>成员节点</label>
         <type>textbox</type>
-        <help>多选成员（至少 1 个；同一节点可属于多个组）。停用成员不参与选路。典型场景：多个 CDN 域名节点放一组，roundRobin 按连接轮换，某个域名挂掉时 observatory 探测会自动剔除、恢复后加回。</help>
+        <help>勾选成员（至少 1 个；同一节点可属于多个组）。停用成员不参与选路。典型场景：多个 CDN 域名节点放一组，roundRobin 按连接轮换，某个域名挂掉时 observatory 探测会自动剔除、恢复后加回。</help>
     </field>
     <field>
         <id>group.strategy</id>
