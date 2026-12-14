@@ -1,6 +1,6 @@
 <model>
     <mount>//OPNsense/xray</mount>
-    <version>1.7.0</version>
+    <version>1.8.0</version>
     <description>Xray-core routing engine manager (custom config, no conflict with official package)</description>
     <items>
         <general>
@@ -49,16 +49,23 @@
                     <UseIPv6>UseIPv6（仅 IPv6）</UseIPv6>
                 </OptionValues>
             </dns_query_strategy>
-            <default_outbound type="OptionField">
+            <default_outbound type="TextField">
                 <default>proxy-default</default>
                 <Required>Y</Required>
-                <OptionValues>
-                    <proxy-default>默认节点</proxy-default>
-                    <direct>直连</direct>
-                    <block>拦截</block>
-                </OptionValues>
-                <help>没有规则命中时的走向：默认节点（活动节点）、直连、拦截。</help>
+                <Mask>/^(proxy-default|direct|block|group:[a-f0-9\-]+)$/</Mask>
+                <help>没有规则命中时的走向：proxy-default 活动节点、direct 直连、block 拦截，或 group:&lt;节点组 uuid&gt; 走节点组（界面以下拉选择，不要手写 uuid）。设为节点组时，mosdns-in、远端 DNS 与 dns-query 等系统路径也走该组，出站留空的规则也跟随该组；设为 direct/block 时留空规则仍走活动节点（历史含义不变）。</help>
             </default_outbound>
+            <observatory_probe_url type="OptionField">
+                <default>gstatic</default>
+                <Required>Y</Required>
+                <OptionValues>
+                    <gstatic>gstatic（www.gstatic.com/generate_204）</gstatic>
+                    <google>google（www.google.com/generate_204）</google>
+                    <youtube>youtube（www.youtube.com/generate_204）</youtube>
+                    <cloudflare>cloudflare（cp.cloudflare.com/generate_204）</cloudflare>
+                </OptionValues>
+                <help>节点组健康探测地址，仅在有可生成的节点组时生效。observatory 只测连通与延迟（generate_204），不测带宽；leastPing 按此延迟选节点，成员全不可用时走组内 fallback。</help>
+            </observatory_probe_url>
         </general>
         <nodes>
             <node type="ArrayField">
@@ -153,6 +160,49 @@
                 <sub_id type="TextField"/>
             </node>
         </nodes>
+        <nodegroups>
+            <group type="ArrayField">
+                <enabled type="BooleanField">
+                    <default>1</default>
+                </enabled>
+                <name type="TextField">
+                    <Required>Y</Required>
+                    <help>节点组名称，仅用于界面显示与生成报错点名；引用组靠 uuid，不靠名称，改名不影响引用。</help>
+                </name>
+                <members type="TextField">
+                    <help>成员节点 uuid，逗号分隔（界面多选维护，不要手写）。同一节点可同时属于多个组；停用的成员不参与选路。被规则或默认出站引用的组若成员为空、全部停用或含已删除节点 uuid，生成配置会硬失败并点名该组。</help>
+                </members>
+                <strategy type="OptionField">
+                    <default>roundRobin</default>
+                    <Required>Y</Required>
+                    <OptionValues>
+                        <roundRobin>roundRobin（轮询）</roundRobin>
+                        <random>random（随机）</random>
+                        <leastPing>leastPing（最低探测延迟）</leastPing>
+                    </OptionValues>
+                    <help>选路策略：roundRobin 轮询、random 随机、leastPing 选 observatory 探测延迟最低的成员。不提供 leastLoad：它需要 burstObservatory 与额外 settings，且只看稳定性、不测带宽。</help>
+                </strategy>
+                <fallback type="TextField">
+                    <default></default>
+                    <help>成员全部不可用时的兜底出站：留空走活动节点（proxy-default；没有活动节点时生成硬失败，防止静默直连）、direct 直连、block 拦截、node:&lt;节点 uuid&gt; 走某个非成员的启用节点（界面下拉选择）。只有显式选 direct/block 才会直连或拦截。</help>
+                </fallback>
+                <probe_interval type="OptionField">
+                    <default>5m</default>
+                    <Required>Y</Required>
+                    <OptionValues>
+                        <!-- element names cannot start with a digit; the
+                             value attribute is the stored key (core
+                             BaseModel::parseOptionData) -->
+                        <s30 value="30s">30s</s30>
+                        <m1 value="1m">1m</m1>
+                        <m2 value="2m">2m</m2>
+                        <m5 value="5m">5m</m5>
+                        <m10 value="10m">10m</m10>
+                    </OptionValues>
+                    <help>observatory 探测间隔。多组同时生成时取各组中最短的一档统一探测；探测只测连通与延迟，不测带宽。</help>
+                </probe_interval>
+            </group>
+        </nodegroups>
         <inbounds>
             <inbound type="ArrayField">
                 <enabled type="BooleanField">
@@ -209,7 +259,7 @@
                     <help>匹配顺序：自小到大，值相同按添加顺序。系统规则（mosdns-in 走活动节点、本地 DNS 查询直连、私网直连、节点域名/IP 优先直连）永远排在用户规则之前。</help>
                 </order>
                 <outbound_tag type="TextField">
-                    <help>Node tag, 'direct', 'block', or empty for default node.</help>
+                    <help>Node tag, 'direct', 'block', 'group:&lt;node group uuid&gt;' for a node group, or empty for the active node (only when general.default_outbound is a group does empty follow that default group; default direct/block keeps empty on the active node).</help>
                 </outbound_tag>
             </rule>
         </rules>

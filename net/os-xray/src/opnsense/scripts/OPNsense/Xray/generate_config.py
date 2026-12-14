@@ -25,6 +25,25 @@ node is a hard build error, never a silent fallback to freedom/direct.
 Likewise a routing rule whose outbound_tag resolves to no generated
 outbound (deleted/disabled node) is a hard build error naming the tag.
 
+Node groups (model 1.8.0): a group is an xray balancer over COPIES of
+its member outbounds (tag __grp_<groupuuid>_<nodeuuid>, balancer tag
+__balancer_<groupuuid>, selector = the __grp_<groupuuid>_ prefix), so
+the original node outbounds stay usable by direct rules / the active
+node and one node can join several groups without selector bleed.
+Rules and general.default_outbound reference a group as
+'group:<uuid>' and emit balancerTag. An empty rule outbound_tag
+keeps its historical meaning (the active node, proxy-default);
+only when general.default_outbound is itself a group does an empty
+rule follow that default group's balancer -- default direct/block
+must not silently reroute pre-existing empty rules. Observatory (connectivity/latency
+probing only, no bandwidth measurement) is emitted only when at
+least one group is generated. Referenced-but-broken groups (missing,
+disabled, no buildable member, dangling member/fallback, empty
+fallback with no active node) are hard build errors naming the
+group; an unreferenced effectively-empty group is a draft and is
+skipped silently. leastLoad is deliberately not offered (needs
+burstObservatory + settings, judges stability, not bandwidth).
+
 Fixed infrastructure inbounds (always present):
   tun2socks-in  127.0.0.1:10808  socks (udp, sniffing http/tls/quic routeOnly)
   mosdns-in     127.0.0.1:10853  dokodemo-door -> 1.1.1.1:53
@@ -32,6 +51,7 @@ Fixed infrastructure inbounds (always present):
 """
 import sys
 import os
+import copy
 import json
 import ipaddress
 import secrets
@@ -46,6 +66,32 @@ LOCK_FILE = '/var/run/xray-os-gen.lock'
 XRAY_BIN = '/usr/local/bin/xray-os'
 XRAY_ASSET_DIR = '/usr/local/share/xray-os'
 API_PORT = 10085
+
+# Node groups (model 1.8.0). References are 'group:<uuid>' in
+# general.default_outbound and rules' outbound_tag; a group's
+# fallback is '', 'direct', 'block', or 'node:<uuid>'.
+GROUP_REF_PREFIX = 'group:'
+NODE_REF_PREFIX = 'node:'
+# Internal outbound/balancer tags. User node tags must not fall under
+# these prefixes (checked when any group is generated): the balancer
+# selector is a tag PREFIX match, so a user outbound named
+# __grp_<groupuuid>_anything would be silently adopted into that
+# group's balancer, and __balancer_* would shadow balancer tags.
+INTERNAL_GROUP_PREFIX = '__grp_'
+INTERNAL_BALANCER_PREFIX = '__balancer_'
+INTERNAL_TAG_PREFIXES = (INTERNAL_GROUP_PREFIX, INTERNAL_BALANCER_PREFIX)
+BALANCER_STRATEGIES = ('roundRobin', 'random', 'leastPing')
+# probe_interval option value -> seconds (for picking the shortest
+# interval across generated groups; the string itself is emitted).
+PROBE_INTERVALS = {'30s': 30, '1m': 60, '2m': 120, '5m': 300, '10m': 600}
+# observatory_probe_url option key -> generate_204 URL. Same endpoints
+# probe_node.py's delay segment uses, plus google.
+OBSERVATORY_PROBE_URLS = {
+    'gstatic': 'https://www.gstatic.com/generate_204',
+    'google': 'https://www.google.com/generate_204',
+    'youtube': 'https://www.youtube.com/generate_204',
+    'cloudflare': 'https://cp.cloudflare.com/generate_204',
+}
 
 
 def load_model():
@@ -231,12 +277,60 @@ def build_outbound_from_fields(nd):
     return None
 
 
-def build_outbounds(model):
+def _group_ref(value):
+    """'group:<uuid>' -> uuid, anything else -> None."""
+    if isinstance(value, str) and value.startswith(GROUP_REF_PREFIX):
+        return value[len(GROUP_REF_PREFIX):]
+    return None
+
+
+def _parse_default_outbound(general):
+    """general.default_outbound -> ('group', uuid) | ('outbound', tag).
+    Empty/unknown values keep the legacy behavior (proxy-default);
+    the model Mask prevents new free-text values, and a group:
+    reference is never silently downgraded -- it is validated as a
+    referenced group and hard-fails if broken."""
+    raw = general.get('default_outbound') or 'proxy-default'
+    if not isinstance(raw, str):
+        return ('outbound', 'proxy-default')
+    ref = _group_ref(raw)
+    if ref is not None:
+        return ('group', ref)
+    if raw in ('proxy-default', 'direct', 'block'):
+        return ('outbound', raw)
+    return ('outbound', 'proxy-default')
+
+
+def _csv_values(value):
+    """Comma-separated model value -> stripped, deduped list."""
+    if not isinstance(value, str):
+        return []
+    out = []
+    for part in value.split(','):
+        part = part.strip()
+        if part and part not in out:
+            out.append(part)
+    return out
+
+
+def _build_node_context(model):
+    """Original node outbounds plus the uuid maps group generation
+    needs: uuid -> actual generated tag (after dedupe) and uuid ->
+    buildable outbound, for member copies and node: fallbacks.
+    Outbound order and active/proxy-default/direct/block behavior are
+    exactly the pre-group build_outbounds behavior."""
     nodes = iter_items((model.get('nodes') or {}).get('node'))
     active = (model.get('general') or {}).get('active_node', '')
     outbounds = []
     active_out = None
     seen_tags = set()
+    nodes_by_uuid = {}
+    node_uuid_counts = {}
+    for uuid, nd in nodes:
+        nodes_by_uuid[uuid] = nd
+        node_uuid_counts[uuid] = node_uuid_counts.get(uuid, 0) + 1
+    node_tags = {}
+    node_outbounds = {}
     for uuid, nd in nodes:
         if nd.get('enabled') != '1':
             continue
@@ -260,8 +354,10 @@ def build_outbounds(model):
         seen_tags.add(tag)
         ob['tag'] = tag
         outbounds.append(ob)
+        node_tags[uuid] = tag
+        node_outbounds[uuid] = ob
         if uuid == active:
-            active_out = dict(ob)
+            active_out = copy.deepcopy(ob)
             active_out['tag'] = 'proxy-default'
     if active_out:
         outbounds.append(active_out)
@@ -277,7 +373,308 @@ def build_outbounds(model):
         outbounds.append({'tag': 'proxy-default', 'protocol': 'freedom'})
     outbounds.append({'tag': 'direct', 'protocol': 'freedom'})
     outbounds.append({'tag': 'block', 'protocol': 'blackhole'})
-    return outbounds
+    return {
+        'outbounds': outbounds,
+        'nodes_by_uuid': nodes_by_uuid,
+        'node_uuid_counts': node_uuid_counts,
+        'node_tags': node_tags,
+        'node_outbounds': node_outbounds,
+        # True only when proxy-default is a real node copy; with no
+        # active node it is freedom (direct), which group fallback=''
+        # must not silently inherit.
+        'has_active': active_out is not None,
+    }
+
+
+def _referenced_groups(model, default_kind, default_value):
+    """[(group uuid, source description)] from default_outbound and
+    enabled rules, in that order. Disabled rules do not reference
+    (mirrors disabled rules' dangling node tags being ignored)."""
+    refs = []
+    if default_kind == 'group':
+        refs.append((default_value, 'general.default_outbound'))
+    for uuid, r in iter_items((model.get('rules') or {}).get('rule')):
+        if r.get('enabled') != '1':
+            continue
+        ref = _group_ref(r.get('outbound_tag') or '')
+        if ref is not None:
+            refs.append((ref, f'routing rule {uuid}'))
+    return refs
+
+
+def _resolve_group_fallback(label, group_uuid, member_uuids, fallback,
+                            node_ctx):
+    """Group fallback value -> generated outbound tag (fallbackTag).
+    '' means the active node (proxy-default) and hard-fails with no
+    active node, where proxy-default would be freedom/direct: only
+    an explicit direct/block may send fallback traffic direct or
+    drop it. node:<uuid> maps to that node's actual (deduped) tag
+    and must be an enabled, buildable non-member."""
+    if fallback == '':
+        if not node_ctx['has_active']:
+            raise ValueError(
+                f'{label}: fallback is empty (active node) but no '
+                'active node is configured; set an active node or '
+                'pick an explicit fallback (direct/block/node) -- '
+                'refusing to fall back to direct silently')
+        return 'proxy-default'
+    if fallback in ('direct', 'block'):
+        return fallback
+    if fallback in (GROUP_REF_PREFIX + group_uuid,
+                    NODE_REF_PREFIX + group_uuid):
+        raise ValueError(f'{label}: fallback points at the group itself')
+    if fallback.startswith(NODE_REF_PREFIX):
+        fuuid = fallback[len(NODE_REF_PREFIX):].strip()
+        if not fuuid:
+            raise ValueError(
+                f'{label}: invalid fallback "{fallback}" (expected '
+                'empty, direct, block, or node:<uuid>)')
+        if fuuid in member_uuids:
+            raise ValueError(
+                f'{label}: fallback node {fuuid} is a member of the '
+                'group; pick a non-member node')
+        if fuuid not in node_ctx['nodes_by_uuid']:
+            raise ValueError(f'{label}: fallback node {fuuid} not found')
+        if fuuid not in node_ctx['node_tags']:
+            raise ValueError(
+                f'{label}: fallback node {fuuid} is disabled or '
+                'unbuildable')
+        if node_ctx['node_uuid_counts'].get(fuuid, 0) > 1:
+            raise ValueError(
+                f'{label}: fallback node uuid {fuuid} is ambiguous '
+                '(duplicate node uuid)')
+        return node_ctx['node_tags'][fuuid]
+    raise ValueError(
+        f'{label}: invalid fallback "{fallback}" (expected empty, '
+        'direct, block, or node:<uuid>)')
+
+
+def _resolve_groups(model, node_ctx, default_kind, default_value):
+    """Validate node groups and build member-copy outbounds.
+    Returns (generated groups, copy outbounds).
+
+    A group is generated iff it is enabled and at least one member
+    is enabled and buildable; disabled/unbuildable members are
+    excluded from the copies. Every generated group is fully
+    validated (dangling member, strategy, probe interval, fallback)
+    whether referenced or not -- emitting a balancer with a broken
+    fallback would only surface as an opaque xray -test failure.
+    A referenced group that cannot be generated (missing, disabled,
+    empty, all members disabled/unbuildable/dangling) is a hard
+    error naming the group; an unreferenced effectively-empty
+    group is a draft and is skipped without error."""
+    group_items = iter_items((model.get('nodegroups') or {}).get('group'))
+    groups_by_uuid = {}
+    group_order = []
+    for uuid, g in group_items:
+        if uuid in groups_by_uuid:
+            raise ValueError(f'duplicate node group uuid {uuid}')
+        groups_by_uuid[uuid] = g
+        group_order.append(uuid)
+    refs = _referenced_groups(model, default_kind, default_value)
+    ref_sources = {}
+    for uuid, source in refs:
+        if uuid not in groups_by_uuid:
+            raise ValueError(
+                f'node group {uuid or "(empty uuid)"} referenced by '
+                f'{source} not found; fix the reference or recreate '
+                'the group')
+        ref_sources.setdefault(uuid, []).append(source)
+
+    generated = []
+    for uuid in group_order:
+        g = groups_by_uuid[uuid]
+        name = (g.get('name') or '').strip() if isinstance(
+            g.get('name'), str) else ''
+        label = f'node group "{name or uuid}" ({uuid})'
+        referenced = uuid in ref_sources
+        if g.get('enabled') != '1':
+            if referenced:
+                raise ValueError(
+                    f'{label} is disabled but referenced by '
+                    + ', '.join(ref_sources[uuid])
+                    + '; enable the group or fix the reference')
+            continue
+        member_uuids = _csv_values(g.get('members'))
+        buildable = [u for u in member_uuids
+                     if u in node_ctx['node_outbounds']]
+        if not buildable:
+            if referenced:
+                if not member_uuids:
+                    reason = 'has no members'
+                elif any(u not in node_ctx['nodes_by_uuid']
+                         for u in member_uuids):
+                    missing = [u for u in member_uuids
+                               if u not in node_ctx['nodes_by_uuid']]
+                    reason = ('member node(s) not found: '
+                              + ', '.join(missing))
+                else:
+                    reason = ('members are all disabled or '
+                              'unbuildable: ' + ', '.join(member_uuids))
+                raise ValueError(
+                    f'{label} {reason} but is referenced by '
+                    + ', '.join(ref_sources[uuid]))
+            continue  # unreferenced draft: not generated, no error
+        dangling = [u for u in member_uuids
+                    if u not in node_ctx['nodes_by_uuid']]
+        if dangling:
+            raise ValueError(
+                f'{label}: member node(s) not found: '
+                + ', '.join(dangling))
+        ambiguous = [u for u in buildable
+                     if node_ctx['node_uuid_counts'].get(u, 0) > 1]
+        if ambiguous:
+            raise ValueError(
+                f'{label}: member node uuid(s) ambiguous (duplicate '
+                'node uuid): ' + ', '.join(ambiguous))
+        strategy = g.get('strategy') or 'roundRobin'
+        if strategy not in BALANCER_STRATEGIES:
+            raise ValueError(
+                f'{label}: unsupported strategy "{strategy}" '
+                '(supported: ' + ', '.join(BALANCER_STRATEGIES)
+                + '; leastLoad is not offered)')
+        probe_interval = g.get('probe_interval') or '5m'
+        if probe_interval not in PROBE_INTERVALS:
+            raise ValueError(
+                f'{label}: unsupported probe_interval '
+                f'"{probe_interval}" (supported: '
+                + ', '.join(PROBE_INTERVALS) + ')')
+        fallback = g.get('fallback')
+        fallback = fallback.strip() if isinstance(fallback, str) else ''
+        fallback_tag = _resolve_group_fallback(
+            label, uuid, member_uuids, fallback, node_ctx)
+        generated.append({
+            'uuid': uuid,
+            'name': name or uuid,
+            'label': label,
+            'member_uuids': buildable,
+            'strategy': strategy,
+            'probe_interval': probe_interval,
+            'fallback_tag': fallback_tag,
+            'selector_prefix': f'{INTERNAL_GROUP_PREFIX}{uuid}_',
+            'balancer_tag': f'{INTERNAL_BALANCER_PREFIX}{uuid}',
+            'copy_tags': [],
+        })
+
+    if not generated:
+        return generated, []
+
+    # Reserved internal prefixes: a user node tag under __grp_ /
+    # __balancer_ could be adopted by a balancer selector or shadow
+    # a balancer tag. Only enforced when a group is generated, so
+    # pre-group configs keep generating byte-identical output.
+    for node_uuid, tag in node_ctx['node_tags'].items():
+        if tag.startswith(INTERNAL_TAG_PREFIXES):
+            raise ValueError(
+                f'node {node_uuid} tag "{tag}" uses a reserved '
+                'internal prefix (__grp_ / __balancer_) needed for '
+                'node group isolation; rename the node')
+
+    copies = []
+    for grp in generated:
+        for member in grp['member_uuids']:
+            ob = copy.deepcopy(node_ctx['node_outbounds'][member])
+            ob['tag'] = f'{grp["selector_prefix"]}{member}'
+            grp['copy_tags'].append(ob['tag'])
+            copies.append(ob)
+
+    existing_tags = [ob.get('tag') for ob in node_ctx['outbounds']]
+    internal_tags = [t for grp in generated for t in grp['copy_tags']]
+    internal_tags += [grp['balancer_tag'] for grp in generated]
+    collisions = sorted(
+        {t for t in internal_tags if internal_tags.count(t) > 1}
+        | (set(internal_tags) & set(existing_tags)))
+    if collisions:
+        raise ValueError(
+            'internal node group tag(s) collide with existing '
+            'outbound tag(s): ' + ', '.join(collisions))
+
+    # Selector isolation: each group's prefix must match exactly its
+    # own copies among all outbounds -- nothing else may leak into
+    # the balancer (e.g. via a crafted uuid or user tag).
+    all_tags = existing_tags + [ob['tag'] for ob in copies]
+    for grp in generated:
+        matched = {t for t in all_tags
+                   if isinstance(t, str)
+                   and t.startswith(grp['selector_prefix'])}
+        if matched != set(grp['copy_tags']):
+            raise ValueError(
+                f'{grp["label"]}: selector {grp["selector_prefix"]} '
+                'would also match outbound(s) outside the group: '
+                + ', '.join(sorted(matched - set(grp['copy_tags']))))
+    return generated, copies
+
+
+def _build_context(model):
+    """Shared generation context: outbounds (originals + group
+    copies), balancers, observatory, and the routing targets for
+    the default outbound and the system paths. Computed once in
+    build_config so routing/DNS/outbounds cannot disagree."""
+    general = model.get('general') or {}
+    default_kind, default_value = _parse_default_outbound(general)
+    node_ctx = _build_node_context(model)
+    generated, copies = _resolve_groups(
+        model, node_ctx, default_kind, default_value)
+    if default_kind == 'group' and default_value not in {
+            grp['uuid'] for grp in generated}:
+        # _resolve_groups already hard-fails referenced groups that
+        # cannot be generated; this is a defensive invariant.
+        raise ValueError(
+            f'node group {default_value} referenced by '
+            'general.default_outbound was not generated')
+    balancers = [{
+        'tag': grp['balancer_tag'],
+        'selector': [grp['selector_prefix']],
+        'strategy': {'type': grp['strategy']},
+        'fallbackTag': grp['fallback_tag'],
+    } for grp in generated]
+    observatory = None
+    if generated:
+        probe_key = general.get('observatory_probe_url') or 'gstatic'
+        if probe_key not in OBSERVATORY_PROBE_URLS:
+            raise ValueError(
+                f'unknown observatory_probe_url "{probe_key}" '
+                '(supported: '
+                + ', '.join(OBSERVATORY_PROBE_URLS) + ')')
+        shortest = min(generated,
+                       key=lambda grp: PROBE_INTERVALS[
+                           grp['probe_interval']])
+        observatory = {
+            'subjectSelector': [grp['selector_prefix']
+                                for grp in generated],
+            'probeUrl': OBSERVATORY_PROBE_URLS[probe_key],
+            'probeInterval': shortest['probe_interval'],
+            'enableConcurrency': True,
+        }
+    if default_kind == 'group':
+        default_target = ('balancerTag',
+                          INTERNAL_BALANCER_PREFIX + default_value)
+        # System paths follow the default group; otherwise they stay
+        # on proxy-default even when the default is direct/block.
+        system_target = default_target
+        empty_rule_target = default_target
+    else:
+        default_target = ('outboundTag', default_value)
+        system_target = ('outboundTag', 'proxy-default')
+        # Empty rule outbound_tag historically means the active node;
+        # default direct/block must not change existing empty rules.
+        empty_rule_target = ('outboundTag', 'proxy-default')
+    return {
+        'node_ctx': node_ctx,
+        'generated_groups': generated,
+        'outbounds': node_ctx['outbounds'] + copies,
+        'balancers': balancers,
+        'observatory': observatory,
+        'default_kind': default_kind,
+        'default_value': default_value,
+        'default_target': default_target,
+        'system_target': system_target,
+        'empty_rule_target': empty_rule_target,
+    }
+
+
+def build_outbounds(model):
+    return _build_context(model)['outbounds']
 
 
 # Explicit xray domain match prefixes. A bare value gets `domain:` (P0-4):
@@ -389,7 +786,12 @@ def rule_domain_sets(model):
     not inbound/protocol/ip/source/port is a domain rule) and its
     normalize_domain, so DNS and routing see identical domain sets.
     block rules carry no DNS relevance (traffic is dropped anyway).
-    Returns (sorted direct domains, sorted proxy domains)."""
+    An empty outbound_tag is the active node (proxy), except when
+    general.default_outbound is a group, where it follows that group
+    (still proxy) -- same as routing; default direct/block does not
+    reclassify pre-existing empty rules. A group:<uuid> outbound
+    counts as proxy: its domains resolve via the remote servers like
+    any node-routed domain. Returns (sorted direct, sorted proxy)."""
     direct, proxy = set(), set()
     for _uuid, r in iter_items((model.get('rules') or {}).get('rule')):
         if r.get('enabled') != '1':
@@ -401,12 +803,17 @@ def rule_domain_sets(model):
                   (r.get('values') or '').split(',') if v.strip()]
         if not values:
             continue
-        out = r.get('outbound_tag') or 'proxy-default'
-        if out == 'direct':
+        out = r.get('outbound_tag') or ''
+        if out == '':
+            # Active node, or the default group when default is a
+            # group: either way node-routed (proxy), never direct or
+            # block just because default_outbound says so.
+            proxy.update(values)
+        elif out == 'direct':
             direct.update(values)
         elif out == 'block':
             continue
-        else:  # proxy-default or a specific node tag: still via a node
+        else:  # proxy-default, group:<uuid>, or a node tag: via a node
             proxy.update(values)
     return sorted(direct), sorted(proxy)
 
@@ -519,7 +926,36 @@ def build_dns(model, general):
     }
 
 
-def build_routing(model):
+def _apply_target(entry, target):
+    """target is ('outboundTag', tag) | ('balancerTag', tag); a rule
+    carries exactly one of the two, never both."""
+    entry[target[0]] = target[1]
+    return entry
+
+
+def _rule_target(value, ctx):
+    """User rule outbound_tag -> routing target. group:<uuid> goes
+    to the group's balancer; empty is the active node, except when
+    general.default_outbound is a group, where empty follows that
+    default group's balancer (default direct/block keeps the legacy
+    active-node meaning); explicit proxy-default pins the active
+    node; everything else is a literal outbound tag (legacy values
+    included; dangling ones hard-fail in build_config)."""
+    ref = _group_ref(value or '')
+    if ref is not None:
+        return ('balancerTag', INTERNAL_BALANCER_PREFIX + ref)
+    if not value:
+        return ctx['empty_rule_target']
+    return ('outboundTag', value)
+
+
+def build_routing(model, ctx=None):
+    if ctx is None:
+        ctx = _build_context(model)
+    # mosdns-in / remote-:53 / dns-query system paths: the default
+    # group's balancer when default_outbound is a group, otherwise
+    # proxy-default (even when the default is direct/block).
+    system_target = ctx['system_target']
     rules = []
     # api service entry must be first (P0-6)
     rules.append({
@@ -528,15 +964,15 @@ def build_routing(model):
         'outboundTag': 'api',
     })
     # mosdns-in queries must egress via the proxy outbound (the active
-    # node), NOT direct: mosdns points its remote upstream at mosdns-in
-    # precisely so proxied-domain DNS resolves from the node's network.
+    # node, or the default group's balancer), NOT direct: mosdns
+    # points its remote upstream at mosdns-in precisely so
+    # proxied-domain DNS resolves from the node's network.
     # This rule must stay before the port-53-direct rule below (which
     # protects xray's own resolver dialing, not mosdns-in traffic).
-    rules.append({
+    rules.append(_apply_target({
         'type': 'field',
         'inboundTag': ['mosdns-in'],
-        'outboundTag': 'proxy-default',
-    })
+    }, system_target))
     general = model.get('general') or {}
     (_le, _re, remote_domains,
      local_doh_hosts, local_ips, remote_53_ips) = dns_split_entries(general, model)
@@ -546,11 +982,10 @@ def build_routing(model):
     # that is also a node IP must stay direct (node safety first).
     remote_proxy_ips = sorted(set(remote_53_ips) - set(node_ips))
     if remote_proxy_ips:
-        rules.append({
+        rules.append(_apply_target({
             'type': 'field',
             'ip': remote_proxy_ips,
-            'outboundTag': 'proxy-default',
-        })
+        }, system_target))
     # System rules, always before user rules (P0-5):
     # - port 53 -> direct: xray's own DNS dialing goes through the routing
     #   engine too; without this, a catch-all -> proxy rule would drag DNS
@@ -607,11 +1042,10 @@ def build_routing(model):
     # is no remote DNS to route, and fallback DoH should follow the
     # catch-all like any other traffic.
     if remote_domains:
-        rules.append({
+        rules.append(_apply_target({
             'type': 'field',
             'inboundTag': [DNS_QUERY_TAG],
-            'outboundTag': 'proxy-default',
-        })
+        }, system_target))
     user_rules = [
         (uuid, r) for uuid, r in
         iter_items((model.get('rules') or {}).get('rule'))
@@ -621,10 +1055,9 @@ def build_routing(model):
     user_rules.sort(key=lambda kv: rule_order(kv[1]))
     for _uuid, r in user_rules:
         rtype = (r.get('type') or 'domain')
-        entry = {
-            'type': 'field',
-            'outboundTag': r.get('outbound_tag') or 'proxy-default',
-        }
+        entry = _apply_target(
+            {'type': 'field'},
+            _rule_target(r.get('outbound_tag') or '', ctx))
         # One UI rule carries exactly ONE condition field. Within a
         # single xray rule object, multiple conditions are ANDed, so
         # writing different types into one field would not match as
@@ -664,45 +1097,64 @@ def build_routing(model):
                 continue
             entry['domain'] = [normalize_domain(v) for v in values]
         rules.append(entry)
-    # Catch-all: no rule matched. The outbound is an explicit setting
+    # Catch-all: no rule matched. The target is an explicit setting
     # (general.default_outbound), not a hardcoded proxy: the user must be
     # able to see and choose whether unmatched traffic goes to the
-    # active node, direct, or block. Unknown/empty values fall back to
-    # the previous behavior (proxy-default).
-    default_out = ((model.get('general') or {}).get('default_outbound') or 'proxy-default')
-    if default_out not in ('proxy-default', 'direct', 'block'):
-        default_out = 'proxy-default'
-    rules.append({
+    # active node, direct, block, or a node group's balancer.
+    # Unknown/empty values fall back to the previous behavior
+    # (proxy-default); see _parse_default_outbound.
+    rules.append(_apply_target({
         'type': 'field',
         'network': 'tcp,udp',
-        'outboundTag': default_out,
-    })
-    return {
+    }, ctx['default_target']))
+    routing = {
         'domainStrategy': (model.get('general') or {}).get('domain_strategy') or 'IPIfNonMatch',
         'rules': rules,
     }
+    # balancers only when at least one group is generated, so
+    # group-less configs keep their exact previous shape.
+    if ctx['balancers']:
+        routing['balancers'] = ctx['balancers']
+    return routing
 
 
 def build_config(model):
     general = model.get('general') or {}
-    outbounds = build_outbounds(model)
-    routing = build_routing(model)
-    # Fail closed with a readable error on dangling rule outbounds: a
+    ctx = _build_context(model)
+    outbounds = ctx['outbounds']
+    routing = build_routing(model, ctx)
+    # Fail closed with a readable error on dangling rule targets: a
     # rule whose outbound_tag names a deleted/disabled node (or a legacy
     # value like 'dns-out') otherwise only surfaces as an opaque xray
     # -test failure. 'api' is the stats service tag, not an outbound.
     # The controller now prevents new dangling references (delete/rename
     # fix-up); this catches pre-existing ones and disabled nodes.
+    # balancerTag gets the same treatment (referenced groups are
+    # already validated in _resolve_groups; this is the backstop).
     known = {ob.get('tag') for ob in outbounds} | {'api'}
-    dangling = sorted({r.get('outboundTag') for r in routing['rules']}
-                      - known)
+    dangling = sorted(
+        {r['outboundTag'] for r in routing['rules']
+         if r.get('outboundTag')} - known, key=str)
+    known_balancers = {b['tag'] for b in routing.get('balancers', [])}
+    dangling_balancers = sorted(
+        {r['balancerTag'] for r in routing['rules']
+         if r.get('balancerTag')} - known_balancers, key=str)
+    errors = []
     if dangling:
-        raise ValueError(
+        errors.append(
             'routing rule outbound(s) not found: '
-            + ', '.join(dangling)
+            + ', '.join(str(t) for t in dangling)
             + ' (node deleted or disabled? fix the rule outbound '
               'or re-enable the node)')
-    return {
+    if dangling_balancers:
+        errors.append(
+            'routing rule balancer(s) not found: '
+            + ', '.join(str(t) for t in dangling_balancers)
+            + ' (node group deleted or disabled? fix the rule '
+              'outbound or re-enable the group)')
+    if errors:
+        raise ValueError('; '.join(errors))
+    cfg = {
         'log': {'loglevel': general.get('log_level') or 'warning'},
         'dns': build_dns(model, general),
         # stats/api/policy (P0-6): prerequisite for traffic stats, the
@@ -733,6 +1185,11 @@ def build_config(model):
         'outbounds': outbounds,
         'routing': routing,
     }
+    # observatory only when at least one group is generated, so
+    # group-less configs keep their exact previous shape.
+    if ctx['observatory'] is not None:
+        cfg['observatory'] = ctx['observatory']
+    return cfg
 
 
 def persist_validation_error(text):
