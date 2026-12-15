@@ -7,9 +7,40 @@ PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
 {% set _m = OPNsense.cfst|default({}) %}
 {% set _g = _m.general|default({}) %}
 {% set _s = _m.schedule|default({}) %}
+{# schedule.entries.entry: ArrayField renders as a list of item
+   dicts, but tolerate single-dict / {uuid: {...}} shapes like the
+   groups normalization in config.json. #}
+{% set _raw_entries = _s.get('entries', {}).get('entry', []) if _s.get is defined else [] %}
+{% set _ns = namespace(items=[]) %}
+{% if _raw_entries is mapping %}
+  {% if 'run_time' in _raw_entries %}
+    {% set _ns.items = [_raw_entries] %}
+  {% else %}
+    {% for _v in _raw_entries.values() %}{% set _ns.items = _ns.items + [_v] %}{% endfor %}
+  {% endif %}
+{% elif _raw_entries is iterable and _raw_entries is not string %}
+  {% for _it in _raw_entries %}
+    {% if _it is mapping and 'run_time' not in _it and (_it|length) == 1 %}
+      {% set _ns.items = _ns.items + [_it.values()|first] %}
+    {% else %}
+      {% set _ns.items = _ns.items + [_it] %}
+    {% endif %}
+  {% endfor %}
+{% endif %}
 {% if _g.enabled|default('0') == '1' and _s.sched_enabled|default('0') == '1' %}
+{% if _ns.items %}
+{% for _e in _ns.items %}
+{% set _t = (_e.run_time|default('')|string).strip() %}
+{% if _e.enabled|default('1') == '1' and ':' in _t %}{{ _t.split(':')[1].strip() }} {{ _t.split(':')[0].strip() }} * * * root /usr/local/bin/python3 /usr/local/opnsense/scripts/OPNsense/Cfst/run_cfst.py --scheduled --trigger cron
+{% endif %}
+{% endfor %}
+{% elif _s.run_time_1 is defined or _s.run_time_2 is defined %}
+{# Pre-1.5.0 config rendered before the model migration ran:
+   keep the legacy fixed pair working until migration converts
+   them to entries (after that the legacy keys are gone). #}
 {% for _t in [_s.run_time_1|default('04:00'), _s.run_time_2|default('20:15')] %}
 {% if _t and ':' in _t %}{{ _t.split(':')[1].strip() }} {{ _t.split(':')[0].strip() }} * * * root /usr/local/bin/python3 /usr/local/opnsense/scripts/OPNsense/Cfst/run_cfst.py --scheduled --trigger cron
 {% endif %}
 {% endfor %}
+{% endif %}
 {% endif %}

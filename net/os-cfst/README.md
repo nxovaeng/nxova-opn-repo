@@ -6,8 +6,8 @@ OPNsense 插件，跑在盒子上。无守护进程、无 rc.d 服务：定时�
 
 ## 它做什么
 
-一轮 = 候选池构建 → 低并发 TCPing → 固定文件测速（单流 +
-可选多流）→ 防抖决策 → 需要时更新 Cloudflare DNS：
+一轮 = 候选池构建 → 低并发 TCPing → 固定文件测速（单流）
+→ 防抖决策 → 需要时更新 Cloudflare DNS：
 
 1. **候选池**（`resolve_candidates.py`）：优选 CNAME 解析 +
    VPS789 云端 24h 优选 API（按运营商定向）+ cfpool 自部署 IP 池
@@ -17,9 +17,7 @@ OPNsense 插件，跑在盒子上。无守护进程、无 rc.d 服务：定时�
 2. **TCPing**（`tcping.py`）：纯 Python asyncio，默认 6 协程，
    443 端口握手 RTT + 丢包率，延迟/丢包阈值过滤。
 3. **测速**（`speed_probe.py`）：curl `--resolve` 直连候选 IP，
-   下源站 50MB 文件计时，`--max-time` 截断折算；`speed_streams`
-   &gt; 1 时对最优 IP 和当前 IP 再做并行多流测速，历史里同时记
-   单流/多流速度。**不再只取延迟最低的前 N 个**：延迟最低的 IP
+   下源站 50MB 文件计时，`--max-time` 截断折算。**不再只取延迟最低的前 N 个**：延迟最低的 IP
    大家都挑，晚上高峰带宽被挤低。筛后有效候选 &lt;=20 个全部测速，
    &gt;20 个按延迟分档抽样 20 个（&lt;100ms 抽 10 个、100~160ms 抽 6 个、
    160~300ms 抽 4 个，某档不够缺额向下一档顺延，三档仍不足从剩余按
@@ -33,8 +31,7 @@ OPNsense 插件，跑在盒子上。无守护进程、无 rc.d 服务：定时�
    按延时与速度加权分（0.6 速度 + 0.4 延时，饱和归一）取前 2 个
    写两条 A 记录（只 1 个达标写 1 个，无达标回落最快 1 个；记录名
    专管，更新时对账集合增/改/删多余），延迟优势不足 20% 不换、1 小时冷却、当前 IP 跌破速
-   度底线时绕过冷却强行切走、多流否决（单流最优但多流不如当前 IP
-   时不换）；无人达标时仍取最快。
+   度底线时绕过冷却强行切走；无人达标时仍取最快。
 
 ## 商用网段排除（重点）
 
@@ -56,7 +53,7 @@ OPNsense 插件，跑在盒子上。无守护进程、无 rc.d 服务：定时�
 ## 多分组（模型 1.1.0）
 
 单目标不够用时配多个分组：每组一个地区（东京/新加坡/美西
-等），各组有自己的测速文件 URL、多个灰云 A 记录名、运营商
+等），各组有自己的测速文件 URL（可留空继承通用默认）、多个灰云 A 记录名、运营商
 线路。**候选池与延迟轮全组共享**（池子只建一次，永远取全网
 并集；延迟轮只跑一次，沿用按 IP 缓存）；每组测速前按组 isp
 过滤合格 IP（组 isp 为 all 则全过；否则只留无 tag、tag 含
@@ -66,10 +63,10 @@ AllAvg/CT/CU/CM，CNAME 与 cfpool、离线种子的 IP 无 tag，全组
 整轮。
 
 - 每组独立测速与决策：check_test_url（该组 URL）→ 取延迟最低
-  前 N 个（过滤后）+ 该组当前 IP 强制加入 → 单流/多流测速 →
+  前 N 个（过滤后）+ 该组当前 IP 强制加入 → 单流测速 →
   `decide`。决策只跑一次，更新步骤对该组的每个记录名各做一次
   get_records → patch 或 create（均为 proxied=false 的灰云 A
-  记录）。防抖/冷却/劣化逃生/多流否决逻辑不动。
+  记录）。防抖/冷却/劣化逃生逻辑不动。
 - 各组状态分开：`/var/db/cfst/groups/<组名>/current.json` 与
   `previous.json`（组名只留字母数字 `_` `-`，最长 32 字符；空
   则用组序号；重名加 `-序号` 后缀）。**升级后旧的顶层
@@ -100,8 +97,8 @@ AllAvg/CT/CU/CM，CNAME 与 cfpool、离线种子的 IP 无 tag，全组
 
 - **服务 → Cfst → 优选 IP**：7 个 tab——**通用**（启用、实际更
   新 DNS、Token、域名、默认测速 URL/记录名/运营商）、**分组**
-  （grid 增删行，点行进对话框编辑；最多 16 组；顺手测/只测延迟
-  按钮只在这里）、**探测**（探测与防抖参数）、**IP源配置**（候选池
+  （grid 增删行，点行进对话框编辑；最多 16 组；顺手测按钮
+  只在这里）、**探测**（探测与防抖参数）、**IP源配置**（候选池
   来源配置）、**ip源**（按运营商筛选查看池）、**定时**、**历史记录**（每轮
   每组一行）。每个 base_form tab 有自己的保存按钮；分组 grid 的
   增删改直接走 item 接口（OPNsense 标准 UIBootgrid + base_dialog，
@@ -112,9 +109,9 @@ AllAvg/CT/CU/CM，CNAME 与 cfpool、离线种子的 IP 无 tag，全组
   的是 config.json，不点应用，保存的设置不生效。**应用只有一个**，
   放在页面右上角（全局生效，不用每个 tab 各放一个）。
   **顺手测一轮**在后台跑一轮（分组越多越久），页面轮询历史 +
-  状态等结果出来；**只测延迟**跑延迟轮。点完可以离开页面，结果
+  状态等结果出来。点完可以离开页面，结果
   会写进历史。每轮日志单独存
-  `/var/db/cfst/logs/<YYYYMMDD-HHMMSS>-<full|latency>-<manual|cron>.log`
+  `/var/db/cfst/logs/<YYYYMMDD-HHMMSS>-full-<manual|cron>.log`（旧延迟轮 log 仍可打开）
   （手动与定时同等落盘），手动跑轮时页面每 15 秒取最新 log 尾
   80 行实时显示；历史行点「日志」看当轮全文。只保留最近 10 轮
   log 与 history（旧 `run.log` / `cfst-cron.log` 不再写入）。
@@ -129,7 +126,7 @@ AllAvg/CT/CU/CM，CNAME 与 cfpool、离线种子的 IP 无 tag，全组
   额外排除），经常改的都放一起，不用跨 tab 翻。
 - **历史记录**：每轮每组一行，存在 `/var/db/cfst/history.jsonl`
  （ts、run_id、group、isp、candidates_tested、colo_filter/colo_kept/colo_dist、
-  best_ip、best_latency、best_colo、previous_ip、单流/多流速度、changed、error、
+  best_ip、best_latency、best_colo、previous_ip、速度、changed、error、
   pick_rule），按 run_id 只保留最近 10 轮（无 run_id 的旧行算一个 legacy 轮次）。状态在 `/var/db/cfst/groups/<组名>/current.json` /
   `previous.json`（未分组的 legacy 组是 `groups/default/`），延迟缓存在 `latency_cache.json`（按 IP 存，
   60 分钟内只测新增/过期 IP，见下）。
@@ -152,9 +149,9 @@ AllAvg/CT/CU/CM，CNAME 与 cfpool、离线种子的 IP 无 tag，全组
   域名钉到候选 IP，SNI/Host 为追踪域名）请求 `/cdn-cgi/trace`，
   读 `colo=` 判断该 IP 当前边缘地区——不走追踪域名正常 DNS 解析。
   白名单留空不筛选；设置后只留白名单内 colo 进测速，1034/非 200/
-  超时/无 colo 剔除并计数，筛后为空当轮中止不更新 DNS
-  （fail-closed）。追踪 URL 留空从测速 URL 域名派生；只测延迟模式
-  同样跑该阶段展示分布。成功结果按追踪域名缓存（TTL 同延迟缓存）。
+  超时/无 colo 剔除并计数，筛后为空只跳过该组不更新 DNS
+  （fail-closed）。追踪 URL 留空从测速 URL 域名派生；完整轮 log
+  展示分布。成功结果按追踪域名缓存（TTL 同延迟缓存）。
 - **优选 CNAME（preferred_cnames）**：逗号分隔，默认值即自带
   的 `cnames.txt` 内容（6 个域名）。改了这里就不再读那个文件；
   老的 config.json 里没这个键时仍读文件回退一次，应用后即走配
@@ -197,8 +194,10 @@ AllAvg/CT/CU/CM，CNAME 与 cfpool、离线种子的 IP 无 tag，全组
   注明这是“第三方包提供的 crontab 文件”目录；与 OPNsense 自
   己的 `/etc/cron.d/at` 不冲突）。
 
-模型里两个运行时间（默认 04:00 低峰 + 20:15 晚高峰）各生成一
-行 cron；主开关或定时开关关掉时文件只剩注释头，不产生任务。
+定时时间是可增删的列表（模型 1.5.0 起，每条一个 HH:MM + 独立
+启用开关，定时 tab grid 管理；1.4.0 的两个固定时间 04:00/20:15
+由迁移 M1_5_0 转成两条启用条目），每条启用的时间生成一行 cron；
+主开关或定时总开关关掉时文件只剩注释头，不产生任务。
 卸载时 `+POST_DEINSTALL.post` 会删掉该 cron 文件与 config.json，
 不留残余定时任务。
 
@@ -221,7 +220,7 @@ already_running，不起新进程。
 再加每组 5 个 50MB 下载），而 configd 在约 120 秒就断开动作
 （`error in configd communication`），脚本虽然会脱离 configd
 继续跑完、历史照常落盘，UI 上却先看到报错。所以 configd 的
-[run]/[run-latency] 不再同步跑 `run_cfst.py`，而是调
+[run] 不再同步跑 `run_cfst.py`，而是调
 `run_async.py`：探锁 → 脱离会话起子进程（runner 自写
 `/var/db/cfst/logs/<run_id>.log`）→ 立刻回 `{"result": "started"}`；
 页面每 15 秒轮询一次历史 API **与 `cfst status`（run.lock 探
@@ -274,10 +273,10 @@ latency_max/loss_max 再过滤一次）。旧格式（results 是 list）
 - `check.py`、`web_ui.py` 没有移植：前者是部署自检，后者是独
   立 Web 控制台，插件 UI 覆盖了对应功能。
 - 改动点：`resolve_candidates.py` 抽出 `build_candidates()` 库
-  函数；`speed_probe.py` 加 `probe_multi()`；`cf_update.py` 抽
-  出 `decide()` 库函数（配置改由 `set_config()` 注入，不读
-  config.env；加 `audit=False` 让调用方写唯一一条历史记录；
-  加多流否决）；`tcping.py` 只加移植注释。
+  函数；`cf_update.py` 抽出 `decide()` 库函数（配置改由
+  `set_config()` 注入，不读 config.env；加 `audit=False` 让
+  调用方写唯一一条历史记录）；`tcping.py` 只加移植注释。
+  （多流测速与只测延迟模式已于模型 1.5.0 删除。）
 - 未在真机上跑过完整轮次：沙箱里跑通过延迟轮（199 候选、
   199 合格）与锁冲突、历史读写；完整轮次（下载测速 + DNS 更
   新）须上盒实测。

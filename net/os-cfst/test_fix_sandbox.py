@@ -34,7 +34,7 @@ with open(STUB, "w") as f:
             "open(%r, 'w').write('stub ran ' + ' '.join(sys.argv[1:]))\n"
             "time.sleep(2)\n" % os.path.join(TMP, "stub.out"))
 run_async.BASE = TMP
-sys.argv = ["run_async.py", "--mode", "latency"]
+sys.argv = ["run_async.py"]
 t0 = time.time()
 rc = run_async.main()
 dt = time.time() - t0
@@ -42,13 +42,13 @@ print(f"1a starter rc={rc} dt={dt:.2f}s (must be <1s, rc 0)")
 assert rc == 0 and dt < 1.0, "starter must return immediately"
 time.sleep(3)
 print("1b stub marker:", open(os.path.join(TMP, "stub.out")).read())
-assert "stub ran --mode latency --trigger manual" in open(os.path.join(TMP, "stub.out")).read()
+assert "stub ran --trigger manual" in open(os.path.join(TMP, "stub.out")).read()
 print("1c no shared run.log:", not os.path.exists(os.path.join(TMP, "run.log")))
 
 # ---------- 2. run_async.py: already_running when lock held ----------
 lock_fd = os.open(run_async.LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-sys.argv = ["run_async.py", "--mode", "full"]
+sys.argv = ["run_async.py"]
 import io, contextlib
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):

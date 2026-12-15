@@ -31,9 +31,9 @@
     </field>
     <field>
         <id>cfst.general.test_url</id>
-        <label>默认测速文件 URL（无分组时用）</label>
+        <label>默认测速文件 URL</label>
         <type>text</type>
-        <help>未配置分组时的测速文件 URL，如 https://jp-speed.example.com/speedtest/50mb.bin。文件在 VPS 上放一份，该路径要在 Cloudflare 配 Bypass Cache。配置了分组后各组用自己的 URL，这个值只作回退。</help>
+        <help>分组测速地址留空时继承这里；无分组时也用它。如 https://speed.cloudflare.com/__down?bytes=50000000。组与这里都留空的组跳过不更新 DNS。</help>
     </field>
     <field>
         <id>cfst.general.record_name</id>

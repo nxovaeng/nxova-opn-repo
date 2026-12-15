@@ -28,12 +28,18 @@ import cf_update
 import run_async
 import colo_probe
 
-# Latency rounds always run the COLO stage (distribution display);
-# stub the trace so tests never touch the network / box paths.
+# Stub the COLO trace so tests never touch the network / box paths.
 colo_probe.probe_colos = lambda ips, url, **k: {
     ip: {"ip": ip, "colo": "NRT", "code": "200", "reason": ""}
     for ip in ips}
 run_cfst.COLO_CACHE_PATH = os.path.join(TMP, "colo_cache.json")
+# Full rounds only (latency-only mode removed in 1.5.0): stub the
+# speed station pre-flight + probe so tests never touch network.
+run_cfst.check_test_url = lambda url, timeout=10: (True, "")
+run_cfst.speed_probe.probe_one = lambda ip, url, host, port, mt, ct: {
+    "time": 1.0, "size": 52428800.0, "speed": 5.0, "code": "200",
+    "err": ""}
+
 
 # ---------- helpers ----------
 class FakeResp:
@@ -159,7 +165,7 @@ try:
     })
     rows = [{"ip": "104.16.0.10", "loss": 0.0, "latency": 10.0, "speed": 10.0},
             {"ip": "104.16.0.11", "loss": 0.0, "latency": 20.0, "speed": 5.0}]
-    code, entry = cf_update.decide(rows, mode="speed", dry_run=False,
+    code, entry = cf_update.decide(rows, dry_run=False,
                                    state_dir=state1, audit=False,
                                    record_names=["a.example.com", "b.example.com"])
     print("4 decide entry:", entry["event"], "calls:", [(m, p) for m, p, _ in calls])
@@ -186,7 +192,7 @@ try:
     # 4b dry-run: no PATCH/POST at all
     calls.clear()
     state2 = os.path.join(TMP, "state2")
-    code, entry = cf_update.decide(rows, mode="speed", dry_run=True,
+    code, entry = cf_update.decide(rows, dry_run=True,
                                    state_dir=state2, audit=False,
                                    record_names=["a.example.com", "b.example.com"])
     assert entry["event"] == "dry_run_would_update", entry
@@ -203,7 +209,7 @@ try:
         "MIN_IMPROVE_RATIO": "0.20", "UPDATE_COOLDOWN_SECONDS": "3600",
         "SPEED_MIN": "2.0", "LOSS_MAX": "0.2", "NOTIFY_URL": "",
     })
-    code, entry = cf_update.decide(rows, mode="speed", dry_run=False,
+    code, entry = cf_update.decide(rows, dry_run=False,
                                    state_dir=state3, audit=False)
     assert entry["event"] == "updated", entry
     assert len([c for c in calls if c[0] == "PATCH"]) == 0
@@ -303,7 +309,7 @@ with contextlib.redirect_stdout(buf):
 assert json.loads(buf.getvalue())["running"] is False
 print("9 OK")
 
-# ---------- 10. run_round latency: history rows land in the top-level
+# ---------- 10. run_round full: history rows land in the top-level
 # history.jsonl even though decide() repoints cf_update.STATE_DIR
 # at each group dir (regression: shared append_history would have
 # written them into groups/<name>/history.jsonl) ----------
@@ -333,13 +339,13 @@ try:
                 "record_names": "a.example.com", "isp": "ct"},
                {"name": "singapore", "test_url": "https://sg/x.bin",
                 "record_names": "c.example.com", "isp": "all"}]}
-    summary = run_cfst.run_round(cfg, "latency", True)
+    summary = run_cfst.run_round(cfg, True)
 finally:
     resolve_candidates.build_candidates = _orig_build
     _tcping.run_probes = _orig_probes
 print("10 summary groups:", [(g["name"], g["event"]) for g in summary["groups"]])
 assert [g["name"] for g in summary["groups"]] == ["tokyo", "singapore"]
-assert all(g["event"] == "latency_round" for g in summary["groups"])
+assert all(g["event"] == "dry_run_would_update" for g in summary["groups"]), summary
 top_hist = [json.loads(l) for l in open(run_cfst.HISTORY_PATH) if l.strip()]
 print("10 top-level history rows:", [(r["group"], r["best_ip"]) for r in top_hist])
 assert len(top_hist) == 2
@@ -367,7 +373,7 @@ with open(os.path.join(TMP, "run_cfst.py"), "w") as f:
 with open(run_async.CONFIG_PATH, "w") as f:
     json.dump({"enabled": False}, f)
 buf = io.StringIO()
-sys.argv = ["run_async.py", "--mode", "full"]
+sys.argv = ["run_async.py"]
 with contextlib.redirect_stdout(buf):
     rc = run_async.main()
 res = json.loads(buf.getvalue())
@@ -376,7 +382,7 @@ assert res["result"] == "failed" and res["event"] == "disabled"
 assert not os.path.exists(_marker), "disabled must not spawn the runner"
 os.unlink(run_async.CONFIG_PATH)
 buf = io.StringIO()
-sys.argv = ["run_async.py", "--mode", "full"]
+sys.argv = ["run_async.py"]
 with contextlib.redirect_stdout(buf):
     rc = run_async.main()
 res = json.loads(buf.getvalue())
@@ -385,14 +391,14 @@ assert res["result"] == "failed" and res["event"] == "config_error"
 with open(run_async.CONFIG_PATH, "w") as f:
     json.dump({"enabled": True}, f)
 buf = io.StringIO()
-sys.argv = ["run_async.py", "--mode", "latency"]
+sys.argv = ["run_async.py"]
 with contextlib.redirect_stdout(buf):
     rc = run_async.main()
 res = json.loads(buf.getvalue())
 print("11 enabled:", res)
 assert res["result"] == "started"
 time.sleep(2)
-assert open(_marker).read() == "stub ran --mode latency --trigger manual"
+assert open(_marker).read() == "stub ran --trigger manual"
 print("11 OK")
 
 # ---------- 12. log_tail: newest-log tail + per-round full log ----------
@@ -551,7 +557,7 @@ cf_update.set_config({"SPEED_MIN": "2.0", "MIN_IMPROVE_RATIO": "0.20",
 rows7 = [{"ip": "9.9.9.9", "loss": 0.0, "latency": 100.0, "speed": 5.0},
          {"ip": "2.2.2.2", "loss": 0.0, "latency": 70.0, "speed": 6.0},
          {"ip": "4.4.4.4", "loss": 0.0, "latency": 90.0, "speed": 4.0}]
-code, entry = cf_update.decide(rows7, mode="speed", dry_run=True,
+code, entry = cf_update.decide(rows7, dry_run=True,
                                state_dir=gdir, audit=False)
 print("13c decide:", entry.get("event"), entry.get("best_ip"), entry.get("pick_rule"))
 assert entry["event"] == "dry_run_would_update" and entry["best_ip"] == "2.2.2.2"
@@ -559,14 +565,14 @@ assert entry["pick_rule"] == "weighted_score" and entry["best_score"] == 0.6588
 # weighted best only 5% lower latency -> below threshold, no switch
 rows8 = [{"ip": "9.9.9.9", "loss": 0.0, "latency": 100.0, "speed": 3.0},
          {"ip": "3.3.3.3", "loss": 0.0, "latency": 95.0, "speed": 6.0}]
-code, entry = cf_update.decide(rows8, mode="speed", dry_run=True,
+code, entry = cf_update.decide(rows8, dry_run=True,
                                state_dir=gdir, audit=False)
 print("13d decide:", entry.get("event"), entry.get("best_ip"))
 assert entry["event"] == "improve_below_threshold" and entry["best_ip"] == "3.3.3.3"
 # current IP collapsed below floor -> degrade escape to the qualified best
 rows9 = [{"ip": "9.9.9.9", "loss": 0.0, "latency": 100.0, "speed": 1.0},
          {"ip": "2.2.2.2", "loss": 0.0, "latency": 70.0, "speed": 5.0}]
-code, entry = cf_update.decide(rows9, mode="speed", dry_run=True,
+code, entry = cf_update.decide(rows9, dry_run=True,
                                state_dir=gdir, audit=False)
 print("13e decide:", entry.get("event"), entry.get("best_ip"))
 assert entry["event"] == "dry_run_would_update" and entry["best_ip"] == "2.2.2.2"
@@ -626,7 +632,7 @@ for isp, want in (("all", ["1.1.1.1", "2.2.2.2", "3.3.3.3", "4.4.4.4"]),
 # unqualified (latency null) sorts last within its filter
 assert [r["ip"] for r in json.loads(buf.getvalue())["ips"]][-1] == "4.4.4.4"
 
-# run_round (latency mode, section-10 fakes) writes pool.json
+# run_round (section-10 fakes) writes pool.json
 run_cfst.POOL_PATH = os.path.join(TMP, "pool.json")
 if os.path.exists(run_cfst.POOL_PATH):
     os.remove(run_cfst.POOL_PATH)
@@ -640,7 +646,7 @@ try:
     cfg = {"preferred_cnames": "",
            "groups": [{"name": "tokyo", "test_url": "https://jp/x.bin",
                        "record_names": "a.example.com", "isp": "ct"}]}
-    summary = run_cfst.run_round(cfg, "latency", True)
+    summary = run_cfst.run_round(cfg, True)
 finally:
     resolve_candidates.build_candidates = _orig_build
     _tcping.run_probes = _orig_probes
@@ -648,7 +654,7 @@ pj = json.load(open(run_cfst.POOL_PATH))
 print("14 pool.json:", [(r["ip"], r["latency"], r["isp"], r["source"]) for r in pj["ips"]])
 assert pj["total"] == 2
 assert pj["ips"][0] == {"ip": "104.16.0.10", "latency": 10, "loss": 0.0,
-                        "isp": ["all"], "source": "cfpool", "colo": "NRT"}
+                        "isp": ["all"], "source": "cfpool", "colo": ""}
 assert pj["ips"][1]["ip"] == "104.16.0.11" and pj["ips"][1]["latency"] == 20.0
 print("14 OK")
 
@@ -711,7 +717,7 @@ try:
                "vps789_api_url": "https://custom.example.com/api",
                "groups": [{"name": "tokyo", "test_url": "https://jp/x.bin",
                            "record_names": "a.example.com", "isp": "ct"}]}
-        run_cfst.run_round(cfg, "latency", True)
+        run_cfst.run_round(cfg, True)
         assert _seen.get("use_vps789") is flag, (_seen, flag)
         assert _seen.get("vps789_urls") == ["https://custom.example.com/api"], _seen
 finally:
@@ -745,7 +751,7 @@ _cfg16 = {"preferred_cnames": "",
           "groups": [{"name": "tokyo", "test_url": "https://jp/x.bin",
                       "record_names": "a.example.com", "isp": "ct"}]}
 try:
-    run_cfst.run_round(_cfg16, "latency", True)
+    run_cfst.run_round(_cfg16, True)
     cache16 = json.load(open(run_cfst.CACHE_PATH))
     print("16 after round 1 dead:", cache16.get("dead"))
     assert set(cache16.get("dead", {})) == {"104.16.0.12"}, cache16.get("dead")
@@ -755,7 +761,7 @@ try:
     _probed16.clear()
     buf16 = io.StringIO()
     with contextlib.redirect_stdout(buf16):
-        run_cfst.run_round(_cfg16, "latency", True)
+        run_cfst.run_round(_cfg16, True)
     print("16 round 2 probed:", _probed16,
           "skip logged:", "跳过冷却期内死 IP" in buf16.getvalue())
     assert _probed16 == [], "in-cooldown dead IP must not be probed"
@@ -768,7 +774,7 @@ try:
     with open(run_cfst.CACHE_PATH, "w") as f:
         json.dump(cache16b, f)
     _probed16.clear()
-    run_cfst.run_round(_cfg16, "latency", True)
+    run_cfst.run_round(_cfg16, True)
     print("16 round 3 probed:", _probed16)
     assert _probed16 == [["104.16.0.12"]], "expired dead IP must re-enter to_probe"
     cache16c = json.load(open(run_cfst.CACHE_PATH))
@@ -932,7 +938,7 @@ try:
                "third_party_urls": "https://a.example.com/x.txt\nhttps://b.example.com/y.txt",
                "groups": [{"name": "tokyo", "test_url": "https://jp/x.bin",
                            "record_names": "a.example.com", "isp": "ct"}]}
-        run_cfst.run_round(cfg, "latency", True)
+        run_cfst.run_round(cfg, True)
         assert _seen17.get("use_third_party") is flag, (_seen17, flag)
         assert _seen17.get("third_party_urls") == [
             "https://a.example.com/x.txt", "https://b.example.com/y.txt"], _seen17
@@ -953,11 +959,11 @@ try:
     cfg = {"preferred_cnames": "",
            "groups": [{"name": "tokyo", "test_url": "https://jp/x.bin",
                        "record_names": "a.example.com", "isp": "ct"}]}
-    s1 = run_cfst.run_round(cfg, "latency", True,
-                            run_id="20261215-030000-latency-manual",
+    s1 = run_cfst.run_round(cfg, True,
+                            run_id="20261215-030000-full-manual",
                             trigger="manual")
-    s2 = run_cfst.run_round(cfg, "latency", True,
-                            run_id="20261215-040000-latency-cron",
+    s2 = run_cfst.run_round(cfg, True,
+                            run_id="20261215-040000-full-cron",
                             trigger="cron")
 finally:
     resolve_candidates.build_candidates = _orig_build
@@ -965,8 +971,10 @@ finally:
 assert s1["trigger"] == "manual" and s2["trigger"] == "cron"
 hist18 = [json.loads(l) for l in open(run_cfst.HISTORY_PATH) if l.strip()]
 assert [r["trigger"] for r in hist18] == ["manual", "cron"], hist18
-assert all(r["event"] == "latency_round" for r in hist18), \
+assert all(r["event"] == "dry_run_would_update" for r in hist18), \
     "detailed event kept in data"
+assert all("speed_multi" not in r for r in hist18), \
+    "multi-stream field no longer written"
 # legacy rows: no trigger field -> history.py derives from run_id
 import history as _history
 legacy = os.path.join(TMP, "history18-legacy.jsonl")
@@ -1022,7 +1030,7 @@ code, entry = cf_update.decide(
      {"ip": "2.2.2.2", "loss": 0.0, "latency": 70.0, "speed": 6.0},
      {"ip": "4.4.4.4", "loss": 0.0, "latency": 90.0, "speed": 4.0},
      {"ip": "5.5.5.5", "loss": 0.0, "latency": 95.0, "speed": 3.0}],
-    mode="speed", dry_run=True, state_dir=gdir19, audit=False)
+    dry_run=True, state_dir=gdir19, audit=False)
 assert entry["event"] == "dry_run_would_update", entry
 assert entry["written_ips"] == ["2.2.2.2", "4.4.4.4"], entry
 assert entry["second_ip"] == "4.4.4.4"
@@ -1033,7 +1041,7 @@ cf_update.save_json(os.path.join(gdir19, "current.json"),
 code, entry = cf_update.decide(
     [{"ip": "2.2.2.2", "loss": 0.0, "latency": 70.0, "speed": 6.0},
      {"ip": "4.4.4.4", "loss": 0.0, "latency": 90.0, "speed": 4.0}],
-    mode="speed", dry_run=True, state_dir=gdir19, audit=False)
+    dry_run=True, state_dir=gdir19, audit=False)
 assert entry["event"] == "already_best", entry
 
 # reconcile_records against a mock CF API: patch surplus, create
@@ -1191,5 +1199,67 @@ assert run_cfst.filter_speed_sites(
     sites, check_fn=lambda u: (False, "down"),
     log_fn=lambda m: None) == []
 print("20 OK")
+
+# ---------- 21. group test_url inherit / double-empty skip +
+# 1.5.0 deletions (multi-stream, latency-only) + schedule list ----
+_inh = run_cfst.load_groups({
+    "test_url": "https://default.example.com/50mb.bin",
+    "groups": [{"name": "tokyo", "test_url": "",
+                "record_names": "a.example.com", "isp": "all"},
+               {"name": "uswest", "test_url": "https://us.example.com/x.bin",
+                "record_names": "b.example.com", "isp": "all"}]})
+assert _inh[0]["test_url"] == "https://default.example.com/50mb.bin", _inh
+assert _inh[1]["test_url"] == "https://us.example.com/x.bin", _inh
+# double-empty: group skipped with no_test_url, other group proceeds
+resolve_candidates.build_candidates = lambda **k: (
+    ["104.16.0.10", "104.16.0.11"],
+    {"cname": 0, "vps789": 2, "cfpool": 0, "seed": 0, "excluded": 0,
+     "isp_tags": {}, "sources": {}})
+_tcping.run_probes = _fake_probes
+run_cfst.HISTORY_PATH = os.path.join(TMP, "history21.jsonl")
+run_cfst.CACHE_PATH = os.path.join(TMP, "latency_cache21.json")
+try:
+    cfg = {"preferred_cnames": "", "test_url": "",
+           "groups": [{"name": "tokyo", "test_url": "",
+                       "record_names": "a.example.com", "isp": "all"},
+                      {"name": "singapore",
+                       "test_url": "https://sg.example.com/x.bin",
+                       "record_names": "c.example.com", "isp": "all"}]}
+    summary = run_cfst.run_round(cfg, True)
+finally:
+    resolve_candidates.build_candidates = _orig_build
+    _tcping.run_probes = _orig_probes
+by21 = {g["name"]: g for g in summary["groups"]}
+assert by21["tokyo"]["event"] == "no_test_url", by21
+assert "tokyo" in by21["tokyo"]["error"], by21
+assert by21["singapore"]["event"] == "dry_run_would_update", by21
+hist21 = [json.loads(l) for l in open(run_cfst.HISTORY_PATH) if l.strip()]
+assert {r["group"]: r["event"] for r in hist21} == {
+    "tokyo": "no_test_url", "singapore": "dry_run_would_update"}, hist21
+# deletions are really gone from the shipped code
+def _read21(rel):
+    with open(os.path.join(HERE, rel), encoding="utf-8") as f:
+        return f.read()
+_model21 = _read21("src/opnsense/mvc/app/models/OPNsense/Cfst/Cfst.xml")
+assert "<version>1.5.0</version>" in _model21
+assert "speed_streams" not in _model21 and "run_time_1" not in _model21
+assert '<entry type="ArrayField">' in _model21
+assert "probe_multi" not in _read21(
+    "src/opnsense/scripts/OPNsense/Cfst/speed_probe.py")
+assert "run-latency" not in _read21(
+    "src/opnsense/service/conf/actions.d/actions_cfst.conf")
+_volt21 = _read21("src/opnsense/mvc/app/views/OPNsense/Cfst/index.volt")
+assert "runLatencyAct" not in _volt21 and "speed_multi" not in _volt21
+assert "grid-schedule" in _volt21 and "继承默认" in _volt21
+_mig21 = _read21("src/opnsense/mvc/app/models/OPNsense/Cfst/"
+                 "Migrations/M1_5_0.php")
+assert "run_time_1" in _mig21 and "entries->entry->add()" in _mig21
+_ctrl21 = _read21("src/opnsense/mvc/app/controllers/OPNsense/Cfst/"
+                  "Api/SettingsController.php")
+assert "schedule.entries.entry" in _ctrl21
+assert "entry.run_time" in _ctrl21
+_cron21 = _read21("src/opnsense/service/templates/OPNsense/Cfst/cfst.cron")
+assert "entries" in _cron21 and "--trigger cron" in _cron21
+print("21 OK")
 
 print("ALL SANDBOX TESTS PASSED")

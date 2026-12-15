@@ -20,6 +20,7 @@ class SettingsController extends ApiMutableModelControllerBase
      * is enforced here instead of in the model.
      */
     const MAX_GROUPS = 16;
+    const MAX_SCHEDULE_ENTRIES = 24;
 
     /**
      * Validate a plain http/https URL (cfpool primary/fallback,
@@ -223,5 +224,72 @@ class SettingsController extends ApiMutableModelControllerBase
     public function delGroupAction($uuid)
     {
         return $this->delBase('groups.group', $uuid);
+    }
+
+    /**
+     * Schedule entry grid endpoints: search/get/add/set/del/toggle
+     * on schedule.entries.entry (addable daily run times, each with
+     * its own enabled switch; sched_enabled stays the master).
+     * The dialog form posts fields as entry.<field>.
+     */
+
+    public function searchScheduleEntriesAction()
+    {
+        return $this->searchBase('schedule.entries.entry');
+    }
+
+    public function getScheduleEntryAction($uuid = null)
+    {
+        return $this->getBase('entry', 'schedule.entries.entry', $uuid);
+    }
+
+    private function scheduleEntryValidation()
+    {
+        if ($this->request->isPost() && $this->request->hasPost('entry')) {
+            $data = $this->request->getPost('entry');
+            if (is_array($data) && isset($data['run_time'])) {
+                $time = trim((string)$data['run_time']);
+                if (!preg_match('/^([01][0-9]|2[0-3]):[0-5][0-9]$/', $time)) {
+                    return ['result' => 'failed',
+                            'validations' => ['entry.run_time' =>
+                                '时间格式须为 HH:MM（00-23:00-59），如 04:00']];
+                }
+            }
+        }
+        return null;
+    }
+
+    public function addScheduleEntryAction()
+    {
+        if ($this->getModel()->schedule->entries->entry->count()
+                >= self::MAX_SCHEDULE_ENTRIES) {
+            return ['result' => 'failed',
+                    'validations' => ['entry' =>
+                        '最多 ' . self::MAX_SCHEDULE_ENTRIES . ' 条定时']];
+        }
+        $invalid = $this->scheduleEntryValidation();
+        if ($invalid !== null) {
+            return $invalid;
+        }
+        return $this->addBase('entry', 'schedule.entries.entry');
+    }
+
+    public function setScheduleEntryAction($uuid)
+    {
+        $invalid = $this->scheduleEntryValidation();
+        if ($invalid !== null) {
+            return $invalid;
+        }
+        return $this->setBase('entry', 'schedule.entries.entry', $uuid);
+    }
+
+    public function delScheduleEntryAction($uuid)
+    {
+        return $this->delBase('schedule.entries.entry', $uuid);
+    }
+
+    public function toggleScheduleEntryAction($uuid, $enabled = null)
+    {
+        return $this->toggleBase('schedule.entries.entry', $uuid, $enabled);
     }
 }

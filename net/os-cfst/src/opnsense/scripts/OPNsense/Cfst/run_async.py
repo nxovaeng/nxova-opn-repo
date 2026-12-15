@@ -6,12 +6,12 @@ action after ~120s ("error in configd communication"), while one
 cfst round takes 3-5 minutes (tcping ~200 candidates x 4 attempts
 at 6 concurrency, then up to 5 x 50MB downloads). The synchronous
 path left the round running detached anyway, but the UI showed an
-error. So the configd actions [run]/[run-latency] no longer run the
+error. So the configd action [run] no longer runs the
 round themselves: they call this starter, which spawns run_cfst.py
 detached (new session, output to the round's own log file
 /var/db/cfst/logs/<run_id>.log, written by run_cfst.py itself)
 and prints exactly one JSON object:
-{"result": "started", "mode": ...}. The UI then polls the history
+{"result": "started"}. The UI then polls the history
 API until the new row appears. Cron is unaffected: it calls
 run_cfst.py directly, not through configd.
 
@@ -60,8 +60,6 @@ def is_running():
 
 def main():
     ap = argparse.ArgumentParser(description="os-cfst: start one round in background")
-    ap.add_argument("--mode", choices=["full", "latency"], default="full",
-                    help="full=完整轮, latency=只测延迟")
     ap.add_argument("--status", action="store_true",
                     help="只报本轮是否在跑 (探 run.lock), 不起新进程")
     args = ap.parse_args()
@@ -108,13 +106,13 @@ def main():
         # nothing leaks back into configd.
         subprocess.Popen(
             [sys.executable, os.path.join(BASE, "run_cfst.py"),
-             "--mode", args.mode, "--trigger", "manual"],
+             "--trigger", "manual"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True, close_fds=True)
     except Exception as e:
         return out({"result": "error", "event": "start_failed",
                     "error": f"启动本轮失败: {e}"})
-    return out({"result": "started", "event": "started", "mode": args.mode})
+    return out({"result": "started", "event": "started"})
 
 
 if __name__ == "__main__":

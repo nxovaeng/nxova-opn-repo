@@ -34,25 +34,6 @@ class RunController extends ApiControllerBase
     }
 
     /**
-     * Start a latency-only round in the background (candidates ->
-     * tcping -> history, no speed probe, no DNS change). Same async
-     * shape as runAction. POST /api/cfst/run/runLatency
-     */
-    public function runLatencyAction()
-    {
-        if (!$this->request->isPost()) {
-            return ['result' => 'failed', 'error' => '需要 POST'];
-        }
-        $backend = new Backend();
-        $raw = trim($backend->configdRun('cfst run-latency'));
-        $data = json_decode($raw, true);
-        if (!is_array($data)) {
-            return ['result' => 'failed', 'error' => $raw !== '' ? $raw : '本轮无输出'];
-        }
-        return $data;
-    }
-
-    /**
      * Whether a round is currently running: non-blocking flock probe
      * on /var/db/cfst/run.lock via configd. GET /api/cfst/run/status
      * -> {"running": bool}

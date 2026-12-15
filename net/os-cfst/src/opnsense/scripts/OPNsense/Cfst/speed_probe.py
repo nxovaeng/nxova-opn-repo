@@ -122,44 +122,6 @@ def probe_one(ip, url, host, port, max_time, connect_timeout):
     }
 
 
-def probe_multi(ip, url, host, port, max_time, connect_timeout, streams):
-    """Parallel-stream download probe for one edge IP.
-
-    Runs `streams` concurrent curl downloads of the same file and sums
-    their speeds (each stream is capped by max_time, same as the
-    single-stream probe). The aggregate is closer to real multi-
-    connection usage (browser/app) than a single stream, so history
-    records both: single-stream ranks candidates, multi-stream shows
-    whether the measured speed actually translates.
-    Returns a dict like probe_one's, with speed = summed MB/s and
-    per-stream detail in "streams".
-    """
-    from concurrent.futures import ThreadPoolExecutor
-
-    streams = max(1, int(streams))
-    if streams == 1:
-        r = probe_one(ip, url, host, port, max_time, connect_timeout)
-        r["streams"] = [r["speed"]]
-        return r
-    with ThreadPoolExecutor(max_workers=streams) as ex:
-        results = list(ex.map(
-            lambda _: probe_one(ip, url, host, port, max_time, connect_timeout),
-            range(streams)))
-    ok = [r for r in results if r["speed"] > 0]
-    total_speed = sum(r["speed"] for r in ok)
-    worst_code = results[0]["code"] if results else "000"
-    return {
-        "time": max((r["time"] for r in results), default=0.0),
-        "size": sum(r["size"] for r in results),
-        "speed": total_speed,
-        "code": worst_code if total_speed <= 0 else "200",
-        "time_connect": max((r["time_connect"] for r in results), default=0.0),
-        "time_appconnect": max((r["time_appconnect"] for r in results), default=0.0),
-        "time_starttransfer": max((r["time_starttransfer"] for r in results), default=0.0),
-        "err": "" if ok else "; ".join(sorted({r["err"] for r in results if r["err"]}))[:200],
-        "streams": [r["speed"] for r in results],
-    }
-
 
 def main():
     ap = argparse.ArgumentParser(description="固定大小下载计时测速探针")

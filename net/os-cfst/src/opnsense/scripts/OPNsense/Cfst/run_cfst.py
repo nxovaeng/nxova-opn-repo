@@ -353,7 +353,7 @@ def current_ip(state_dir):
 
 # 达标候选缓存: 完整测速轮里达标但未入选 DNS 前 2 的候选存组
 # 状态目录, 下轮抽样优先测 (仍须过本轮 COLO/ISP 筛)。上限 20
-# 个按 score 降序, 7 天过期; 只测延迟轮不更新。
+# 个按 score 降序, 7 天过期。
 QUALIFIED_CACHE_MAX = 20
 QUALIFIED_CACHE_TTL = 7 * 86400
 QUALIFIED_PRIORITY_MAX = 10
@@ -425,7 +425,9 @@ def load_groups(cfg):
     """Normalize cfg['groups'] (Jinja-rendered array) to a list of
     group dicts {name, test_url, record_names[list], isp,
     colo_filter}. colo_filter missing/empty = inherit the global
-    probe.colo_filter default (old configs keep their behavior).
+    probe.colo_filter default; test_url empty = inherit the
+    general default test_url (both empty -> the group is skipped
+    at speed time, named in log/history).
 
     The template renders a clean JSON array, but the loader also
     tolerates the other shapes an OPNsense ArrayField can take in
@@ -445,11 +447,12 @@ def load_groups(cfg):
             if not isinstance(item, dict):
                 continue
             name = (item.get("name") or "").strip()
-            test_url = (item.get("test_url") or "").strip()
+            test_url = (item.get("test_url") or "").strip() \
+                or (cfg.get("test_url") or "").strip()
             records = split_list(item.get("record_names", ""))
             isp = normalize_isp(item.get("isp", "all"))
             colo_filter = (item.get("colo_filter") or "").strip()
-            if not name and not test_url and not records:
+            if not name and not records:
                 continue
             groups.append({"name": name, "test_url": test_url,
                            "record_names": records, "isp": isp,
@@ -526,7 +529,7 @@ def resolve_group_dirs(groups):
     return dirs
 
 
-def run_round(cfg, mode, dry_run_flag, run_id="", trigger="manual"):
+def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
     """One round. Returns the summary dict (also appended to history).
 
     The candidate pool and the latency round are shared by all
@@ -553,7 +556,6 @@ def run_round(cfg, mode, dry_run_flag, run_id="", trigger="manual"):
         "best_latency": None,
         "best_score": None,
         "speed_single": None,
-        "speed_multi": None,
         "changed": False,
         "previous_ip": "",
         "error": "",
@@ -563,7 +565,7 @@ def run_round(cfg, mode, dry_run_flag, run_id="", trigger="manual"):
         "ts": started,
         "run_id": run_id,
         "trigger": trigger,
-        "mode": mode,
+        "mode": "full",
         "group": "",
         "isp": summary["isp"],
         "candidates_tested": 0,
@@ -579,7 +581,6 @@ def run_round(cfg, mode, dry_run_flag, run_id="", trigger="manual"):
         "best_score": None,
         "previous_ip": "",
         "speed_single": None,
-        "speed_multi": None,
         "changed": False,
         "error": "",
     }
@@ -614,7 +615,6 @@ def run_round(cfg, mode, dry_run_flag, run_id="", trigger="manual"):
             "best_latency": None,
             "best_score": None,
             "speed_single": None,
-            "speed_multi": None,
             "changed": False,
             "previous_ip": current_ip(group_dir),
             "candidates_tested": 0,
@@ -708,8 +708,8 @@ def run_round(cfg, mode, dry_run_flag, run_id="", trigger="manual"):
     # each group then filters its own rows in group_rows() below.
     # Fail-closed per group: a group filtered to empty is skipped
     # (no DNS write for it, never falls back to the unfiltered
-    # pool) while other groups proceed. Latency mode always probes
-    # to show the distribution for whitelist tuning.
+    # pool) while other groups proceed. The distribution lands in
+    # the round log for whitelist tuning.
     global_codes, colo_err = colo_probe.parse_colo_filter(
         cfg.get("colo_filter", ""))
     hist_base["colo_filter"] = ",".join(global_codes)
@@ -732,14 +732,12 @@ def run_round(cfg, mode, dry_run_flag, run_id="", trigger="manual"):
     any_filter = any(group_codes)
     colo_results = {}
     colo_probed = False
-    if any_filter or mode == "latency":
+    if any_filter:
         trace_url, trace_err = colo_probe.derive_trace_url(cfg, groups)
         if trace_err or not trace_url:
-            if any_filter:
-                summary["result"] = "error"
-                return finish("colo_config_error",
-                              trace_err or "追踪 URL 无效")
-            log(f"COLO 分布跳过: {trace_err}")
+            summary["result"] = "error"
+            return finish("colo_config_error",
+                          trace_err or "追踪 URL 无效")
         elif latency_results:
             colo_results = colo_probe.probe_colos(
                 [r["ip"] for r in latency_results], trace_url,
@@ -799,59 +797,9 @@ def run_round(cfg, mode, dry_run_flag, run_id="", trigger="manual"):
         summary["result"] = "error"
         return finish("no_candidates", "延迟轮无合格 IP (全部超时或超阈值)")
 
-    if mode == "latency":
-        for idx, group in enumerate(groups):
-            gdir = group_dirs[idx]
-            gsum = group_summary(group, gdir)
-            summary["groups"].append(gsum)
-            hist = group_hist(group, gdir)
-            rows, isp_rows = group_rows(idx, group, hist)
-            hist["candidates_tested"] = len(rows)
-            gsum["candidates_tested"] = len(rows)
-            if not rows:
-                gsum["result"] = "error"
-                if isp_rows and group_codes[idx]:
-                    gsum["event"] = "colo_empty"
-                    gsum["error"] = (
-                        f"分组 {group['name']} COLO 筛选后为空 "
-                        f"(白名单 {','.join(group_codes[idx])}), "
-                        f"跳过该组不更新 DNS")
-                else:
-                    gsum["event"] = "no_candidates"
-                    gsum["error"] = (f"分组 {group['name']} 按运营商 "
-                                     f"{group['isp']} 过滤后无合格 IP")
-                hist["event"] = gsum["event"]
-                hist["error"] = gsum["error"]
-                write_hist(hist)
-                continue
-            hist["best_ip"] = rows[0]["ip"]
-            hist["best_latency"] = rows[0]["latency"]
-            hist["best_colo"] = rows[0].get("colo", "")
-            gsum["best_ip"] = rows[0]["ip"]
-            gsum["best_latency"] = rows[0]["latency"]
-            cf_update.set_config(_cf_env(cfg, group))
-            code, entry = cf_update.decide(
-                [{"ip": r["ip"], "loss": r["loss"], "latency": r["latency"], "speed": 0.0}
-                 for r in rows],
-                mode="latency", state_dir=gdir, audit=False)
-            hist["event"] = "latency_round"
-            gsum["event"] = "latency_round"
-            write_hist(hist)
-        summary["event"] = "latency_round"
-        if summary["groups"] and all(
-                g["result"] == "error" for g in summary["groups"]):
-            summary["result"] = "error"
-            summary["event"] = summary["groups"][0]["event"]
-            summary["error"] = summary["groups"][0]["error"]
-        summary["best_ip"] = latency_results[0]["ip"]
-        summary["best_latency"] = latency_results[0]["latency"]
-        summary["previous_ip"] = summary["groups"][0]["previous_ip"] if summary["groups"] else ""
-        return summary
-
-    # --- full mode: per-group speed probe + decide ---
+    # --- per-group speed probe + decide ---
     max_time = cfg_float(cfg, "max_time", 10)
     file_size_mb = cfg_float(cfg, "file_size_mb", 50)
-    streams = cfg_int(cfg, "speed_streams", 1)
     speed_min = cfg_float(cfg, "speed_min", 2.0)
 
     for idx, group in enumerate(groups):
@@ -886,6 +834,16 @@ def run_round(cfg, mode, dry_run_flag, run_id="", trigger="manual"):
         # pre-flighted; unreachable ones drop out for this round,
         # only all-down is a group-level url_unreachable.
         test_url = group["test_url"]
+        if not test_url:
+            gsum["result"] = "error"
+            gsum["event"] = "no_test_url"
+            gsum["error"] = (f"分组 {group['name']} 测速地址为空"
+                             f" (组与通用默认都未填), 跳过该组不更新 DNS")
+            hist["event"] = "no_test_url"
+            hist["error"] = gsum["error"]
+            log(f"  [{group['name']}] {gsum['error']}")
+            write_hist(hist)
+            continue
         sites, site_errors = build_speed_sites(
             test_url, cfg.get("speed_test_urls", ""))
         for e in site_errors:
@@ -893,7 +851,7 @@ def run_round(cfg, mode, dry_run_flag, run_id="", trigger="manual"):
         if not sites:
             gsum["result"] = "error"
             gsum["event"] = "url_unreachable"
-            gsum["error"] = f"分组 {group['name']} 未配置测速文件 URL"
+            gsum["error"] = f"分组 {group['name']} 测速站地址无效"
             hist["event"] = "url_unreachable"
             hist["error"] = gsum["error"]
             write_hist(hist)
@@ -970,8 +928,7 @@ def run_round(cfg, mode, dry_run_flag, run_id="", trigger="manual"):
             rows.append({"ip": c["ip"], "loss": c["loss"], "latency": c["latency"],
                          "speed": r["speed"], "colo": c.get("colo", "")})
         # 选优与 decide() 同规则: 速度达标的里面按延时+速度加权分
-        # 排序取最高, 无人达标时取最快 (多流测速与历史都以这个
-        # best 为准)。
+        # 排序取最高, 无人达标时取最快 (历史以这个 best 为准)。
         ranked, qualified = cf_update.rank_rows(rows, speed_min)
         best = ranked[0]
         top = "; ".join(
@@ -993,46 +950,21 @@ def run_round(cfg, mode, dry_run_flag, run_id="", trigger="manual"):
             write_hist(hist)
             continue
 
-        # --- 5. multi-stream probe (best + current only, bounds traffic) ---
-        best_multi = None
-        cur_multi = None
-        if streams > 1:
-            targets = [best["ip"]] + [ip for ip in cur_ips
-                                      if ip != best["ip"]]
-            for tip in targets:
-                site = site_by_ip.get(tip) or sites[0]
-                m = speed_probe.probe_multi(tip, site["url"], site["host"],
-                                            site["port"], max_time,
-                                            connect_timeout, streams)
-                log(f"  [{group['name']}] {tip}: 多流 x{streams} = {m['speed']:.2f} MB/s "
-                    f"({', '.join(f'{s:.2f}' for s in m['streams'])} MB/s 各流)")
-                if tip == best["ip"]:
-                    best_multi = m["speed"]
-                if tip == cur:
-                    cur_multi = m["speed"]
-            for row in rows:
-                if row["ip"] == best["ip"]:
-                    row["speed_multi"] = best_multi
-                if cur and row["ip"] == cur:
-                    row["speed_multi"] = cur_multi
-
         gsum["best_ip"] = best["ip"]
         gsum["best_latency"] = best["latency"]
         gsum["best_score"] = round(cf_update.weighted_score(best), 4)
         gsum["speed_single"] = round(best["speed"], 2)
-        gsum["speed_multi"] = (round(best_multi, 2) if best_multi is not None else None)
         hist["best_ip"] = best["ip"]
         hist["best_latency"] = best["latency"]
         hist["best_score"] = round(cf_update.weighted_score(best), 4)
         hist["best_colo"] = best.get("colo", "")
         hist["speed_single"] = round(best["speed"], 2)
-        hist["speed_multi"] = (round(best_multi, 2) if best_multi is not None else None)
 
         # --- 6. decide + optional DNS update ---
         cf_update.set_config(_cf_env(cfg, group))
         dry = True if dry_run_flag else None  # None: follow UPDATE_ENABLED
         try:
-            code, entry = cf_update.decide(rows, mode="speed", dry_run=dry,
+            code, entry = cf_update.decide(rows, dry_run=dry,
                                            state_dir=gdir, audit=False,
                                            record_names=group["record_names"])
         except Exception as e:
@@ -1076,7 +1008,6 @@ def run_round(cfg, mode, dry_run_flag, run_id="", trigger="manual"):
         summary["best_latency"] = first_ok["best_latency"]
         summary["best_score"] = first_ok["best_score"]
         summary["speed_single"] = first_ok["speed_single"]
-        summary["speed_multi"] = first_ok["speed_multi"]
         summary["event"] = first_ok["event"]
     elif summary["groups"]:
         summary["event"] = summary["groups"][0]["event"]
@@ -1112,8 +1043,6 @@ def main():
     ap = argparse.ArgumentParser(description="os-cfst: one preferred-IP round")
     ap.add_argument("--config", default=CONFIG_PATH,
                     help="渲染好的 config.json 路径")
-    ap.add_argument("--mode", choices=["full", "latency"], default="full",
-                    help="full=完整轮 (延迟+测速+决策), latency=只测延迟")
     ap.add_argument("--scheduled", action="store_true",
                     help="标记为定时触发 (等价 --trigger cron, 旧 cron 文件兼容)")
     ap.add_argument("--trigger", choices=["manual", "cron"],
@@ -1166,15 +1095,15 @@ def main():
     summary = None
     try:
         os.makedirs(LOGS_DIR, exist_ok=True)
-        run_id = runlog.make_run_id(args.mode, trigger, LOGS_DIR)
+        run_id = runlog.make_run_id("full", trigger, LOGS_DIR)
         logf = open(os.path.join(LOGS_DIR, run_id + ".log"), "a",
                     encoding="utf-8")
         sys.stderr = runlog.Tee(
             logf, real_stderr if trigger == "manual" else None)
-        log(f"本轮开始 run_id={run_id} mode={args.mode} trigger={trigger}")
+        log(f"本轮开始 run_id={run_id} trigger={trigger}")
         try:
             with contextlib.redirect_stdout(sys.stderr):
-                summary = run_round(cfg, args.mode, args.dry_run,
+                summary = run_round(cfg, args.dry_run,
                                     run_id=run_id, trigger=trigger)
         except Exception as e:
             # Last-resort guard: never crash, never leave configd
@@ -1185,11 +1114,11 @@ def main():
                 append_history_row({
                     "ts": int(time.time()), "run_id": run_id,
                     "trigger": trigger,
-                    "mode": args.mode, "event": "error",
+                    "mode": "full", "event": "error",
                     "group": "",
                     "isp": cfg.get("isp", "all"), "candidates_tested": 0,
                     "best_ip": "", "previous_ip": current_ip(STATE_DIR),
-                    "speed_single": None, "speed_multi": None,
+                    "speed_single": None,
                     "changed": False, "error": f"本轮异常: {e}",
                 })
             except Exception:
@@ -1200,7 +1129,7 @@ def main():
                        "ts": int(time.time()), "isp": cfg.get("isp", "all"),
                        "candidates_tested": 0, "best_ip": "",
                        "best_latency": None, "speed_single": None,
-                       "speed_multi": None, "changed": False,
+                       "changed": False,
                        "previous_ip": current_ip(STATE_DIR)}
         summary.setdefault("run_id", run_id)
         log("本轮汇总: " + json.dumps(summary, ensure_ascii=False))

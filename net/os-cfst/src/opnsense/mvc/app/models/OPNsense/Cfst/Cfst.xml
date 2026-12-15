@@ -1,6 +1,6 @@
 <model>
     <mount>//OPNsense/cfst</mount>
-    <version>1.4.0</version>
+    <version>1.5.0</version>
     <description>Cloudflare preferred-IP prober (cron-driven, no daemon)</description>
     <items>
         <general>
@@ -24,7 +24,7 @@
                 <help>Zone ID（可选）。填了就不再按域名查 zone。</help>
             </cf_zone_id>
             <test_url type="TextField">
-                <help>源站测速文件 URL，如 https://jp-speed.example.com/speedtest/50mb.bin。文件在每台 VPS 上各放一份（见 cfst-preferred-ip/server-side/setup.sh），该路径要在 Cloudflare 配 Bypass Cache。</help>
+                <help>默认测速文件 URL：分组测速地址留空时继承这里，无分组时也用它。如 https://speed.cloudflare.com/__down?bytes=50000000 或自建橙云站大文件。分组与这里都留空的组会跳过不更新 DNS。</help>
             </test_url>
             <record_name type="TextField">
                 <help>要更新的灰云 A 记录名，如 best-jp.example.com。内容会被换成最优的 CF 边缘 IP，proxied=false。</help>
@@ -97,11 +97,6 @@
                 <Required>Y</Required>
                 <help>死 IP 冷却期（小时）：超时或超门限（延迟/丢包）的 IP 标死后这么久内不再探测，到期自动重测。默认 24。</help>
             </dead_cooldown_hours>
-            <speed_streams type="IntegerField">
-                <default>1</default>
-                <Required>Y</Required>
-                <help>下载测速并行流数。1 = 单流（与原来一致）；&gt;1 时对最优 IP 和当前 IP 再做并行多流测速，历史里同时记单流/多流速度，看测出来的速度兑不兑现。</help>
-            </speed_streams>
             <speed_test_urls type="TextField">
                 <help>额外测速站，一行一个 URL，默认留空。生效站表 = 分组测速 URL + 这里的地址（去重），测速候选在各站间轮流分配，分散请求防单站限流 429（服务器速度快、打流多时易触发；本地慢不易触发）。某站返回 429 本轮冷却、该 IP 换站重试。站须为橙云域名上的大文件或 __down 类地址，文件配 50MB 即可不用缩小。注意不同站测速口径不同：自建站含边缘到源站段，speed.cloudflare.com 只测客户端到边缘，混用自行斟酌。</help>
             </speed_test_urls>
@@ -136,7 +131,7 @@
             </cfpool_url_fallback>
             <colo_filter type="TextField">
                 <Mask>/^([A-Za-z]{3}([, ]+[A-Za-z]{3})*)?$/</Mask>
-                <help>COLO 白名单：逗号分隔的机场码，如 NRT,SIN（自动大写去重）。留空 = 不筛选。设置后管线为 延时 -> COLO 筛选 -> 测速：只保留 colo 在白名单内的 IP 进测速，筛后为空当轮中止不更新 DNS（不回落未筛选池子）。只测延迟模式会展示 colo 分布方便调白名单。</help>
+                <help>COLO 白名单：逗号分隔的机场码，如 NRT,SIN（自动大写去重）。留空 = 不筛选。设置后管线为 延时 -> COLO 筛选 -> 测速：只保留 colo 在白名单内的 IP 进测速，筛后为空当轮中止不更新 DNS（不回落未筛选池子）。完整轮 log 会展示 colo 分布方便调白名单。</help>
             </colo_filter>
             <colo_trace_url type="TextField">
                 <Mask>/^(https?:\/\/[A-Za-z0-9._~:\/?#\[\]@!&amp;()*+,;=%-]+)?$/</Mask>
@@ -165,18 +160,22 @@ https://cdn.jsdelivr.net/gh/DustinWin/BestCF@bestcf/bestcf-ip.txt</default>
             <sched_enabled type="BooleanField">
                 <default>0</default>
                 <Required>Y</Required>
-                <help>是否按下面两个时间定时跑。打开后「应用」会生成 /usr/local/etc/cron.d/cfst。</help>
+                <help>定时总开关。打开后「应用」按下面启用的时间列表生成 /usr/local/etc/cron.d/cfst；每条时间也可单独启停。</help>
             </sched_enabled>
-            <run_time_1 type="TextField">
-                <default>04:00</default>
-                <Mask>/^([01][0-9]|2[0-3]):[0-5][0-9]$/</Mask>
-                <help>每天第一场运行时间（24 小时制 HH:MM），默认低峰 04:00。</help>
-            </run_time_1>
-            <run_time_2 type="TextField">
-                <default>20:15</default>
-                <Mask>/^([01][0-9]|2[0-3]):[0-5][0-9]$/</Mask>
-                <help>每天第二场运行时间（24 小时制 HH:MM），默认晚高峰 20:15。</help>
-            </run_time_2>
+            <entries>
+                <entry type="ArrayField">
+                    <enabled type="BooleanField">
+                        <default>1</default>
+                        <Required>Y</Required>
+                        <help>这条定时是否生效（总开关关闭时全部不生效）。</help>
+                    </enabled>
+                    <run_time type="TextField">
+                        <Required>Y</Required>
+                        <Mask>/^([01][0-9]|2[0-3]):[0-5][0-9]$/</Mask>
+                        <help>每天运行时间（24 小时制 HH:MM，如 04:00、20:15）。可添加多条。</help>
+                    </run_time>
+                </entry>
+            </entries>
         </schedule>
         <groups>
             <group type="ArrayField">
@@ -185,8 +184,7 @@ https://cdn.jsdelivr.net/gh/DustinWin/BestCF@bestcf/bestcf-ip.txt</default>
                     <help>分组名即地区名，如 tokyo / singapore / uswest。同一轮里各组分别测速、分别更新自己的记录。</help>
                 </name>
                 <test_url type="TextField">
-                    <Required>Y</Required>
-                    <help>该分组的测速文件 URL，自己填，如 https://jp-speed.example.com/speedtest/50mb.bin。不调 apiserver 开关。</help>
+                    <help>该分组的测速文件 URL，可留空：留空继承通用页的默认测速文件 URL；填了以本组为准。组与通用都留空时该组跳过不更新 DNS。</help>
                 </test_url>
                 <record_names type="TextField">
                     <Required>Y</Required>

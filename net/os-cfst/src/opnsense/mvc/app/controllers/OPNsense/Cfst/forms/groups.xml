@@ -7,9 +7,9 @@
     </field>
     <field>
         <id>group.test_url</id>
-        <label>测速文件 URL</label>
+        <label>测速文件 URL（可空）</label>
         <type>text</type>
-        <help>该分组的测速文件 URL，自己填，如 https://jp-speed.example.com/speedtest/50mb.bin。不调 apiserver 开关。</help>
+        <help>该分组的测速文件 URL，可留空继承通用页默认测速文件 URL；填了以本组为准。组与通用都留空时该组跳过不更新 DNS。</help>
     </field>
     <field>
         <id>group.record_names</id>

@@ -20,6 +20,13 @@ import resolve_candidates as rc
 import run_cfst
 import runlog
 
+# Full rounds only (latency-only mode removed in 1.5.0): stub the
+# speed station pre-flight + probe so tests never touch network.
+run_cfst.check_test_url = lambda url, timeout=10: (True, "")
+run_cfst.speed_probe.probe_one = lambda ip, url, host, port, mt, ct: {
+    "time": 1.0, "size": 52428800.0, "speed": 5.0, "code": "200",
+    "err": ""}
+
 # ---------- 1. pool URL validation ----------
 for bad in ("ftp://x.example/p.txt", "https://x.example/p txt",
             "https://user:pw@x.example/p.txt",
@@ -192,7 +199,7 @@ try:
            "groups": [{"name": "tokyo",
                        "test_url": "https://jp.example.com/x.bin",
                        "record_names": "a.example.com", "isp": "all"}]}
-    summary = run_cfst.run_round(cfg, "full", True,
+    summary = run_cfst.run_round(cfg, True,
                                  run_id="20261215-010203-full-manual")
 finally:
     run_cfst.resolve_candidates.build_candidates = _orig_build
@@ -244,8 +251,8 @@ try:
            "colo_trace_url": "https://orange.example.com/cdn-cgi/trace",
            "groups": [_grp("tokyo", "nrt"), _grp("singapore"),
                       _grp("uswest", "LAX,SJC")]}
-    summary = run_cfst.run_round(cfg, "latency", True,
-                                 run_id="20261215-020000-latency-manual")
+    summary = run_cfst.run_round(cfg, True,
+                                 run_id="20261215-020000-full-manual")
     assert len(_probe_calls) == 1 and len(_probe_calls[0]) == 4, _probe_calls
     hist = [json.loads(l) for l in open(run_cfst.HISTORY_PATH) if l.strip()]
     by_group = {r["group"]: r for r in hist}
@@ -259,7 +266,7 @@ try:
     assert by_group["uswest"]["colo_kept"] == 1
     for r in hist:
         assert r["colo_dist"] == {"NRT": 1, "SIN": 2, "LAX": 1}, r
-        assert r["event"] == "latency_round", r
+        assert r["event"] == "dry_run_would_update", r
     assert summary["result"] == "ok", summary
 
     # One group filtered empty (XXX): only it is skipped.
@@ -267,35 +274,36 @@ try:
     cfg = {"preferred_cnames": "", "colo_filter": "",
            "colo_trace_url": "https://orange.example.com/cdn-cgi/trace",
            "groups": [_grp("tokyo", "XXX"), _grp("singapore", "SIN")]}
-    summary = run_cfst.run_round(cfg, "latency", True,
-                                 run_id="20261215-020100-latency-manual")
+    summary = run_cfst.run_round(cfg, True,
+                                 run_id="20261215-020100-full-manual")
     hist = [json.loads(l) for l in open(run_cfst.HISTORY_PATH) if l.strip()]
     by_group = {r["group"]: r for r in hist}
     assert by_group["tokyo"]["event"] == "colo_empty", by_group["tokyo"]
     assert by_group["tokyo"]["colo_kept"] == 0
-    assert by_group["singapore"]["event"] == "latency_round"
+    assert by_group["singapore"]["event"] == "dry_run_would_update"
     assert by_group["singapore"]["colo_kept"] == 2
     assert summary["result"] == "ok", summary
 
     # All groups empty: round errors, no group proceeds.
     run_cfst.HISTORY_PATH = os.path.join(TMP, "history5.jsonl")
     cfg["groups"] = [_grp("tokyo", "XXX"), _grp("singapore", "YYY")]
-    summary = run_cfst.run_round(cfg, "latency", True,
-                                 run_id="20261215-020200-latency-manual")
+    summary = run_cfst.run_round(cfg, True,
+                                 run_id="20261215-020200-full-manual")
     assert summary["result"] == "error" and summary["event"] == "colo_empty", summary
     hist = [json.loads(l) for l in open(run_cfst.HISTORY_PATH) if l.strip()]
     assert [r["event"] for r in hist] == ["colo_empty", "colo_empty"], hist
 
-    # No whitelist anywhere (full mode): no probe, no filtering.
+    # No whitelist anywhere: no COLO probe, no filtering.
     _probe_calls.clear()
     run_cfst.HISTORY_PATH = os.path.join(TMP, "history6.jsonl")
     cfg = {"preferred_cnames": "", "colo_filter": "",
            "groups": [_grp("tokyo"), _grp("singapore", "")]}
-    summary = run_cfst.run_round(cfg, "latency", True,
-                                 run_id="20261215-020300-latency-manual")
+    summary = run_cfst.run_round(cfg, True,
+                                 run_id="20261215-020300-full-manual")
     hist = [json.loads(l) for l in open(run_cfst.HISTORY_PATH) if l.strip()]
-    assert all(r["colo_filter"] == "" and r["colo_kept"] == 4
+    assert all(r["colo_filter"] == "" and r["colo_kept"] is None
                for r in hist), hist
+    assert _probe_calls == [], "no whitelist = no COLO probe"
 
     # Multi-code region set: any hit keeps the IP (NRT,SIN -> 1+2),
     # full list recorded in history.
@@ -304,8 +312,8 @@ try:
            "colo_trace_url": "https://orange.example.com/cdn-cgi/trace",
            "groups": [_grp("tokyo", "nrt, SIN, nrt"),
                       _grp("uswest", "LAX,SJC,SEA")]}
-    summary = run_cfst.run_round(cfg, "latency", True,
-                                 run_id="20261215-020500-latency-manual")
+    summary = run_cfst.run_round(cfg, True,
+                                 run_id="20261215-020500-full-manual")
     hist = [json.loads(l) for l in open(run_cfst.HISTORY_PATH) if l.strip()]
     by_group = {r["group"]: r for r in hist}
     assert by_group["tokyo"]["colo_filter"] == "NRT,SIN", by_group["tokyo"]
@@ -316,8 +324,8 @@ try:
     # Invalid group code at runtime: config error naming the group.
     run_cfst.HISTORY_PATH = os.path.join(TMP, "history7.jsonl")
     cfg["groups"] = [_grp("tokyo", "NR"), _grp("singapore")]
-    summary = run_cfst.run_round(cfg, "latency", True,
-                                 run_id="20261215-020400-latency-manual")
+    summary = run_cfst.run_round(cfg, True,
+                                 run_id="20261215-020400-full-manual")
     assert summary["event"] == "colo_config_error", summary
     assert "tokyo" in summary["error"], summary
 finally:
@@ -331,7 +339,7 @@ def _read(rel):
     with open(os.path.join(HERE, rel), encoding="utf-8") as f:
         return f.read()
 _model = _read("src/opnsense/mvc/app/models/OPNsense/Cfst/Cfst.xml")
-assert "<version>1.4.0</version>" in _model
+assert "<version>1.5.0</version>" in _model
 assert "<speed_test_urls type=" in _model
 assert "cfst.probe.speed_test_urls" in _read(
     "src/opnsense/mvc/app/controllers/OPNsense/Cfst/forms/probe.xml")

@@ -17,6 +17,7 @@ class IndexController extends BaseIndexController
         $this->view->probeForm = $this->getForm('probe');
         $this->view->poolForm = $this->getForm('pool');
         $this->view->scheduleForm = $this->getForm('schedule');
+        $this->view->scheduleEntryForm = $this->getForm('schedule_entry');
         $this->view->pick('OPNsense/Cfst/index');
     }
 }

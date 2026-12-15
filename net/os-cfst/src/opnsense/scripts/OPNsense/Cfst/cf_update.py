@@ -8,7 +8,6 @@
      切换; 无人达标时仍取最快 (靠劣化逃生兜底);
    - 冷却时间保护 (默认 1 小时), 避免频繁 DNS 震荡;
    - 劣化逃生通道: 当检测到当前 IP 丢包超标、连接中断或速度跌破最低底线 (SPEED_MIN) 时, 立即绕过冷却期强行切到最优 IP;
-   - 多流否决: 单流最优但多流反而不如当前 IP 时拒绝切换 (单流测速与真实多连接体验脱节时以多流为准);
 2. 状态与审计自愈:
    - 首次运行或状态丢失时, 自动向 Cloudflare 查询真实解析 IP, 自动恢复 current.json;
    - 修复 rollback 重复覆盖 Bug: 仅在真实发生 IP 变更时才更新 previous.json;
@@ -398,11 +397,11 @@ def pick_top(rows, speed_min=2.0, count=DNS_WRITE_COUNT):
             if (r.get("speed") or 0.0) >= speed_min][:count], True
 
 
-def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
+def decide(rows, dry_run=None, rollback=False, state_dir=None,
              audit=True, record_names=None):
     """Decision engine (library entry).
 
-    rows: list of {ip, loss, latency, speed[, speed_multi]}.
+    rows: list of {ip, loss, latency, speed}.
     Returns (exit_code, entry_dict). With audit=True (default, CLI
     behaviour) entry is appended to history.jsonl (except the
     rollback-missing-previous case, which returns 1 without appending).
@@ -473,30 +472,13 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
     rows = rows or []
     if not rows:
         log("结果数据为空, 本轮跳过 (可能候选池为空或测试超时)")
-        entry = {"ts": int(time.time()), "mode": mode, "event": "empty_result"}
+        entry = {"ts": int(time.time()), "event": "empty_result"}
         _audit(entry)
         return 0, entry
 
-    entry = {"ts": int(time.time()), "mode": mode, "rows": len(rows)}
+    entry = {"ts": int(time.time()), "rows": len(rows)}
 
-    # === 延迟观测轮 (mode=latency) ===
-    if mode == "latency":
-        best = min(rows, key=lambda r: r["latency"])
-        entry.update({"best_latency_ip": best["ip"], "best_latency": best["latency"]})
-        cur_ips = state_ips(state)
-        cur_ip = cur_ips[0] if cur_ips else None
-        if cur_ip:
-            cur = next((r for r in rows if r["ip"] == cur_ip), None)
-            if cur is None or cur["loss"] > float(env("LOSS_MAX", "0.2")):
-                entry["alert"] = f"当前在用 IP {cur_ip} 在本轮延迟结果中缺失或丢包率超标 (>{env('LOSS_MAX', '0.2')})"
-                log(f"警告: {entry['alert']}")
-            else:
-                entry["current_latency"] = cur["latency"]
-        _audit(entry)
-        log(f"延迟轮完成: 最低延迟 {best['ip']} ({best['latency']:.0f}ms), 不修改 DNS")
-        return 0, entry
-
-    # === 测速轮 (mode=speed) ===
+    # === 测速轮 ===
     # 选优: 速度达标 (>= SPEED_MIN) 的里面按延时+速度加权分排序取
     # 最高; 无人达标时仍取最快 (靠劣化逃生/防抖兜底, 不让一轮白跑)。
     speed_min = float(env("SPEED_MIN", "2.0"))  # 速度达标底线 MB/s
@@ -591,22 +573,6 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
                 f"({cur_row['latency']:.0f}ms) 延迟优势不足 {ratio:.0%}, 保持当前解析避免抖动")
             return 0, entry
 
-    # 3b. 多流否决: 单流最优, 但多流下当前 IP 反而明显更快时拒绝切换。
-    # 单流测速与真实多连接体验脱节是"换上去效果不好"的已知成因, 多流
-    # 数据存在时以多流为准。无多流数据 (CSV 旧路径) 时本步自动跳过。
-    if not degraded and not primary_unchanged and cur_row:
-        best_multi = best.get("speed_multi") or 0.0
-        cur_multi = cur_row.get("speed_multi") or 0.0
-        if best_multi > 0 and cur_multi > 0 and cur_multi > best_multi * (1.0 + ratio):
-            entry["event"] = "multi_stream_veto"
-            entry["current_speed"] = cur_row["speed"]
-            entry["current_speed_multi"] = cur_multi
-            entry["best_speed_multi"] = best_multi
-            _audit(entry)
-            log(f"多流否决: 单流最优 {best['ip']} 多流 {best_multi:.2f} MB/s, "
-                f"当前在用 {cur_ip} 多流 {cur_multi:.2f} MB/s 更快, 保持当前解析")
-            return 0, entry
-
     # 4. 冷却保护: 离上次更新时间太短且当前在用 IP 未劣化, 拒绝更新
     cooldown = int(env("UPDATE_COOLDOWN_SECONDS", "3600"))
     last_update = state.get("updated_at", 0)
@@ -677,7 +643,6 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
 def main():
     ap = argparse.ArgumentParser(description="优选 IP 结果处理与 DNS 自动更新引擎")
     ap.add_argument("--csv", help="测速或延迟结果 CSV 文件路径")
-    ap.add_argument("--mode", choices=["speed", "latency"], default="speed", help="运行模式")
     ap.add_argument("--dry-run", action="store_true", help="演练模式, 仅计算决策不调用 DNS 接口")
     ap.add_argument("--rollback", action="store_true", help="回滚到上一次使用的 IP")
     ap.add_argument("--state-dir", default="", help="状态存储目录 (如 state/tokyo)")
@@ -688,7 +653,7 @@ def main():
         state_dir = args.state_dir if os.path.isabs(args.state_dir) else os.path.join(BASE, args.state_dir)
 
     rows = parse_csv(args.csv) if args.csv else []
-    code, _entry = decide(rows, mode=args.mode,
+    code, _entry = decide(rows,
                           dry_run=args.dry_run if args.dry_run else None,
                           rollback=args.rollback, state_dir=state_dir)
     return code

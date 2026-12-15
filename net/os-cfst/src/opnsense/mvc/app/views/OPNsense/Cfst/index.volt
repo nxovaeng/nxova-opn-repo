@@ -58,9 +58,23 @@ formatters: {
 ispFmt: function(column, row) {
 var m = {'all': '全部', 'ct': '电信', 'cu': '联通', 'cm': '移动'};
 return escHtml(m[row.isp] || row.isp || '');
+},
+testUrlFmt: function(column, row) {
+return row.test_url? escHtml(row.test_url):
+'<span class="text-muted">继承默认</span>';
 }
 }
 }
+});
+
+// ---- schedule entries grid (addable daily run times) ----
+$("#grid-schedule").UIBootgrid({
+search: '/api/cfst/settings/searchScheduleEntries',
+get: '/api/cfst/settings/getScheduleEntry/',
+set: '/api/cfst/settings/setScheduleEntry/',
+add: '/api/cfst/settings/addScheduleEntry/',
+del: '/api/cfst/settings/delScheduleEntry/',
+toggle: '/api/cfst/settings/toggleScheduleEntry/'
 });
 
 // ---- run now ("顺手测") ----
@@ -70,33 +84,25 @@ return escHtml(m[row.isp] || row.isp || '');
 // round appear AND the status API says the round is no longer
 // running, then show one line per group. If the user leaves the
 // page, the round still finishes on the box and lands in history.
-function showRunRow(row, mode) {
-var grp = row['group']? "": "";
-var txt;
-if (mode === 'latency') {
-txt = grp + "延迟轮完成：最低延迟 " + escHtml(row['best_ip'] || '—')
-+ "（" + escHtml(String(row['best_latency'] == null? '—': row['best_latency'])) + " ms）。";
-} else {
-txt = grp + "本轮完成：最优 " + escHtml(row['best_ip'] || '—')
-+ "（单流 " + escHtml(String(row['speed_single'] == null? '—': row['speed_single'])) + " MB/s"
-+ "，多流 " + escHtml(String(row['speed_multi'] == null? '—': row['speed_multi'])) + " MB/s）"
+function showRunRow(row) {
+var txt = "本轮完成：最优 " + escHtml(row['best_ip'] || '—')
++ "（速度 " + escHtml(String(row['speed_single'] == null? '—': row['speed_single'])) + " MB/s）"
 + "，DNS " + (row['changed']? "已更新": "未变") + "。";
-}
 if (row['error']) {
 txt += " 备注：" + escHtml(row['error']);
 }
 return txt;
 }
-function showRunRows(rows, mode) {
+function showRunRows(rows) {
 // API returns newest first; show oldest first (group order)
 var lines = [];
 var sorted = rows.slice().reverse();
 for (var i = 0; i < sorted.length; i++) {
-lines.push(showRunRow(sorted[i], mode));
+lines.push(showRunRow(sorted[i]));
 }
 return lines.join("<br>");
 }
-function pollRunResult(startTs, mode, $btn, $prog) {
+function pollRunResult(startTs, $btn, $prog) {
 var tries = 0, maxTries = 32; // 32 x 15s = 8 min
 // Live log: same 15s tick, last 80 lines of the newest per-round
 // log (/var/db/cfst/logs/<run_id>.log).
@@ -123,7 +129,7 @@ ajaxCall(url="/api/cfst/run/history?current=1&rowCount=20", sendData={}, callbac
 var rows = (data && data.rows) || [];
 var newRows = [];
 for (var i = 0; i < rows.length; i++) {
-if (rows[i].mode === mode && (rows[i].ts || 0) >= startTs - 5) { newRows.push(rows[i]);}
+if ((rows[i].ts || 0) >= startTs - 5) { newRows.push(rows[i]);}
 }
 if (newRows.length === 0) {
 if (tries >= maxTries) {
@@ -137,7 +143,7 @@ return;
 ajaxCall(url="/api/cfst/run/status", sendData={}, callback=function(sdata, sstatus) {
 if (sdata && sdata.running === true) {
 if (tries >= maxTries) {
-finishPoll(showRunRows(newRows, mode)
+finishPoll(showRunRows(newRows)
 + "<br>本轮已超过 8 分钟仍在跑，剩余分组结果请稍后刷新下方历史查看。", false);
 return;
 }
@@ -146,7 +152,7 @@ return;
 }
 var ok = true;
 for (var j = 0; j < newRows.length; j++) { if (newRows[j].error) { ok = false;}}
-finishPoll(showRunRows(newRows, mode), ok);
+finishPoll(showRunRows(newRows), ok);
 });
 });
 }
@@ -162,7 +168,7 @@ $("#runResult").removeClass("hidden alert-success alert-danger").addClass("alert
 $("#runLog").removeClass("hidden").text("等日志……");
 ajaxCall(url="/api/cfst/run/run", sendData={}, callback=function(data, status) {
 if (data['result'] === 'started') {
-pollRunResult(startTs, 'full', $btn, $("#runNowAct_progress"));
+pollRunResult(startTs, $btn, $("#runNowAct_progress"));
 } else {
 $btn.prop('disabled', false);
 $("#runNowAct_progress").removeClass("fa fa-spinner fa-pulse");
@@ -172,25 +178,6 @@ $("#grid-history").bootgrid("reload");
 }
 });
 });
-$("#runLatencyAct").click(function() {
-var $btn = $(this);
-var startTs = Math.floor(Date.now() / 1000);
-$btn.prop('disabled', true);
-$("#runResult").removeClass("hidden alert-success alert-danger").addClass("alert-info")
-.html("延迟轮已启动，后台运行中，页面正在等结果……");
-$("#runLog").removeClass("hidden").text("等日志……");
-ajaxCall(url="/api/cfst/run/runLatency", sendData={}, callback=function(data, status) {
-if (data['result'] === 'started') {
-pollRunResult(startTs, 'latency', $btn, $([]));
-} else {
-$btn.prop('disabled', false);
-$("#runResult").removeClass("alert-info alert-success").addClass("alert-danger")
-.html("启动失败：" + escHtml(data['error'] || '无输出'));
-$("#grid-history").bootgrid("reload");
-}
-});
-});
-
 // ---- history grid ----
 // The grid is built while its tab is hidden; reload it when the
 // tab is opened so the first paint happens there.
@@ -345,7 +332,7 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 <tr>
 <th data-column-id="uuid" data-type="string" data-identifier="true" data-visible="false">ID</th>
 <th data-column-id="name" data-type="string">分组名</th>
-<th data-column-id="test_url" data-type="string">测速文件 URL</th>
+<th data-column-id="test_url" data-type="string" data-formatter="testUrlFmt">测速文件 URL</th>
 <th data-column-id="record_names" data-type="string">记录名</th>
 <th data-column-id="isp" data-type="string" data-formatter="ispFmt">运营商</th>
 <th data-column-id="colo_filter" data-type="string">COLO 白名单</th>
@@ -367,7 +354,6 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 <tr>
 <td>
 <button class="btn btn-default" id="runNowAct" type="button"><b>顺手测一轮</b> <i id="runNowAct_progress"></i></button>
-<button class="btn btn-default" id="runLatencyAct" type="button"><b>只测延迟</b></button>
 <span class="text-muted" style="margin-left: 8px;">点完在后台跑几分钟（分组越多越久），页面会等结果出来；不等也没关系，结果会写进「历史记录」页。</span>
 </td>
 </tr>
@@ -411,6 +397,27 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 <div class="tab-pane fade" id="tab-schedule">
 {{ partial("layout_partials/base_form",['fields':scheduleForm,'id':'frm_ScheduleSettings'])}}
 <button class="btn btn-primary" id="saveScheduleAct" type="button"><b>保存</b></button>
+<p class="text-muted" style="margin-top: 15px;">每天运行时间列表，可添加多条、逐条启停；总开关关闭时全部不生效。增删后点右上角「应用」再生 cron。</p>
+<table id="grid-schedule" class="table table-condensed table-hover table-striped" data-editDialog="DialogScheduleEntry">
+<thead>
+<tr>
+<th data-column-id="uuid" data-type="string" data-identifier="true" data-visible="false">ID</th>
+<th data-column-id="enabled" data-width="6em" data-type="string" data-formatter="rowtoggle">启用</th>
+<th data-column-id="run_time" data-type="string">每天运行时间</th>
+<th data-column-id="commands" data-width="7em" data-formatter="commands" data-sortable="false">操作</th>
+</tr>
+</thead>
+<tbody></tbody>
+<tfoot>
+<tr>
+<td></td>
+<td>
+<button data-action="add" type="button" class="btn btn-xs btn-default"><span class="fa fa-plus"></span></button>
+<button data-action="deleteSelected" type="button" class="btn btn-xs btn-default"><span class="fa fa-trash-o"></span></button>
+</td>
+</tr>
+</tfoot>
+</table>
 </div>
 <div class="tab-pane fade" id="tab-history">
 <p class="text-muted">每轮每组一行，存在 /var/db/cfst/history.jsonl；只保留最近 10 轮，每轮日志单独存 /var/db/cfst/logs/，点「日志」看当轮全文。</p>
@@ -421,8 +428,7 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 <th data-column-id="group" data-type="string" data-formatter="groupFmt">分组</th>
 <th data-column-id="trigger" data-type="string" data-formatter="eventFmt">事件</th>
 <th data-column-id="best_ip" data-type="string">最优 IP</th>
-<th data-column-id="speed_single" data-type="numeric" data-formatter="speedFmt">单流速度</th>
-<th data-column-id="speed_multi" data-type="numeric" data-formatter="speedFmt">多流速度</th>
+<th data-column-id="speed_single" data-type="numeric" data-formatter="speedFmt">速度</th>
 <th data-column-id="changed" data-type="string" data-formatter="changedFmt">DNS</th>
 <th data-column-id="best_colo" data-type="string" data-formatter="coloFmt">COLO</th>
 <th data-column-id="error" data-type="string" data-formatter="errorFmt">备注</th>
@@ -456,3 +462,4 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 </div>
 
 {{ partial("layout_partials/base_dialog",['fields':groupsForm,'id':'DialogGroup','label':lang._('编辑分组')])}}
+{{ partial("layout_partials/base_dialog",['fields':scheduleEntryForm,'id':'DialogScheduleEntry','label':lang._('编辑定时')])}}

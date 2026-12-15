@@ -1,0 +1,14 @@
+<form>
+    <field>
+        <id>entry.enabled</id>
+        <label>启用</label>
+        <type>checkbox</type>
+        <help>这条定时是否生效（总开关关闭时全部不生效）。</help>
+    </field>
+    <field>
+        <id>entry.run_time</id>
+        <label>每天运行时间</label>
+        <type>text</type>
+        <help>24 小时制 HH:MM，如 04:00、20:15。可添加多条。</help>
+    </field>
+</form>

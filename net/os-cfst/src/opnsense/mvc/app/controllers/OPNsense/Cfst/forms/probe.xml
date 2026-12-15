@@ -71,10 +71,4 @@
         <type>text</type>
         <help>超时或超门限的 IP 标死后这么久内不再探测，到期自动重测，默认 24。</help>
     </field>
-    <field>
-        <id>cfst.probe.speed_streams</id>
-        <label>测速并行流数</label>
-        <type>text</type>
-        <help>1 = 单流；&gt;1 时对最优 IP 和当前 IP 再做并行多流测速，历史里同时记单流/多流速度。</help>
-    </field>
 </form>
