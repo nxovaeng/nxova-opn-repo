@@ -1,6 +1,6 @@
 <model>
     <mount>//OPNsense/cfst</mount>
-    <version>1.2.0</version>
+    <version>1.3.0</version>
     <description>Cloudflare preferred-IP prober (cron-driven, no daemon)</description>
     <items>
         <general>
@@ -200,6 +200,10 @@ https://cdn.jsdelivr.net/gh/DustinWin/BestCF@bestcf/bestcf-ip.txt</default>
                     </OptionValues>
                     <help>该分组的运营商线路，用于在共享 IP 池里筛选候选。选 all 则不过滤。</help>
                 </isp>
+                <colo_filter type="TextField">
+                    <Mask>/^([A-Za-z]{3}([, ]+[A-Za-z]{3})*)?$/</Mask>
+                    <help>该分组的 COLO 白名单：逗号分隔的机场码（自动大写去重），只保留 colo 在白名单内的 IP 进该组测速/写记录，按地区填多个码、任一命中即保留，如 bestjp 组填 NRT,KIX、bestus 组填美西 LAX,SJC,SEA、bestsg 组填 SIN。留空 = 继承 IP源配置里的 COLO 默认白名单；默认也留空则该组不筛选。筛后为空只跳过该组，不回落未筛选池子。</help>
+                </colo_filter>
             </group>
         </groups>
     </items>

@@ -101,11 +101,12 @@ print("2 OK")
 
 # ---------- 3. load_groups: legacy fallback + parsing ----------
 assert run_cfst.load_groups({}) == [
-    {"name": "default", "test_url": "", "record_names": [], "isp": "all"}]
+    {"name": "default", "test_url": "", "record_names": [], "isp": "all",
+     "colo_filter": ""}]
 legacy = run_cfst.load_groups({"test_url": "https://x.example.com/f.bin",
                                "record_name": "best.example.com", "isp": "ct"})
 assert legacy == [{"name": "default", "test_url": "https://x.example.com/f.bin",
-                   "record_names": ["best.example.com"], "isp": "ct"}], legacy
+                   "record_names": ["best.example.com"], "isp": "ct", "colo_filter": ""}], legacy
 two = run_cfst.load_groups({"groups": [
     {"name": "tokyo", "test_url": "https://jp/x.bin",
      "record_names": "a.example.com, b.example.com", "isp": "ct"},

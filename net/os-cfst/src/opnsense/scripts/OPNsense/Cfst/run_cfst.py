@@ -266,7 +266,9 @@ def normalize_isp(isp):
 
 def load_groups(cfg):
     """Normalize cfg['groups'] (Jinja-rendered array) to a list of
-    group dicts {name, test_url, record_names[list], isp}.
+    group dicts {name, test_url, record_names[list], isp,
+    colo_filter}. colo_filter missing/empty = inherit the global
+    probe.colo_filter default (old configs keep their behavior).
 
     The template renders a clean JSON array, but the loader also
     tolerates the other shapes an OPNsense ArrayField can take in
@@ -289,16 +291,19 @@ def load_groups(cfg):
             test_url = (item.get("test_url") or "").strip()
             records = split_list(item.get("record_names", ""))
             isp = normalize_isp(item.get("isp", "all"))
+            colo_filter = (item.get("colo_filter") or "").strip()
             if not name and not test_url and not records:
                 continue
             groups.append({"name": name, "test_url": test_url,
-                           "record_names": records, "isp": isp})
+                           "record_names": records, "isp": isp,
+                           "colo_filter": colo_filter})
     if groups:
         return groups
     return [{"name": "default",
              "test_url": (cfg.get("test_url") or "").strip(),
              "record_names": split_list(cfg.get("record_name", "")),
-             "isp": normalize_isp(cfg.get("isp", "all"))}]
+             "isp": normalize_isp(cfg.get("isp", "all")),
+             "colo_filter": ""}]
 
 
 def filter_by_isp(rows, isp_tags, group_isp):
@@ -532,20 +537,41 @@ def run_round(cfg, mode, dry_run_flag, run_id=""):
     hist_base["candidates_tested"] = len(latency_results)
     summary["candidates_tested"] = len(latency_results)
     # --- 2.5 COLO stage (cfst-gui funnel: latency -> COLO -> speed).
-    # Whitelist set: only whitelisted colo IPs go on to speed/DNS,
-    # fail-closed (empty after filtering aborts the round, never
-    # falls back to the unfiltered pool). Latency mode always runs
-    # the stage to show the distribution for whitelist tuning.
-    colo_codes, colo_err = colo_probe.parse_colo_filter(
+    # Per-group whitelists (bestjp=NRT, bestus=US-west): a group's
+    # own colo_filter wins, empty inherits the global default, both
+    # empty = that group is not filtered. The trace probe itself
+    # runs ONCE for the whole round and the results are shared;
+    # each group then filters its own rows in group_rows() below.
+    # Fail-closed per group: a group filtered to empty is skipped
+    # (no DNS write for it, never falls back to the unfiltered
+    # pool) while other groups proceed. Latency mode always probes
+    # to show the distribution for whitelist tuning.
+    global_codes, colo_err = colo_probe.parse_colo_filter(
         cfg.get("colo_filter", ""))
-    hist_base["colo_filter"] = ",".join(colo_codes)
+    hist_base["colo_filter"] = ",".join(global_codes)
     if colo_err:
         summary["result"] = "error"
         return finish("colo_config_error", colo_err)
-    if colo_codes or mode == "latency":
+    group_codes = []
+    for group in groups:
+        raw = (group.get("colo_filter") or "").strip()
+        if raw:
+            codes, err = colo_probe.parse_colo_filter(raw)
+            if err:
+                summary["result"] = "error"
+                return finish(
+                    "colo_config_error",
+                    f"分组 {group['name']} COLO 白名单无效: {err}")
+            group_codes.append(codes)
+        else:
+            group_codes.append(list(global_codes))
+    any_filter = any(group_codes)
+    colo_results = {}
+    colo_probed = False
+    if any_filter or mode == "latency":
         trace_url, trace_err = colo_probe.derive_trace_url(cfg, groups)
         if trace_err or not trace_url:
-            if colo_codes:
+            if any_filter:
                 summary["result"] = "error"
                 return finish("colo_config_error",
                               trace_err or "追踪 URL 无效")
@@ -556,35 +582,45 @@ def run_round(cfg, mode, dry_run_flag, run_id=""):
                 concurrency=10, timeout=5.0,
                 cache_path=COLO_CACHE_PATH,
                 cache_ttl_s=cache_min * 60)
-            all_latency = latency_results
-            kept, dist, reasons = colo_probe.apply_colo_filter(
-                latency_results, colo_results, colo_codes)
+            colo_probed = True
+            # Annotate every row with its colo + round distribution;
+            # per-group filtering happens in group_rows().
+            _all, dist, reasons = colo_probe.apply_colo_filter(
+                latency_results, colo_results, [])
             hist_base["colo_dist"] = dist
-            hist_base["colo_kept"] = len(kept)
             dist_txt = " / ".join(
                 f"{c} {n}" for c, n in sorted(
                     dist.items(), key=lambda kv: -kv[1])) or "无"
             reason_txt = " / ".join(
                 f"{r} {n}" for r, n in sorted(
                     reasons.items(), key=lambda kv: -kv[1]))
-            log(f"COLO 筛选: 延时合格 {len(latency_results)} -> "
-                f"筛后 {len(kept)} (白名单 "
-                f"{','.join(colo_codes) if colo_codes else '未设,仅看分布'}; "
+            log(f"COLO 探测: 延时合格 {len(latency_results)} 个, "
                 f"分布 {dist_txt}"
-                f"{'; 剔除 ' + reason_txt if reason_txt else ''}; "
-                f"追踪 {trace_url})")
-            if colo_codes:
-                latency_results = kept
-                hist_base["candidates_tested"] = len(latency_results)
-                summary["candidates_tested"] = len(latency_results)
-                if not latency_results:
-                    write_pool(candidates, all_latency, isp_tags,
-                               stats.get("sources", {}) or {})
-                    summary["result"] = "error"
-                    return finish(
-                        "colo_empty",
-                        f"COLO 筛选后为空 (白名单 {','.join(colo_codes)}, "
-                        f"分布 {dist_txt}), 本轮中止不更新 DNS")
+                f"{'; 探测失败 ' + reason_txt if reason_txt else ''}; "
+                f"追踪 {trace_url}")
+
+    def group_rows(idx, group, hist):
+        """Rows for one group: ISP filter, then the group's own
+        COLO whitelist over the shared probe results. Fills the
+        group's history colo_filter/colo_kept (colo_dist stays the
+        whole-round distribution from hist_base) and logs the
+        per-group counts. Returns (rows, isp_rows) so callers can
+        tell colo_empty (isp rows existed, filter emptied them)
+        from no_candidates."""
+        codes = group_codes[idx]
+        hist["colo_filter"] = ",".join(codes)
+        isp_rows = filter_by_isp(latency_results, isp_tags, group["isp"])
+        if not colo_probed:
+            hist["colo_kept"] = None
+            return isp_rows, isp_rows
+        kept, _dist, _reasons = colo_probe.apply_colo_filter(
+            isp_rows, colo_results, codes)
+        hist["colo_kept"] = len(kept)
+        log(f"  [{group['name']}] COLO 白名单 "
+            f"{','.join(codes) if codes else '未设(不筛选)'}: "
+            f"延时合格 {len(isp_rows)} -> 筛后 {len(kept)}")
+        return kept, isp_rows
+
     # Persist the pool for the IP池 tab + /api/cfst/run/pool: every
     # candidate with its latest latency (null when unqualified),
     # ISP tags (untagged = usable by every group) and source. The
@@ -604,16 +640,23 @@ def run_round(cfg, mode, dry_run_flag, run_id=""):
             gdir = group_dirs[idx]
             gsum = group_summary(group, gdir)
             summary["groups"].append(gsum)
-            rows = filter_by_isp(latency_results, isp_tags, group["isp"])
             hist = group_hist(group, gdir)
+            rows, isp_rows = group_rows(idx, group, hist)
             hist["candidates_tested"] = len(rows)
             gsum["candidates_tested"] = len(rows)
             if not rows:
                 gsum["result"] = "error"
-                gsum["event"] = "no_candidates"
-                gsum["error"] = (f"分组 {group['name']} 按运营商 "
-                                 f"{group['isp']} 过滤后无合格 IP")
-                hist["event"] = "no_candidates"
+                if isp_rows and group_codes[idx]:
+                    gsum["event"] = "colo_empty"
+                    gsum["error"] = (
+                        f"分组 {group['name']} COLO 筛选后为空 "
+                        f"(白名单 {','.join(group_codes[idx])}), "
+                        f"跳过该组不更新 DNS")
+                else:
+                    gsum["event"] = "no_candidates"
+                    gsum["error"] = (f"分组 {group['name']} 按运营商 "
+                                     f"{group['isp']} 过滤后无合格 IP")
+                hist["event"] = gsum["event"]
                 hist["error"] = gsum["error"]
                 write_hist(hist)
                 continue
@@ -631,6 +674,11 @@ def run_round(cfg, mode, dry_run_flag, run_id=""):
             gsum["event"] = "latency_round"
             write_hist(hist)
         summary["event"] = "latency_round"
+        if summary["groups"] and all(
+                g["result"] == "error" for g in summary["groups"]):
+            summary["result"] = "error"
+            summary["event"] = summary["groups"][0]["event"]
+            summary["error"] = summary["groups"][0]["error"]
         summary["best_ip"] = latency_results[0]["ip"]
         summary["best_latency"] = latency_results[0]["latency"]
         summary["previous_ip"] = summary["groups"][0]["previous_ip"] if summary["groups"] else ""
@@ -647,15 +695,22 @@ def run_round(cfg, mode, dry_run_flag, run_id=""):
         gsum = group_summary(group, gdir)
         summary["groups"].append(gsum)
         hist = group_hist(group, gdir)
-        rows_f = filter_by_isp(latency_results, isp_tags, group["isp"])
+        rows_f, isp_rows = group_rows(idx, group, hist)
         hist["candidates_tested"] = len(rows_f)
         gsum["candidates_tested"] = len(rows_f)
         if not rows_f:
             gsum["result"] = "error"
-            gsum["event"] = "no_candidates"
-            gsum["error"] = (f"分组 {group['name']} 按运营商 "
-                             f"{group['isp']} 过滤后无合格 IP")
-            hist["event"] = "no_candidates"
+            if isp_rows and group_codes[idx]:
+                gsum["event"] = "colo_empty"
+                gsum["error"] = (
+                    f"分组 {group['name']} COLO 筛选后为空 "
+                    f"(白名单 {','.join(group_codes[idx])}), "
+                    f"跳过该组不更新 DNS")
+            else:
+                gsum["event"] = "no_candidates"
+                gsum["error"] = (f"分组 {group['name']} 按运营商 "
+                                 f"{group['isp']} 过滤后无合格 IP")
+            hist["event"] = gsum["event"]
             hist["error"] = gsum["error"]
             write_hist(hist)
             continue
@@ -697,9 +752,9 @@ def run_round(cfg, mode, dry_run_flag, run_id=""):
             cur_info = next((r for r in rows_f if r["ip"] == cur), None)
             if cur_info is not None:
                 selected.append(dict(cur_info))
-            elif colo_codes:
-                # Fail-closed: a current IP that did not pass the
-                # COLO whitelist is not speed-tested as a candidate.
+            elif group_codes[idx]:
+                # Fail-closed: a current IP that did not pass this
+                # group's COLO whitelist is not speed-tested.
                 log(f"  [{group['name']}] 当前 IP {cur} 未过 COLO 筛选, "
                     f"不纳入测速")
             else:
@@ -800,6 +855,9 @@ def run_round(cfg, mode, dry_run_flag, run_id=""):
         summary["speed_single"] = first_ok["speed_single"]
         summary["speed_multi"] = first_ok["speed_multi"]
         summary["event"] = first_ok["event"]
+    elif summary["groups"]:
+        summary["event"] = summary["groups"][0]["event"]
+        summary["error"] = summary["groups"][0]["error"]
     if summary["groups"]:
         summary["previous_ip"] = summary["groups"][0]["previous_ip"]
     return summary

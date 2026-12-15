@@ -62,6 +62,23 @@ class SettingsController extends ApiMutableModelControllerBase
     }
 
     /**
+     * COLO whitelist value check (global default + per-group):
+     * empty is fine (no filtering / inherit), otherwise comma or
+     * space separated 3-letter airport codes. Returns an error
+     * string, or null when valid. The Python side re-validates
+     * and normalizes (uppercase + dedupe).
+     */
+    private function coloFilterError($filter)
+    {
+        $filter = trim((string)$filter);
+        if ($filter !== ''
+            && !preg_match('/^[A-Za-z]{3}([, ]+[A-Za-z]{3})*$/', $filter)) {
+            return '只接受逗号分隔的 3 字母机场码，如 NRT,SIN（留空不筛选/继承默认）';
+        }
+        return null;
+    }
+
+    /**
      * Settings save: reject bad cfpool / COLO values with a
      * field-level message before the base class persists anything.
      * Only fields actually present in the POST are checked, so
@@ -84,11 +101,9 @@ class SettingsController extends ApiMutableModelControllerBase
                 }
             }
             if (isset($probe['colo_filter'])) {
-                $filter = trim((string)$probe['colo_filter']);
-                if ($filter !== ''
-                    && !preg_match('/^[A-Za-z]{3}([, ]+[A-Za-z]{3})*$/', $filter)) {
-                    $validations['cfst.probe.colo_filter'] =
-                        '只接受逗号分隔的 3 字母机场码，如 NRT,SIN（留空不筛选）';
+                $err = $this->coloFilterError($probe['colo_filter']);
+                if ($err !== null) {
+                    $validations['cfst.probe.colo_filter'] = $err;
                 }
             }
             if (isset($probe['colo_trace_url'])) {
@@ -147,17 +162,45 @@ class SettingsController extends ApiMutableModelControllerBase
         return $this->getBase('group', 'groups.group', $uuid);
     }
 
+    /**
+     * Per-group COLO whitelist: reject an invalid value with a
+     * field-level message before add/set persists anything.
+     * Returns a failed-result array, or null when valid/absent.
+     */
+    private function groupColoValidation()
+    {
+        if ($this->request->isPost() && $this->request->hasPost('group')) {
+            $data = $this->request->getPost('group');
+            if (is_array($data) && isset($data['colo_filter'])) {
+                $err = $this->coloFilterError($data['colo_filter']);
+                if ($err !== null) {
+                    return ['result' => 'failed',
+                            'validations' => ['group.colo_filter' => $err]];
+                }
+            }
+        }
+        return null;
+    }
+
     public function addGroupAction()
     {
         if ($this->getModel()->groups->group->count() >= self::MAX_GROUPS) {
             return ['result' => 'failed',
                     'validations' => ['group' => '最多 ' . self::MAX_GROUPS . ' 个分组']];
         }
+        $invalid = $this->groupColoValidation();
+        if ($invalid !== null) {
+            return $invalid;
+        }
         return $this->addBase('group', 'groups.group');
     }
 
     public function setGroupAction($uuid)
     {
+        $invalid = $this->groupColoValidation();
+        if ($invalid !== null) {
+            return $invalid;
+        }
         return $this->setBase('group', 'groups.group', $uuid);
     }
 

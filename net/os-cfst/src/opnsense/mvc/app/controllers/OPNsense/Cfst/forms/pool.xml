@@ -37,9 +37,9 @@
     </field>
     <field>
         <id>cfst.probe.colo_filter</id>
-        <label>COLO 白名单</label>
+        <label>COLO 默认白名单</label>
         <type>text</type>
-        <help>逗号分隔的机场码，如 NRT,SIN（自动大写去重）。留空 = 不筛选。设置后只保留 colo 在白名单内的 IP 进测速，筛后为空当轮中止不更新 DNS。只测延迟模式会展示 colo 分布方便调白名单。</help>
+        <help>逗号分隔的机场码，如 NRT,SIN（自动大写去重）。这是各分组的默认值：分组里填了自己的 COLO 白名单时以分组为准，组内留空继承这里；这里也留空 = 不筛选。某组筛后为空只跳过该组不更新其 DNS。只测延迟模式会展示 colo 分布方便调白名单。</help>
     </field>
     <field>
         <id>cfst.probe.colo_trace_url</id>

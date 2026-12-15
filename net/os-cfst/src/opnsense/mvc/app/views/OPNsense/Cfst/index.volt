@@ -336,6 +336,7 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 <th data-column-id="test_url" data-type="string">测速文件 URL</th>
 <th data-column-id="record_names" data-type="string">记录名</th>
 <th data-column-id="isp" data-type="string" data-formatter="ispFmt">运营商</th>
+<th data-column-id="colo_filter" data-type="string">COLO 白名单</th>
 <th data-column-id="commands" data-width="7em" data-formatter="commands" data-sortable="false">操作</th>
 </tr>
 </thead>

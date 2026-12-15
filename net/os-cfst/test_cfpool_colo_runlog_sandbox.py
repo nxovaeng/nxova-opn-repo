@@ -207,4 +207,141 @@ pool = json.load(open(run_cfst.POOL_PATH))
 assert {r["colo"] for r in pool["ips"]} == {"SIN"}, pool
 print("7 colo_empty fail-closed OK")
 
+# ---------- 8. per-group colo_filter: inherit / override / empty ----------
+# Old config without the group field = inherit (load_groups default).
+_old = run_cfst.load_groups({"groups": [
+    {"name": "tokyo", "test_url": "https://jp/x.bin",
+     "record_names": "a.example.com", "isp": "all"}]})
+assert _old[0]["colo_filter"] == "", _old
+
+_IPS = ["104.16.0.10", "104.16.0.11", "104.16.0.12", "104.16.0.13"]
+_COLOS = {"104.16.0.10": "NRT", "104.16.0.11": "SIN",
+          "104.16.0.12": "LAX", "104.16.0.13": "SIN"}
+_probe_calls = []
+def _fake_colo(ips, url, **k):
+    _probe_calls.append(list(ips))
+    return {ip: {"ip": ip, "colo": _COLOS[ip], "code": "200",
+                 "reason": ""} for ip in ips}
+run_cfst.resolve_candidates.build_candidates = lambda **k: (
+    list(_IPS),
+    {"cname": 0, "vps789": 0, "cfpool": 4, "thirdparty": 0, "seed": 0,
+     "excluded": 0, "skipped_dot1": 0, "skipped_dot0": 0,
+     "isp_tags": {}, "sources": {ip: "cfpool" for ip in _IPS}})
+_tcping.run_probes = _fake_probes
+colo_probe.probe_colos = _fake_colo
+run_cfst.HISTORY_PATH = os.path.join(TMP, "history3.jsonl")
+run_cfst.CACHE_PATH = os.path.join(TMP, "latency_cache3.json")
+def _grp(name, colo=None):
+    g = {"name": name, "test_url": f"https://{name}.example.com/x.bin",
+         "record_names": f"{name}.example.com", "isp": "all"}
+    if colo is not None:
+        g["colo_filter"] = colo
+    return g
+try:
+    # global SIN; tokyo overrides NRT, singapore inherits (no field),
+    # uswest overrides LAX. Probe must run once for the round.
+    cfg = {"preferred_cnames": "", "colo_filter": "SIN",
+           "colo_trace_url": "https://orange.example.com/cdn-cgi/trace",
+           "groups": [_grp("tokyo", "nrt"), _grp("singapore"),
+                      _grp("uswest", "LAX,SJC")]}
+    summary = run_cfst.run_round(cfg, "latency", True,
+                                 run_id="20261215-020000-latency-manual")
+    assert len(_probe_calls) == 1 and len(_probe_calls[0]) == 4, _probe_calls
+    hist = [json.loads(l) for l in open(run_cfst.HISTORY_PATH) if l.strip()]
+    by_group = {r["group"]: r for r in hist}
+    assert by_group["tokyo"]["colo_filter"] == "NRT"
+    assert by_group["tokyo"]["colo_kept"] == 1
+    assert by_group["tokyo"]["best_ip"] == "104.16.0.10"
+    assert by_group["tokyo"]["best_colo"] == "NRT"
+    assert by_group["singapore"]["colo_filter"] == "SIN", "inherit global"
+    assert by_group["singapore"]["colo_kept"] == 2
+    assert by_group["uswest"]["colo_filter"] == "LAX,SJC"
+    assert by_group["uswest"]["colo_kept"] == 1
+    for r in hist:
+        assert r["colo_dist"] == {"NRT": 1, "SIN": 2, "LAX": 1}, r
+        assert r["event"] == "latency_round", r
+    assert summary["result"] == "ok", summary
+
+    # One group filtered empty (XXX): only it is skipped.
+    run_cfst.HISTORY_PATH = os.path.join(TMP, "history4.jsonl")
+    cfg = {"preferred_cnames": "", "colo_filter": "",
+           "colo_trace_url": "https://orange.example.com/cdn-cgi/trace",
+           "groups": [_grp("tokyo", "XXX"), _grp("singapore", "SIN")]}
+    summary = run_cfst.run_round(cfg, "latency", True,
+                                 run_id="20261215-020100-latency-manual")
+    hist = [json.loads(l) for l in open(run_cfst.HISTORY_PATH) if l.strip()]
+    by_group = {r["group"]: r for r in hist}
+    assert by_group["tokyo"]["event"] == "colo_empty", by_group["tokyo"]
+    assert by_group["tokyo"]["colo_kept"] == 0
+    assert by_group["singapore"]["event"] == "latency_round"
+    assert by_group["singapore"]["colo_kept"] == 2
+    assert summary["result"] == "ok", summary
+
+    # All groups empty: round errors, no group proceeds.
+    run_cfst.HISTORY_PATH = os.path.join(TMP, "history5.jsonl")
+    cfg["groups"] = [_grp("tokyo", "XXX"), _grp("singapore", "YYY")]
+    summary = run_cfst.run_round(cfg, "latency", True,
+                                 run_id="20261215-020200-latency-manual")
+    assert summary["result"] == "error" and summary["event"] == "colo_empty", summary
+    hist = [json.loads(l) for l in open(run_cfst.HISTORY_PATH) if l.strip()]
+    assert [r["event"] for r in hist] == ["colo_empty", "colo_empty"], hist
+
+    # No whitelist anywhere (full mode): no probe, no filtering.
+    _probe_calls.clear()
+    run_cfst.HISTORY_PATH = os.path.join(TMP, "history6.jsonl")
+    cfg = {"preferred_cnames": "", "colo_filter": "",
+           "groups": [_grp("tokyo"), _grp("singapore", "")]}
+    summary = run_cfst.run_round(cfg, "latency", True,
+                                 run_id="20261215-020300-latency-manual")
+    hist = [json.loads(l) for l in open(run_cfst.HISTORY_PATH) if l.strip()]
+    assert all(r["colo_filter"] == "" and r["colo_kept"] == 4
+               for r in hist), hist
+
+    # Multi-code region set: any hit keeps the IP (NRT,SIN -> 1+2),
+    # full list recorded in history.
+    run_cfst.HISTORY_PATH = os.path.join(TMP, "history8.jsonl")
+    cfg = {"preferred_cnames": "", "colo_filter": "",
+           "colo_trace_url": "https://orange.example.com/cdn-cgi/trace",
+           "groups": [_grp("tokyo", "nrt, SIN, nrt"),
+                      _grp("uswest", "LAX,SJC,SEA")]}
+    summary = run_cfst.run_round(cfg, "latency", True,
+                                 run_id="20261215-020500-latency-manual")
+    hist = [json.loads(l) for l in open(run_cfst.HISTORY_PATH) if l.strip()]
+    by_group = {r["group"]: r for r in hist}
+    assert by_group["tokyo"]["colo_filter"] == "NRT,SIN", by_group["tokyo"]
+    assert by_group["tokyo"]["colo_kept"] == 3, by_group["tokyo"]
+    assert by_group["uswest"]["colo_filter"] == "LAX,SJC,SEA"
+    assert by_group["uswest"]["colo_kept"] == 1, by_group["uswest"]
+
+    # Invalid group code at runtime: config error naming the group.
+    run_cfst.HISTORY_PATH = os.path.join(TMP, "history7.jsonl")
+    cfg["groups"] = [_grp("tokyo", "NR"), _grp("singapore")]
+    summary = run_cfst.run_round(cfg, "latency", True,
+                                 run_id="20261215-020400-latency-manual")
+    assert summary["event"] == "colo_config_error", summary
+    assert "tokyo" in summary["error"], summary
+finally:
+    run_cfst.resolve_candidates.build_candidates = _orig_build
+    _tcping.run_probes = _orig_probes
+    colo_probe.probe_colos = _orig_colo
+print("8 per-group colo_filter OK")
+
+# ---------- 9. static wiring: model/form/template/controller ----------
+def _read(rel):
+    with open(os.path.join(HERE, rel), encoding="utf-8") as f:
+        return f.read()
+_model = _read("src/opnsense/mvc/app/models/OPNsense/Cfst/Cfst.xml")
+assert "<version>1.3.0</version>" in _model
+assert _model.count("<colo_filter type=") == 2, "global + group field"
+assert "group.colo_filter" in _read(
+    "src/opnsense/mvc/app/controllers/OPNsense/Cfst/forms/groups.xml")
+assert '"colo_filter": {{ _g.colo_filter' in _read(
+    "src/opnsense/service/templates/OPNsense/Cfst/config.json")
+_ctrl = _read("src/opnsense/mvc/app/controllers/OPNsense/Cfst/Api/"
+              "SettingsController.php")
+assert "'group.colo_filter'" in _ctrl and "groupColoValidation" in _ctrl
+assert 'data-column-id="colo_filter"' in _read(
+    "src/opnsense/mvc/app/views/OPNsense/Cfst/index.volt")
+print("9 static wiring OK")
+
 print("ALL OK")

@@ -23,4 +23,10 @@
         <type>dropdown</type>
         <help>该分组的运营商线路，用于在共享 IP 池里筛选候选。选全部则不过滤。</help>
     </field>
+    <field>
+        <id>group.colo_filter</id>
+        <label>COLO 白名单（本组）</label>
+        <type>text</type>
+        <help>逗号分隔的机场码，只保留 colo 在白名单内的 IP 进本组测速/写记录，按地区填多个码、任一命中即保留，如 bestjp 组填 NRT,KIX、bestus 组填美西 LAX,SJC,SEA、bestsg 组填 SIN。留空 = 继承 IP源配置的 COLO 默认白名单；默认也留空则本组不筛选。</help>
+    </field>
 </form>

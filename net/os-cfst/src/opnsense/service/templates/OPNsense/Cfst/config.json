@@ -68,7 +68,8 @@
       "name": {{ _g.name|default('')|tojson }},
       "test_url": {{ _g.test_url|default('')|tojson }},
       "record_names": {{ _g.record_names|default('')|tojson }},
-      "isp": {{ _g.isp|default('all')|tojson }}
+      "isp": {{ _g.isp|default('all')|tojson }},
+      "colo_filter": {{ _g.colo_filter|default('')|tojson }}
     }{{ "," if not loop.last }}
 {% endfor %}
   ]
