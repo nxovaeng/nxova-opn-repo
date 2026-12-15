@@ -393,6 +393,7 @@ def run_round(cfg, mode, dry_run_flag, run_id=""):
         "candidates_tested": 0,
         "best_ip": "",
         "best_latency": None,
+        "best_score": None,
         "speed_single": None,
         "speed_multi": None,
         "changed": False,
@@ -414,6 +415,7 @@ def run_round(cfg, mode, dry_run_flag, run_id=""):
         "best_colo": "",
         "best_ip": "",
         "best_latency": None,
+        "best_score": None,
         "previous_ip": "",
         "speed_single": None,
         "speed_multi": None,
@@ -449,6 +451,7 @@ def run_round(cfg, mode, dry_run_flag, run_id=""):
             "event": "",
             "best_ip": "",
             "best_latency": None,
+            "best_score": None,
             "speed_single": None,
             "speed_multi": None,
             "changed": False,
@@ -773,9 +776,21 @@ def run_round(cfg, mode, dry_run_flag, run_id=""):
                 log(f"  [{group['name']}] {c['ip']}: 测速失败 ({r['err'] or 'code=' + str(r['code'])}){tag}")
             rows.append({"ip": c["ip"], "loss": c["loss"], "latency": c["latency"],
                          "speed": r["speed"], "colo": c.get("colo", "")})
-        # 选优与 decide() 同规则: 速度达标的里面取延迟最低, 无人达标
-        # 时取最快 (多流测速与历史都以这个 best 为准)。
-        best, _q = cf_update.pick_best(rows, speed_min)
+        # 选优与 decide() 同规则: 速度达标的里面按延时+速度加权分
+        # 排序取最高, 无人达标时取最快 (多流测速与历史都以这个
+        # best 为准)。
+        ranked, qualified = cf_update.rank_rows(rows, speed_min)
+        best = ranked[0]
+        top = "; ".join(
+            f"{i + 1}. {r['ip']} {r['latency']:.0f}ms "
+            f"{r['speed']:.2f}MB/s score={cf_update.weighted_score(r):.3f}"
+            f"{' [达标]' if r['speed'] >= speed_min else ''}"
+            for i, r in enumerate(ranked[:3]))
+        if qualified:
+            log(f"  [{group['name']}] 加权排序前 {min(3, len(ranked))}: {top}")
+        else:
+            log(f"  [{group['name']}] 无 IP 速度达标 (>= {speed_min:.1f}MB/s), "
+                f"回落取最快; 前 {min(3, len(ranked))}: {top}")
         if not best or best["speed"] <= 0:
             gsum["result"] = "error"
             gsum["event"] = "best_speed_zero"
@@ -809,10 +824,12 @@ def run_round(cfg, mode, dry_run_flag, run_id=""):
 
         gsum["best_ip"] = best["ip"]
         gsum["best_latency"] = best["latency"]
+        gsum["best_score"] = round(cf_update.weighted_score(best), 4)
         gsum["speed_single"] = round(best["speed"], 2)
         gsum["speed_multi"] = (round(best_multi, 2) if best_multi is not None else None)
         hist["best_ip"] = best["ip"]
         hist["best_latency"] = best["latency"]
+        hist["best_score"] = round(cf_update.weighted_score(best), 4)
         hist["best_colo"] = best.get("colo", "")
         hist["speed_single"] = round(best["speed"], 2)
         hist["speed_multi"] = (round(best_multi, 2) if best_multi is not None else None)
@@ -852,6 +869,7 @@ def run_round(cfg, mode, dry_run_flag, run_id=""):
     if first_ok:
         summary["best_ip"] = first_ok["best_ip"]
         summary["best_latency"] = first_ok["best_latency"]
+        summary["best_score"] = first_ok["best_score"]
         summary["speed_single"] = first_ok["speed_single"]
         summary["speed_multi"] = first_ok["speed_multi"]
         summary["event"] = first_ok["event"]

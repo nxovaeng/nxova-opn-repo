@@ -51,7 +51,7 @@
         <id>cfst.probe.speed_min</id>
         <label>速度达标底线（MB/s）</label>
         <type>text</type>
-        <help>测速轮先在速度达标的里面取延迟最低；当前 IP 速度跌破此值时绕过冷却期强行切走。</help>
+        <help>测速轮先在速度达标的里面按延时与速度加权分（0.6 速度 + 0.4 延时）排序取最高；当前 IP 速度跌破此值时绕过冷却期强行切走。</help>
     </field>
     <field>
         <id>cfst.probe.latency_cache_minutes</id>

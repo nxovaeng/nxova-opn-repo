@@ -450,12 +450,50 @@ assert [r["latency"] for r in sel5] == [70, 75, 80, 85, 90, 110, 120, 130, 170, 
 assert len(sel5) == 10
 print("13a select_bands OK")
 
-# pick_best: qualified -> lowest latency, not fastest
+# pick_best: qualified -> highest weighted score (0.6 speed + 0.4
+# latency, saturated norms; speed MB/s -> Mbps x8). 80ms/5MB/s
+# scores 0.6222 > 60ms/3MB/s 0.5773, so the faster-but-slower-
+# latency row wins (old lowest-latency rule picked 2.2.2.2).
 rows5 = [{"ip": "1.1.1.1", "latency": 80.0, "speed": 5.0},
          {"ip": "2.2.2.2", "latency": 60.0, "speed": 3.0},
          {"ip": "3.3.3.3", "latency": 50.0, "speed": 1.0}]
 best, q = cf_update.pick_best(rows5, 2.0)
-assert best["ip"] == "2.2.2.2" and q is True
+assert best["ip"] == "1.1.1.1" and q is True
+assert abs(cf_update.weighted_score(rows5[0]) - 0.6222) < 1e-4
+assert abs(cf_update.weighted_score(rows5[1]) - 0.5773) < 1e-4
+# high speed + high latency beats low speed + low latency when the
+# speed gap is big: 250ms/10MB/s 0.5943 > 60ms/3MB/s 0.5773
+hi = [{"ip": "1.0.0.1", "latency": 250.0, "speed": 10.0},
+      {"ip": "1.0.0.2", "latency": 60.0, "speed": 3.0}]
+best, q = cf_update.pick_best(hi, 2.0)
+assert best["ip"] == "1.0.0.1" and q is True
+# ...but a moderate speed edge does not overcome a big latency
+# gap: 300ms/6MB/s 0.5235 < 70ms/4MB/s 0.6045
+lo = [{"ip": "1.0.0.3", "latency": 300.0, "speed": 6.0},
+      {"ip": "1.0.0.4", "latency": 70.0, "speed": 4.0}]
+best, q = cf_update.pick_best(lo, 2.0)
+assert best["ip"] == "1.0.0.4" and q is True
+# speed_min floor beats score: unqualified 30ms/1.9MB/s scores
+# 0.5668, qualified 290ms/2.0MB/s only 0.3692, qualified still wins
+floor = [{"ip": "1.0.0.5", "latency": 30.0, "speed": 1.9},
+         {"ip": "1.0.0.6", "latency": 290.0, "speed": 2.0}]
+best, q = cf_update.pick_best(floor, 2.0)
+assert best["ip"] == "1.0.0.6" and q is True
+ranked, q = cf_update.rank_rows(floor, 2.0)
+assert [r["ip"] for r in ranked] == ["1.0.0.6", "1.0.0.5"] and q is True
+# score monotonicity: faster is better, lower latency is better,
+# saturation keeps extremes bounded in (0, 1)
+base = {"ip": "x", "latency": 100.0, "speed": 2.5}  # 20Mbps/100ms
+assert abs(cf_update.weighted_score(base) - 0.5) < 1e-9
+assert cf_update.weighted_score({**base, "speed": 5.0}) > 0.5
+assert cf_update.weighted_score({**base, "speed": 1.25}) < 0.5
+assert cf_update.weighted_score({**base, "latency": 50.0}) > 0.5
+assert cf_update.weighted_score({**base, "latency": 200.0}) < 0.5
+extreme = cf_update.weighted_score({"ip": "x", "latency": 1.0, "speed": 125.0})
+assert 0.9 < extreme < 1.0
+# unknown latency (0) is neutral 100ms, not a perfect score
+assert abs(cf_update.weighted_score({"ip": "x", "latency": 0.0, "speed": 2.5})
+           - 0.5) < 1e-9
 # nobody qualified -> fastest fallback
 rows6 = [{"ip": "1.1.1.1", "latency": 50.0, "speed": 1.5},
          {"ip": "2.2.2.2", "latency": 80.0, "speed": 1.0}]
@@ -472,18 +510,19 @@ cf_update.save_json(os.path.join(gdir, "current.json"),
 cf_update.set_config({"SPEED_MIN": "2.0", "MIN_IMPROVE_RATIO": "0.20",
                       "UPDATE_COOLDOWN_SECONDS": "3600", "LOSS_MAX": "0.2",
                       "UPDATE_ENABLED": "false", "CF_RECORD_NAME": "t.example.com"})
-# candidate 70ms/3.0 beats current 100ms/5.0 on latency (30% lower) -> switch
+# candidate 70ms/6.0 outscores current 100ms/5.0 (0.6588 > 0.6000)
+# and latency is 30% lower -> switch
 rows7 = [{"ip": "9.9.9.9", "loss": 0.0, "latency": 100.0, "speed": 5.0},
-         {"ip": "2.2.2.2", "loss": 0.0, "latency": 70.0, "speed": 3.0},
+         {"ip": "2.2.2.2", "loss": 0.0, "latency": 70.0, "speed": 6.0},
          {"ip": "4.4.4.4", "loss": 0.0, "latency": 90.0, "speed": 4.0}]
 code, entry = cf_update.decide(rows7, mode="speed", dry_run=True,
                                state_dir=gdir, audit=False)
 print("13c decide:", entry.get("event"), entry.get("best_ip"), entry.get("pick_rule"))
 assert entry["event"] == "dry_run_would_update" and entry["best_ip"] == "2.2.2.2"
-assert entry["pick_rule"] == "latency_among_qualified"
-# best only 5% lower latency -> below threshold, no switch
-rows8 = [{"ip": "9.9.9.9", "loss": 0.0, "latency": 100.0, "speed": 5.0},
-         {"ip": "3.3.3.3", "loss": 0.0, "latency": 95.0, "speed": 4.0}]
+assert entry["pick_rule"] == "weighted_score" and entry["best_score"] == 0.6588
+# weighted best only 5% lower latency -> below threshold, no switch
+rows8 = [{"ip": "9.9.9.9", "loss": 0.0, "latency": 100.0, "speed": 3.0},
+         {"ip": "3.3.3.3", "loss": 0.0, "latency": 95.0, "speed": 6.0}]
 code, entry = cf_update.decide(rows8, mode="speed", dry_run=True,
                                state_dir=gdir, audit=False)
 print("13d decide:", entry.get("event"), entry.get("best_ip"))

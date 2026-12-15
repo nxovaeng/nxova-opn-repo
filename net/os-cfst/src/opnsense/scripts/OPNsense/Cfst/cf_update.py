@@ -2,8 +2,9 @@
 """
 优选 IP 决策引擎 + Cloudflare DNS 智能更新 (防抖、容灾、告警增强版):
 1. 结果解析与防抖决策:
-   - 速度达标后取最低延迟: 测速轮先在速度 >= SPEED_MIN 的里面取
-     延迟最低者, 延迟优势须达到阈值 (默认比当前低 20%) 才允许触发
+   - 延时与速度加权排序: 测速轮先在速度 >= SPEED_MIN 的里面按
+     加权分 (0.6 速度 + 0.4 延时, 饱和归一) 取最高者, 延迟优势
+     须达到阈值 (默认比当前低 20%) 才允许触发
      切换; 无人达标时仍取最快 (靠劣化逃生兜底);
    - 冷却时间保护 (默认 1 小时), 避免频繁 DNS 震荡;
    - 劣化逃生通道: 当检测到当前 IP 丢包超标、连接中断或速度跌破最低底线 (SPEED_MIN) 时, 立即绕过冷却期强行切到最优 IP;
@@ -249,16 +250,57 @@ def select_bands(rows, bands=SPEED_BANDS):
     return selected
 
 
-def pick_best(rows, speed_min=2.0):
-    """Speed-qualified first, then lowest latency (not fastest):
-    among rows with speed >= speed_min take the lowest latency.
-    If nobody meets the floor, fall back to the fastest row so the
-    round still tries to improve on a bad path. Returns
-    (best_row, speed_qualified_bool)."""
+# 延时与速度加权排序 (预设写死, 不加配置字段): 饱和归一避免极端值
+# 主导。速度在代码里是 MB/s, 公式按 Mbps 计 (x8): 20Mbps 处
+# speed_norm=0.5; 延时 100ms 处 latency_norm=0.5。
+# score = 0.6*speed_norm + 0.4*latency_norm, 越高越好。
+SCORE_SPEED_WEIGHT = 0.6
+SCORE_LATENCY_WEIGHT = 0.4
+SCORE_SPEED_HALF_MBPS = 20.0
+SCORE_LATENCY_HALF_MS = 100.0
+
+
+def weighted_score(row):
+    """Weighted latency+speed score in (0, 1). Unknown latency
+    (<=0, e.g. a forced-in current IP that missed the latency
+    round) counts as the 100ms neutral point instead of a free
+    perfect score."""
+    speed_mbps = max(row.get("speed") or 0.0, 0.0) * 8.0
+    latency = row.get("latency") or 0.0
+    if latency <= 0:
+        latency = SCORE_LATENCY_HALF_MS
+    speed_norm = speed_mbps / (speed_mbps + SCORE_SPEED_HALF_MBPS)
+    latency_norm = SCORE_LATENCY_HALF_MS / (SCORE_LATENCY_HALF_MS + latency)
+    return (SCORE_SPEED_WEIGHT * speed_norm
+            + SCORE_LATENCY_WEIGHT * latency_norm)
+
+
+def rank_rows(rows, speed_min=2.0):
+    """Selection order for the speed-probed candidates. The
+    speed_min floor comes first: qualified rows rank by weighted
+    score descending (unqualified rows trail, also by score, for
+    the top-3 log). If nobody is qualified the order is fastest
+    first, matching the pick_best fallback. Returns
+    (ordered_rows, any_qualified)."""
     qualified = [r for r in rows if (r.get("speed") or 0.0) >= speed_min]
     if qualified:
-        return min(qualified, key=lambda r: r["latency"]), True
-    return max(rows, key=lambda r: r["speed"]), False
+        qids = {id(r) for r in qualified}
+        rest = [r for r in rows if id(r) not in qids]
+        ordered = (sorted(qualified, key=weighted_score, reverse=True)
+                   + sorted(rest, key=weighted_score, reverse=True))
+        return ordered, True
+    return sorted(rows, key=lambda r: r.get("speed") or 0.0,
+                  reverse=True), False
+
+
+def pick_best(rows, speed_min=2.0):
+    """Among speed-qualified rows (speed >= speed_min) take the
+    highest weighted latency+speed score. If nobody meets the
+    floor, fall back to the fastest row so the round still tries
+    to improve on a bad path. Returns
+    (best_row, speed_qualified_bool)."""
+    ordered, qualified = rank_rows(rows, speed_min)
+    return ordered[0], qualified
 
 
 def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
@@ -355,13 +397,14 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
         return 0, entry
 
     # === 测速轮 (mode=speed) ===
-    # 选优: 速度达标 (>= SPEED_MIN) 的里面取延迟最低; 无人达标时仍取
-    # 最快 (靠劣化逃生/防抖兜底, 不让一轮白跑)。
+    # 选优: 速度达标 (>= SPEED_MIN) 的里面按延时+速度加权分排序取
+    # 最高; 无人达标时仍取最快 (靠劣化逃生/防抖兜底, 不让一轮白跑)。
     speed_min = float(env("SPEED_MIN", "2.0"))  # 速度达标底线 MB/s
     best, speed_qualified = pick_best(rows, speed_min)
     entry.update({"best_ip": best["ip"], "best_speed": best["speed"], "best_latency": best["latency"],
+                  "best_score": round(weighted_score(best), 4),
                   "records": names,
-                  "pick_rule": "latency_among_qualified" if speed_qualified else "fastest_fallback"})
+                  "pick_rule": "weighted_score" if speed_qualified else "fastest_fallback"})
 
     if best["speed"] <= 0:
         entry["event"] = "best_speed_zero"
@@ -420,7 +463,7 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
             degrade_reason = f"当前在用 IP {cur_ip} 速度发生断崖式下跌 ({cur_row['speed']:.2f} < {speed_min:.1f} MB/s)"
 
     # 3. 防抖检查: 若当前 IP 健康且新 IP 延迟优势未达到阈值, 拒绝更新。
-    # 选优已改为“速度达标后取最低延迟”, 防抖比较延迟而非速度。
+    # 选优是加权分排序, 防抖仍比较延迟 (健康当前 IP 不轻易切换)。
     # 当前 IP 延迟未知 (latency=0, 未进延迟轮) 时跳过本步。
     ratio = float(env("MIN_IMPROVE_RATIO", "0.20"))
     if not degraded and cur_row and cur_row["latency"] > 0:
