@@ -218,7 +218,19 @@ if (v === null || v === undefined || v === '') return '<span class="text-muted">
 return escHtml(String(v)) + ' MB/s';
 },
 eventFmt: function(column, row) {
-return '<span class="label label-default">' + escHtml(row.event || '') + '</span>';
+// 事件列只分手动/定时; 详细 event 进备注列小字 (见 errorFmt)
+var t = row.trigger;
+if (t !== 'manual' && t !== 'cron') {
+t = (row.run_id && /-cron$/.test(row.run_id))? 'cron': 'manual';
+}
+return '<span class="label ' + (t === 'cron'? 'label-info': 'label-default')
++ '">' + (t === 'cron'? '定时': '手动') + '</span>';
+},
+errorFmt: function(column, row) {
+var parts = [];
+if (row.event) { parts.push('<span class="text-muted">' + escHtml(row.event) + '</span>'); }
+if (row.error) { parts.push(escHtml(row.error)); }
+return parts.length? parts.join(' '): '<span class="text-muted">—</span>';
 },
 coloFmt: function(column, row) {
 var parts = [];
@@ -407,13 +419,13 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 <tr>
 <th data-column-id="ts" data-type="numeric" data-formatter="tsFmt">时间</th>
 <th data-column-id="group" data-type="string" data-formatter="groupFmt">分组</th>
-<th data-column-id="event" data-type="string" data-formatter="eventFmt">事件</th>
+<th data-column-id="trigger" data-type="string" data-formatter="eventFmt">事件</th>
 <th data-column-id="best_ip" data-type="string">最优 IP</th>
 <th data-column-id="speed_single" data-type="numeric" data-formatter="speedFmt">单流速度</th>
 <th data-column-id="speed_multi" data-type="numeric" data-formatter="speedFmt">多流速度</th>
 <th data-column-id="changed" data-type="string" data-formatter="changedFmt">DNS</th>
 <th data-column-id="best_colo" data-type="string" data-formatter="coloFmt">COLO</th>
-<th data-column-id="error" data-type="string">备注</th>
+<th data-column-id="error" data-type="string" data-formatter="errorFmt">备注</th>
 <th data-column-id="run_id" data-type="string" data-formatter="logFmt" data-sortable="false">日志</th>
 </tr>
 </thead>

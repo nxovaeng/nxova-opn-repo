@@ -223,21 +223,95 @@ def create_record(zone_id, name, ip):
     return cf_api("POST", f"/zones/{zone_id}/dns_records", body)
 
 
+def delete_record(zone_id, record_id):
+    return cf_api("DELETE", f"/zones/{zone_id}/dns_records/{record_id}")
+
+
+def reconcile_records(zone_id, name, ips):
+    """Make the A-record set under `name` exactly `ips` (the name
+    is plugin-managed): keep records already pointing at a wanted
+    IP, patch surplus records onto missing IPs, create the rest,
+    delete leftovers. All proxied=false. Returns the old IP list."""
+    recs = get_records(zone_id, name)
+    old_ips = [r["content"] for r in recs]
+    want = list(dict.fromkeys(ips))
+    have = {}
+    surplus = []
+    for r in recs:
+        if r["content"] in want and r["content"] not in have:
+            have[r["content"]] = r
+        else:
+            surplus.append(r)
+    for ip in want:
+        if ip in have:
+            continue
+        if surplus:
+            patch_record(zone_id, surplus.pop(0)["id"], name, ip)
+        else:
+            create_record(zone_id, name, ip)
+    for r in surplus:
+        delete_record(zone_id, r["id"])
+    return old_ips
+
+
+def state_ips(state):
+    """Current/previous IP set from a state dict: new `ips` list,
+    legacy single `ip` wrapped. Order preserved, deduped."""
+    ips = state.get("ips") if isinstance(state, dict) else None
+    if isinstance(ips, list) and ips:
+        return list(dict.fromkeys(str(i) for i in ips if i))
+    ip = state.get("ip") if isinstance(state, dict) else None
+    return [ip] if ip else []
+
+
 # 延迟分档抽查 (与 run_cfst.py 的测速选人配套):
-# 免费节点最低延迟基本在 70ms 以上, 延迟最低的 IP 大家都挑, 晚上
-# 高峰带宽被挤低, 所以测速不再只取延迟最低的前 N 个。按延迟分档
-# 抽查: <100ms 抽 5 个, 100~160ms 抽 3 个, 160~300ms 抽 2 个,
-# 共 10 个 (第三方 24 小时监测池进来后 <100ms 一档就有约 250 个
-# 候选, 只抽 3 个样本太小; 50MB 单流测速流量可接受)。
-SPEED_BANDS = ((100, 5), (160, 3), (300, 2))
+# 只能筛选客户端到边缘这一段, 边缘到源站无法干预, 样本太小容易
+# 挑到当下挤的 IP, 所以多测一些: 筛后有效候选 <=20 个全部测速;
+# >20 个按延迟分档抽样 20 个 (<100ms 抽 10 个, 100~160ms 抽 6 个,
+# 160~300ms 抽 4 个; 延迟最低的 IP 大家都挑、晚上高峰带宽被挤低,
+# 分档保留多样性而不是只取最低延迟前 20)。某档不够缺额向下一档
+# 顺延; 三档合计仍不足 20 (如大量 >300ms) 时从剩余按延迟升序
+# 补足到 20。
+SPEED_BANDS = ((100, 10), (160, 6), (300, 4))
+SPEED_SAMPLE_MAX = 20
 
 
-def select_bands(rows, bands=SPEED_BANDS):
-    """From latency-ascending rows, take the lowest-latency `quota`
-    from each band. A band that cannot fill its quota passes the
-    shortfall to the next band (higher latency); the last band's
-    shortfall is simply dropped. Returns the selected rows, still
-    latency-ascending."""
+def select_bands(rows, bands=SPEED_BANDS, sample_max=SPEED_SAMPLE_MAX,
+                 priority_ips=(), priority_max=10):
+    """Speed-probe sample from latency-ascending rows.
+
+    At most `sample_max` rows: all of them. More: cached
+    qualified IPs from last round (`priority_ips`, best first)
+    that still pass this round's filters take up to
+    `priority_max` slots; the rest is filled by lowest-latency
+    `quota` from each band, a band that cannot fill its quota
+    passing the shortfall to the next band; if the bands still
+    yield too few (e.g. most rows >300ms), fill from the
+    remainder latency-ascending. Returns latency-ascending."""
+    if len(rows) <= sample_max:
+        return list(rows)
+    by_ip = {r["ip"]: r for r in rows}
+    prio = [by_ip[ip] for ip in dict.fromkeys(priority_ips)
+            if ip in by_ip][:priority_max]
+    if prio:
+        chosen = {id(r) for r in prio}
+        rest = [r for r in rows if id(r) not in chosen]
+        fill = select_bands(rest, bands, sample_max - len(prio))
+        return sorted(prio + fill, key=lambda r: r["latency"])
+    # Scale band quotas when filling a smaller remainder (cache
+    # priority took some slots): 10 slots -> 5/3/2, etc.
+    total_quota = sum(q for _u, q in bands)
+    if sample_max != total_quota:
+        scaled = []
+        used = 0
+        for i, (upper, quota) in enumerate(bands):
+            if i == len(bands) - 1:
+                q = sample_max - used
+            else:
+                q = round(quota * sample_max / total_quota)
+                used += q
+            scaled.append((upper, max(q, 0)))
+        bands = tuple(scaled)
     selected = []
     carry = 0
     for i, (upper, quota) in enumerate(bands):
@@ -247,7 +321,12 @@ def select_bands(rows, bands=SPEED_BANDS):
         take = in_band[:need]
         selected.extend(take)
         carry = need - len(take)
-    return selected
+    if len(selected) < sample_max:
+        chosen = {id(r) for r in selected}
+        rest = sorted((r for r in rows if id(r) not in chosen),
+                      key=lambda r: r["latency"])
+        selected.extend(rest[:sample_max - len(selected)])
+    return sorted(selected, key=lambda r: r["latency"])
 
 
 # 延时与速度加权排序 (预设写死, 不加配置字段): 饱和归一避免极端值
@@ -303,6 +382,22 @@ def pick_best(rows, speed_min=2.0):
     return ordered[0], qualified
 
 
+# DNS 每组写加权排序前 2 个 (两条 A 记录); 其余达标候选进
+# qualified_cache 下轮优先测 (run_cfst.py)。
+DNS_WRITE_COUNT = 2
+
+
+def pick_top(rows, speed_min=2.0, count=DNS_WRITE_COUNT):
+    """Rows to write to DNS: top `count` speed-qualified by
+    weighted score (1 when only one qualifies); nobody qualified
+    -> fastest one only. Returns (target_rows, qualified_bool)."""
+    ordered, qualified = rank_rows(rows, speed_min)
+    if not qualified:
+        return ordered[:1], False
+    return [r for r in ordered
+            if (r.get("speed") or 0.0) >= speed_min][:count], True
+
+
 def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
              audit=True, record_names=None):
     """Decision engine (library entry).
@@ -317,8 +412,9 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
     record_names=None means: the single legacy record from
     CF_RECORD_NAME. When a list is given, the decision runs once and
     the update step applies it to every name (all proxied=false
-    grey-cloud A records); state is still one file per group
-    (previous.json keeps the FIRST record's old IP).
+    grey-cloud A records, top-2 IPs per name, reconciled as a
+    set); state is still one file per group (previous.json keeps
+    the FIRST record name's old IP set).
     """
     if state_dir:
         set_state_dir(state_dir)
@@ -330,8 +426,8 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
     record_name = env("CF_RECORD_NAME")
     # Target record names: an explicit list (multi-group) wins,
     # otherwise the single legacy name. `primary` (first name) is
-    # used for the current-IP sync and rollback, which are
-    # single-record operations; the update step loops over all names.
+    # used for the current-IP sync and rollback; the update step
+    # reconciles every name to the same target IP set.
     names = list(record_names) if record_names else (
         [record_name] if record_name else [])
     primary = names[0] if names else record_name
@@ -347,28 +443,31 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
     # === 回滚处理 ===
     if rollback:
         prev = load_json(prev_file)
-        prev_ip = prev.get("ip")
-        if not prev_ip:
+        prev_ips = state_ips(prev)
+        if not prev_ips:
             log(f"没有可回滚的旧记录 (未在 {prev_file} 找到有效 IP)")
             return 1, {"event": "rollback_no_previous"}
         if dry:
-            log(f"[dry-run] 将把 {primary} 回滚为上一次的在用 IP: {prev_ip}")
-            return 0, {"event": "rollback_dry_run", "to": prev_ip}
+            log(f"[dry-run] 将把 {primary} 回滚为上一次的在用 IP 集合: "
+                f"{', '.join(prev_ips)}")
+            return 0, {"event": "rollback_dry_run", "to": prev_ips}
         zid = get_zone_id()
-        recs = get_records(zid, primary)
-        old_ip = recs[0]["content"] if recs else None
-        if recs:
-            patch_record(zid, recs[0]["id"], primary, prev_ip)
-        else:
-            create_record(zid, primary, prev_ip)
-        log(f"已成功回滚: {primary} 从 {old_ip} -> {prev_ip}")
-        # 将原当前值暂存为 previous 以支持反复对滚
-        if old_ip:
-            save_json(prev_file, {"ip": old_ip, "rolled_back_at": int(time.time())})
-        save_json(state_file, {"ip": prev_ip, "updated_at": int(time.time()), "event": "rollback"})
-        entry = {"ts": int(time.time()), "event": "rollback", "from": old_ip, "to": prev_ip}
+        old_ips = reconcile_records(zid, primary, prev_ips)
+        log(f"已成功回滚: {primary} 从 {', '.join(old_ips) or '(无)'} "
+            f"-> {', '.join(prev_ips)}")
+        # 将原当前集合暂存为 previous 以支持反复对滚
+        if old_ips:
+            save_json(prev_file, {"ips": old_ips, "ip": old_ips[0],
+                                  "rolled_back_at": int(time.time())})
+        save_json(state_file, {"ips": prev_ips, "ip": prev_ips[0],
+                               "updated_at": int(time.time()),
+                               "event": "rollback"})
+        entry = {"ts": int(time.time()), "event": "rollback",
+                 "from": old_ips, "to": prev_ips}
         _audit(entry)
-        send_notify(f"优选 IP 已回滚: {primary}", f"域名 {primary} 已从 {old_ip} 回滚至 {prev_ip}")
+        send_notify(f"优选 IP 已回滚: {primary}",
+                    f"域名 {primary} 已从 {', '.join(old_ips)} "
+                    f"回滚至 {', '.join(prev_ips)}")
         return 0, entry
 
     rows = rows or []
@@ -384,7 +483,8 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
     if mode == "latency":
         best = min(rows, key=lambda r: r["latency"])
         entry.update({"best_latency_ip": best["ip"], "best_latency": best["latency"]})
-        cur_ip = state.get("ip")
+        cur_ips = state_ips(state)
+        cur_ip = cur_ips[0] if cur_ips else None
         if cur_ip:
             cur = next((r for r in rows if r["ip"] == cur_ip), None)
             if cur is None or cur["loss"] > float(env("LOSS_MAX", "0.2")):
@@ -400,9 +500,13 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
     # 选优: 速度达标 (>= SPEED_MIN) 的里面按延时+速度加权分排序取
     # 最高; 无人达标时仍取最快 (靠劣化逃生/防抖兜底, 不让一轮白跑)。
     speed_min = float(env("SPEED_MIN", "2.0"))  # 速度达标底线 MB/s
-    best, speed_qualified = pick_best(rows, speed_min)
+    targets, speed_qualified = pick_top(rows, speed_min)
+    best = targets[0]
+    target_ips = [r["ip"] for r in targets]
     entry.update({"best_ip": best["ip"], "best_speed": best["speed"], "best_latency": best["latency"],
                   "best_score": round(weighted_score(best), 4),
+                  "second_ip": target_ips[1] if len(target_ips) > 1 else "",
+                  "written_ips": target_ips,
                   "records": names,
                   "pick_rule": "weighted_score" if speed_qualified else "fastest_fallback"})
 
@@ -412,61 +516,73 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
         log("最优 IP 下载速度为 0, 本轮不更新 (请优先排查源站测速 URL 是否可访问或被安全策略拦截)")
         return 0, entry
 
-    cur_ip = state.get("ip")
+    cur_ips = state_ips(state)
     # 如果本地没有当前 IP 状态记录, 尝试自动向 Cloudflare 查询以同步基准
-    if not cur_ip and primary and not dry:
+    if not cur_ips and primary and not dry:
         try:
             zid = get_zone_id()
             recs = get_records(zid, primary)
             if recs:
-                cur_ip = recs[0]["content"]
-                log(f"检测到本地缺少 current.json 记录, 已从 Cloudflare 同步当前在用 IP: {cur_ip}")
-                state["ip"] = cur_ip
+                cur_ips = list(dict.fromkeys(r["content"] for r in recs))
+                log(f"检测到本地缺少 current.json 记录, 已从 Cloudflare "
+                    f"同步当前在用 IP 集合: {', '.join(cur_ips)}")
+                state["ips"] = cur_ips
         except Exception as e:
             log(f"查询 Cloudflare 现有解析失败 ({e}), 本轮将以首个最优 IP 为准")
+    cur_ip = cur_ips[0] if cur_ips else None
+    cur_rows = [next((r for r in rows if r["ip"] == ip), None)
+                for ip in cur_ips]
+    # 防抖比较的代表行: 在用集合里本轮测到的最优者
+    measured_cur = [r for r in cur_rows if r is not None]
+    cur_row = max(measured_cur, key=weighted_score) if measured_cur else None
 
-    cur_row = next((r for r in rows if r["ip"] == cur_ip), None) if cur_ip else None
-
-    # 1. 最优 IP 就是当前 IP
-    if cur_ip and cur_ip == best["ip"]:
+    # 1. 目标集合与当前在用集合相同 -> 不更新
+    if cur_ips and set(cur_ips) == set(target_ips):
         entry["event"] = "already_best"
         _audit(entry)
         save_json(state_file, {
+            "ips": target_ips,
             "ip": best["ip"],
             "speed": best["speed"],
             "latency": best["latency"],
             "updated_at": state.get("updated_at", int(time.time()))
         })
-        log(f"当前在用 IP {best['ip']} 依然是最优选择 ({best['speed']:.2f} MB/s), 维持不变")
+        log(f"当前在用 IP 集合 {', '.join(cur_ips)} 依然是最优选择, 维持不变")
         return 0, entry
 
-    # 2. 判断当前 IP 是否发生明显劣化
+    # 2. 判断当前 IP 是否发生明显劣化 (集合语义: 任一在用 IP
+    # 劣化即放行更新, 把坏的那条换掉)
     loss_max = float(env("LOSS_MAX", "0.2"))
     degraded = False
     degrade_reason = ""
 
-    if cur_ip:
-        if cur_row is None:
+    for ip, row in zip(cur_ips, cur_rows):
+        if row is None:
             degraded = True
-            degrade_reason = f"当前在用 IP {cur_ip} 彻底无法连通 (丢包或超时)"
-        elif cur_row["loss"] > loss_max:
+            degrade_reason = f"当前在用 IP {ip} 彻底无法连通 (丢包或超时)"
+        elif row["loss"] > loss_max:
             degraded = True
-            degrade_reason = f"当前在用 IP {cur_ip} 丢包率超标 ({cur_row['loss']:.0%} > {loss_max:.0%})"
-        elif cur_row["speed"] <= 0:
+            degrade_reason = f"当前在用 IP {ip} 丢包率超标 ({row['loss']:.0%} > {loss_max:.0%})"
+        elif row["speed"] <= 0:
             degraded = True
-            degrade_reason = f"当前在用 IP {cur_ip} 下载失败 (速度=0)"
-        elif cur_row["speed"] < speed_min and (
+            degrade_reason = f"当前在用 IP {ip} 下载失败 (速度=0)"
+        elif row["speed"] < speed_min and (
                 speed_qualified or best["speed"] >= speed_min * 2):
             # 速度已达标的 best 一定 >= SPEED_MIN, 逃生条件直接成立;
             # 无人达标时仍沿用旧条件 (最快者须 >= 2 倍底线才值得逃生)。
             degraded = True
-            degrade_reason = f"当前在用 IP {cur_ip} 速度发生断崖式下跌 ({cur_row['speed']:.2f} < {speed_min:.1f} MB/s)"
+            degrade_reason = f"当前在用 IP {ip} 速度发生断崖式下跌 ({row['speed']:.2f} < {speed_min:.1f} MB/s)"
+        if degraded:
+            break
 
     # 3. 防抖检查: 若当前 IP 健康且新 IP 延迟优势未达到阈值, 拒绝更新。
     # 选优是加权分排序, 防抖仍比较延迟 (健康当前 IP 不轻易切换)。
     # 当前 IP 延迟未知 (latency=0, 未进延迟轮) 时跳过本步。
     ratio = float(env("MIN_IMPROVE_RATIO", "0.20"))
-    if not degraded and cur_row and cur_row["latency"] > 0:
+    # 主 IP 未变、只是第二名轮换时不套延时优势阈值 (集合语义);
+    # 冷却仍适用, 劣化逃生仍优先。
+    primary_unchanged = best["ip"] in cur_ips
+    if not degraded and not primary_unchanged and cur_row and cur_row["latency"] > 0:
         if best["latency"] >= cur_row["latency"] * (1.0 - ratio):
             entry["event"] = "improve_below_threshold"
             entry["current_latency"] = cur_row["latency"]
@@ -478,7 +594,7 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
     # 3b. 多流否决: 单流最优, 但多流下当前 IP 反而明显更快时拒绝切换。
     # 单流测速与真实多连接体验脱节是"换上去效果不好"的已知成因, 多流
     # 数据存在时以多流为准。无多流数据 (CSV 旧路径) 时本步自动跳过。
-    if not degraded and cur_row:
+    if not degraded and not primary_unchanged and cur_row:
         best_multi = best.get("speed_multi") or 0.0
         cur_multi = cur_row.get("speed_multi") or 0.0
         if best_multi > 0 and cur_multi > 0 and cur_multi > best_multi * (1.0 + ratio):
@@ -508,8 +624,10 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
     if dry:
         entry["event"] = "dry_run_would_update"
         _audit(entry)
-        log(f"[影子/dry-run] 将把 {', '.join(names) or '(未配记录名)'} 从 {cur_ip or '(无)'} 更新为 {best['ip']} "
-            f"({best['speed']:.2f} MB/s, {best['latency']:.0f}ms), 未调用 Cloudflare API")
+        log(f"[影子/dry-run] 将把 {', '.join(names) or '(未配记录名)'} 从 "
+            f"{', '.join(cur_ips) or '(无)'} 更新为 {', '.join(target_ips)} "
+            f"(最优 {best['speed']:.2f} MB/s, {best['latency']:.0f}ms), "
+            f"未调用 Cloudflare API")
         return 0, entry
 
     if not names:
@@ -519,30 +637,25 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
         return 0, entry
 
     zid = get_zone_id()
-    # 决策只跑一次, 更新步骤对每个记录名各做一次
-    # get_records -> patch_record 或 create_record (均为 proxied=false
-    # 的灰云 A 记录)。previous.json 只记首条记录的旧 IP。
-    first_old_ip = None
+    # 决策只跑一次, 更新步骤对每个记录名做集合对账 (增/改/删多余,
+    # 均为 proxied=false 灰云 A 记录)。previous.json 只记首条
+    # 记录名的旧集合。
+    first_old_ips = []
     for idx, nm in enumerate(names):
-        recs = get_records(zid, nm)
-        old_ip = recs[0]["content"] if recs else None
+        old_ips = reconcile_records(zid, nm, target_ips)
         if idx == 0:
-            first_old_ip = old_ip
-        if len(recs) > 1:
-            log(f"警告: 发现 {nm} 存在 {len(recs)} 条同名 A 记录, 将更新首条记录")
-        if old_ip == best["ip"]:
-            log(f"Cloudflare DNS 实际已指向 {best['ip']}, 直接同步本地状态 ({nm})")
-        elif recs:
-            patch_record(zid, recs[0]["id"], nm, best["ip"])
-        else:
-            create_record(zid, nm, best["ip"])
-    old_ip = first_old_ip
+            first_old_ips = old_ips
+        log(f"{nm}: {', '.join(old_ips) or '(新建)'} -> "
+            f"{', '.join(target_ips)}")
+    old_ip = first_old_ips[0] if first_old_ips else None
 
-    # 仅当 IP 发生实质性变更时才写入 previous.json
-    if old_ip and old_ip != best["ip"]:
-        save_json(prev_file, {"ip": old_ip, "replaced_at": int(time.time())})
+    # 仅当集合发生实质性变更时才写入 previous.json
+    if first_old_ips and set(first_old_ips) != set(target_ips):
+        save_json(prev_file, {"ips": first_old_ips, "ip": old_ip,
+                              "replaced_at": int(time.time())})
 
     save_json(state_file, {
+        "ips": target_ips,
         "ip": best["ip"],
         "speed": best["speed"],
         "latency": best["latency"],
@@ -553,7 +666,8 @@ def decide(rows, mode="speed", dry_run=None, rollback=False, state_dir=None,
     entry["old_ip"] = old_ip
     _audit(entry)
 
-    log_msg = f"DNS 更新成功: {', '.join(names)} {old_ip or '(新建)'} -> {best['ip']} " \
+    log_msg = f"DNS 更新成功: {', '.join(names)} " \
+              f"{', '.join(first_old_ips) or '(新建)'} -> {', '.join(target_ips)} " \
               f"({best['speed']:.2f} MB/s, {best['latency']:.0f}ms, proxied=false, ttl={env('CF_RECORD_TTL', '1')})"
     log(log_msg)
     send_notify(f"优选 IP 已切换: {', '.join(names)}", log_msg)

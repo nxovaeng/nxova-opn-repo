@@ -39,6 +39,13 @@ def main():
         rows = []
 
     rows = [r for r in rows if isinstance(r, dict)]
+    for r in rows:
+        # UI 事件列只分手动/定时: 新行带 trigger 字段; legacy 行
+        # 从 run_id 后缀 (-manual/-cron) 推导, 推导不出按手动。
+        # 详细 event 原样保留供诊断 (备注列小字展示)。
+        if r.get("trigger") not in ("manual", "cron"):
+            run_id = str(r.get("run_id") or "")
+            r["trigger"] = "cron" if run_id.endswith("-cron") else "manual"
     rows.sort(key=lambda r: r.get("ts", 0), reverse=True)
     print(json.dumps(rows[:limit], ensure_ascii=False))
     return 0

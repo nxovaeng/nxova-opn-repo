@@ -239,8 +239,63 @@ def check_test_url(url, timeout=10):
         os.environ.update(old_env)
 
 
+def current_ips(state_dir):
+    return cf_update.state_ips(
+        cf_update.load_json(os.path.join(state_dir, "current.json")))
+
+
 def current_ip(state_dir):
-    return cf_update.load_json(os.path.join(state_dir, "current.json")).get("ip") or ""
+    ips = current_ips(state_dir)
+    return ips[0] if ips else ""
+
+
+# 达标候选缓存: 完整测速轮里达标但未入选 DNS 前 2 的候选存组
+# 状态目录, 下轮抽样优先测 (仍须过本轮 COLO/ISP 筛)。上限 20
+# 个按 score 降序, 7 天过期; 只测延迟轮不更新。
+QUALIFIED_CACHE_MAX = 20
+QUALIFIED_CACHE_TTL = 7 * 86400
+QUALIFIED_PRIORITY_MAX = 10
+
+
+def load_qualified_cache(state_dir, now=None):
+    now = time.time() if now is None else now
+    data = cf_update.load_json(
+        os.path.join(state_dir, "qualified_cache.json"))
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return []
+    fresh = [e for e in entries if isinstance(e, dict) and e.get("ip")
+             and now - float(e.get("ts", 0)) <= QUALIFIED_CACHE_TTL]
+    fresh.sort(key=lambda e: e.get("score") or 0.0, reverse=True)
+    return fresh[:QUALIFIED_CACHE_MAX]
+
+
+def refresh_qualified_cache(state_dir, rows, speed_min, written_ips,
+                            now=None):
+    """Merge this round's qualified-but-not-written rows into the
+    cache (dedupe by IP, newest wins), prune expired, cap 20 by
+    score. Returns the stored entries."""
+    now = int(time.time()) if now is None else now
+    merged = {e["ip"]: e for e in load_qualified_cache(state_dir, now)}
+    for r in rows:
+        if (r.get("speed") or 0.0) >= speed_min \
+                and r["ip"] not in written_ips:
+            merged[r["ip"]] = {
+                "ip": r["ip"],
+                "score": round(cf_update.weighted_score(r), 4),
+                "latency": r.get("latency"),
+                "speed": round(r["speed"], 2),
+                "colo": r.get("colo", ""),
+                "ts": now,
+            }
+    entries = sorted(merged.values(),
+                     key=lambda e: e.get("score") or 0.0,
+                     reverse=True)[:QUALIFIED_CACHE_MAX]
+    os.makedirs(state_dir, exist_ok=True)
+    cf_update.save_json(
+        os.path.join(state_dir, "qualified_cache.json"),
+        {"entries": entries, "updated_at": now})
+    return entries
 
 
 def append_history_row(row):
@@ -369,7 +424,7 @@ def resolve_group_dirs(groups):
     return dirs
 
 
-def run_round(cfg, mode, dry_run_flag, run_id=""):
+def run_round(cfg, mode, dry_run_flag, run_id="", trigger="manual"):
     """One round. Returns the summary dict (also appended to history).
 
     The candidate pool and the latency round are shared by all
@@ -387,6 +442,7 @@ def run_round(cfg, mode, dry_run_flag, run_id=""):
     summary = {
         "result": "ok",
         "event": "",
+        "trigger": trigger,
         "run_id": run_id,
         "ts": started,
         "isp": groups[0]["isp"] if len(groups) == 1 else "all",
@@ -404,6 +460,7 @@ def run_round(cfg, mode, dry_run_flag, run_id=""):
     hist_base = {
         "ts": started,
         "run_id": run_id,
+        "trigger": trigger,
         "mode": mode,
         "group": "",
         "isp": summary["isp"],
@@ -414,6 +471,8 @@ def run_round(cfg, mode, dry_run_flag, run_id=""):
         "colo_dist": {},
         "best_colo": "",
         "best_ip": "",
+        "second_ip": "",
+        "written_ips": [],
         "best_latency": None,
         "best_score": None,
         "previous_ip": "",
@@ -738,36 +797,54 @@ def run_round(cfg, mode, dry_run_flag, run_id=""):
             write_hist(hist)
             continue
 
-        # --- 4. single-stream speed probe (latency-banded sample +
+        # --- 4. single-stream speed probe (<=20 filtered rows all
+        # probed, more sampled 20 across latency bands 10/6/4 +
         # current IP forced in). No longer "lowest-latency top N":
         # the lowest-latency IPs are the most crowded ones at peak
-        # hours, so sample across bands (<100ms x3, 100-160ms x2,
-        # 160-300ms x1, shortfall cascades to the next band).
+        # hours, so sample across bands.
         parsed = urllib.parse.urlparse(test_url)
         host = parsed.hostname
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
 
-        selected = cf_update.select_bands(rows_f)
-        log(f"  [{group['name']}] 分档抽查 {len(selected)} 个: " +
-            ", ".join(f"{c['ip']}({c['latency']:.0f}ms)" for c in selected))
-        cur = current_ip(gdir)
-        if cur and not any(c["ip"] == cur for c in selected):
-            cur_info = next((r for r in rows_f if r["ip"] == cur), None)
+        cache = load_qualified_cache(gdir)
+        cache_ips = [e["ip"] for e in cache]
+        selected = cf_update.select_bands(
+            rows_f, priority_ips=cache_ips,
+            priority_max=QUALIFIED_PRIORITY_MAX)
+        # 优先名额只算缓存顺序前 QUALIFIED_PRIORITY_MAX 个命中;
+        # 分档补入的缓存成员不占优先名额, 名单里也不标记
+        rows_ip_set = {r["ip"] for r in rows_f}
+        prio_hit = [ip for ip in cache_ips
+                    if ip in rows_ip_set][:QUALIFIED_PRIORITY_MAX]
+        prio_set = set(prio_hit)
+        how = "全测" if len(rows_f) <= cf_update.SPEED_SAMPLE_MAX \
+            else f"抽样 {len(selected)} 个"
+        log(f"  [{group['name']}] 筛后 {len(rows_f)} 个, {how}"
+            f" (缓存优先纳入 {len(prio_hit)} 个): " +
+            ", ".join(f"{c['ip']}({c['latency']:.0f}ms)"
+                      f"{'[缓存]' if c['ip'] in prio_set else ''}"
+                      for c in selected))
+        cur_ips = current_ips(gdir)
+        cur = cur_ips[0] if cur_ips else ""
+        for cur_one in cur_ips:
+            if any(c["ip"] == cur_one for c in selected):
+                continue
+            cur_info = next((r for r in rows_f if r["ip"] == cur_one), None)
             if cur_info is not None:
                 selected.append(dict(cur_info))
             elif group_codes[idx]:
                 # Fail-closed: a current IP that did not pass this
                 # group's COLO whitelist is not speed-tested.
-                log(f"  [{group['name']}] 当前 IP {cur} 未过 COLO 筛选, "
+                log(f"  [{group['name']}] 当前 IP {cur_one} 未过 COLO 筛选, "
                     f"不纳入测速")
             else:
-                selected.append({"ip": cur, "loss": 0.0, "latency": 0.0,
-                                 "sent": 0, "recv": 0})
+                selected.append({"ip": cur_one, "loss": 0.0,
+                                 "latency": 0.0, "sent": 0, "recv": 0})
         rows = []
         for c in selected:
             r = speed_probe.probe_one(c["ip"], test_url, host, port,
                                       max_time, connect_timeout)
-            tag = " [当前在用]" if c["ip"] == cur else ""
+            tag = " [当前在用]" if c["ip"] in cur_ips else ""
             if r["speed"] > 0:
                 done = "下完" if r["size"] >= file_size_mb * 1048576 * 0.98 else "限时截断"
                 log(f"  [{group['name']}] {c['ip']}: {r['time']:.2f}s, {r['size']/1048576:.1f}MB, "
@@ -804,9 +881,8 @@ def run_round(cfg, mode, dry_run_flag, run_id=""):
         best_multi = None
         cur_multi = None
         if streams > 1:
-            targets = [best["ip"]]
-            if cur and cur != best["ip"]:
-                targets.append(cur)
+            targets = [best["ip"]] + [ip for ip in cur_ips
+                                      if ip != best["ip"]]
             for tip in targets:
                 m = speed_probe.probe_multi(tip, test_url, host, port,
                                             max_time, connect_timeout, streams)
@@ -857,8 +933,19 @@ def run_round(cfg, mode, dry_run_flag, run_id=""):
         hist["changed"] = changed
         hist["event"] = entry.get("event", "")
         hist["pick_rule"] = entry.get("pick_rule", "")
+        hist["written_ips"] = entry.get("written_ips", [])
+        hist["second_ip"] = entry.get("second_ip", "")
+        gsum["written_ips"] = hist["written_ips"]
         hist["current_speed"] = next(
             (r["speed"] for r in rows if r["ip"] == cur), None)
+        # 达标未入选前 2 的候选进缓存, 下轮优先测
+        try:
+            cached = refresh_qualified_cache(
+                gdir, rows, speed_min, set(hist["written_ips"]))
+            log(f"  [{group['name']}] 达标候选缓存 {len(cached)} 个"
+                f" (下轮优先测, 上限 {QUALIFIED_PRIORITY_MAX} 个)")
+        except Exception as e:
+            log(f"  [{group['name']}] 达标候选缓存写入失败 (忽略): {e}")
         write_hist(hist)
 
     failed = [g for g in summary["groups"] if g["result"] == "error"]
@@ -970,7 +1057,7 @@ def main():
         try:
             with contextlib.redirect_stdout(sys.stderr):
                 summary = run_round(cfg, args.mode, args.dry_run,
-                                    run_id=run_id)
+                                    run_id=run_id, trigger=trigger)
         except Exception as e:
             # Last-resort guard: never crash, never leave configd
             # hanging. Record the failure in history so the UI
@@ -979,6 +1066,7 @@ def main():
             try:
                 append_history_row({
                     "ts": int(time.time()), "run_id": run_id,
+                    "trigger": trigger,
                     "mode": args.mode, "event": "error",
                     "group": "",
                     "isp": cfg.get("isp", "all"), "candidates_tested": 0,
@@ -989,7 +1077,7 @@ def main():
             except Exception:
                 pass
             summary = {"result": "error", "event": "error",
-                       "run_id": run_id,
+                       "trigger": trigger, "run_id": run_id,
                        "error": f"本轮异常: {e}",
                        "ts": int(time.time()), "isp": cfg.get("isp", "all"),
                        "candidates_tested": 0, "best_ip": "",

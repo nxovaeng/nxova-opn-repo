@@ -166,13 +166,22 @@ try:
     assert entry["event"] == "updated", entry
     patches = [c for c in calls if c[0] == "PATCH"]
     creates = [c for c in calls if c[0] == "POST"]
-    assert len(patches) == 1 and len(creates) == 1, "one patch + one create"
+    # top-2 set per name: a has one old record -> patch + create;
+    # b has none -> create x2
+    assert len(patches) == 1 and len(creates) == 3, calls
     assert "rec-a" in patches[0][1] and patches[0][2]["name"] == "a.example.com"
     assert patches[0][2]["content"] == "104.16.0.10" and patches[0][2]["proxied"] is False
-    assert creates[0][2]["name"] == "b.example.com"
-    assert creates[0][2]["content"] == "104.16.0.10" and creates[0][2]["proxied"] is False
-    assert json.load(open(os.path.join(state1, "current.json")))["ip"] == "104.16.0.10"
-    assert json.load(open(os.path.join(state1, "previous.json")))["ip"] == "1.2.3.4"
+    assert creates[0][2]["name"] == "a.example.com"
+    assert creates[0][2]["content"] == "104.16.0.11"
+    assert [c[2]["name"] for c in creates[1:]] == ["b.example.com"] * 2
+    assert [c[2]["content"] for c in creates[1:]] == ["104.16.0.10", "104.16.0.11"]
+    assert all(c[2]["proxied"] is False for c in creates)
+    assert entry["written_ips"] == ["104.16.0.10", "104.16.0.11"]
+    cur_state = json.load(open(os.path.join(state1, "current.json")))
+    assert cur_state["ips"] == ["104.16.0.10", "104.16.0.11"]
+    assert cur_state["ip"] == "104.16.0.10"
+    prev_state = json.load(open(os.path.join(state1, "previous.json")))
+    assert prev_state["ips"] == ["1.2.3.4"] and prev_state["ip"] == "1.2.3.4"
 
     # 4b dry-run: no PATCH/POST at all
     calls.clear()
@@ -181,7 +190,8 @@ try:
                                    state_dir=state2, audit=False,
                                    record_names=["a.example.com", "b.example.com"])
     assert entry["event"] == "dry_run_would_update", entry
-    assert not [c for c in calls if c[0] in ("PATCH", "POST")], "dry-run must not call the API"
+    assert not [c for c in calls if c[0] in ("PATCH", "POST", "DELETE")], "dry-run must not call the API"
+    assert entry["written_ips"] == ["104.16.0.10", "104.16.0.11"]
 
     # 4c legacy single-record path (record_names=None -> CF_RECORD_NAME)
     calls.clear()
@@ -198,7 +208,9 @@ try:
     assert entry["event"] == "updated", entry
     assert len([c for c in calls if c[0] == "PATCH"]) == 0
     creates = [c for c in calls if c[0] == "POST"]
-    assert len(creates) == 1 and creates[0][2]["name"] == "c.example.com"
+    assert len(creates) == 2
+    assert [c[2]["name"] for c in creates] == ["c.example.com"] * 2
+    assert [c[2]["content"] for c in creates] == ["104.16.0.10", "104.16.0.11"]
     print("4 OK")
 finally:
     cf_update.cf_api = orig_cf_api
@@ -422,32 +434,56 @@ assert res["lines"][-1] == "line 119", "bad run_id must not traverse paths"
 print("12 OK")
 
 # ---------- 13. latency-banded sampling + pick_best ----------
+# <=20 filtered rows: all probed (15 here, incl. >300ms rows)
 rows = [{"ip": f"10.0.0.{i}", "latency": lat, "loss": 0.0, "speed": 0.0}
-        for i, lat in enumerate([75, 80, 90, 95, 110, 130, 170, 200])]
+        for i, lat in enumerate([75, 80, 90, 95, 110, 130, 170, 200,
+                                 320, 340, 360, 380, 400, 420, 440])]
 sel = cf_update.select_bands(rows)
-assert [r["latency"] for r in sel] == [75, 80, 90, 95, 110, 130, 170, 200], sel
-# shortfall cascades to the next band
-rows2 = [{"ip": f"10.0.1.{i}", "latency": lat, "loss": 0.0, "speed": 0.0}
-         for i, lat in enumerate([75, 110, 130, 170])]
-sel2 = cf_update.select_bands(rows2)
-assert [r["latency"] for r in sel2] == [75, 110, 130, 170], sel2
-# empty first band: shortfall cascades down
-rows3 = [{"ip": "10.0.2.1", "latency": 110.0, "loss": 0.0, "speed": 0.0},
-         {"ip": "10.0.2.2", "latency": 170.0, "loss": 0.0, "speed": 0.0}]
-sel3 = cf_update.select_bands(rows3)
-assert [r["latency"] for r in sel3] == [110, 170], sel3
-# all in band 1: only quota 5 taken
-rows4 = [{"ip": f"10.0.3.{i}", "latency": lat, "loss": 0.0, "speed": 0.0}
-         for i, lat in enumerate([70, 75, 80, 85, 90, 95])]
-sel4 = cf_update.select_bands(rows4)
-assert [r["latency"] for r in sel4] == [70, 75, 80, 85, 90], sel4
-# full quotas: 5 + 3 + 2 = 10
-rows5 = [{"ip": f"10.0.4.{i}", "latency": lat, "loss": 0.0, "speed": 0.0}
-         for i, lat in enumerate([70, 75, 80, 85, 90, 95, 98,
-                                  110, 120, 130, 140, 170, 180, 200, 250])]
-sel5 = cf_update.select_bands(rows5)
-assert [r["latency"] for r in sel5] == [70, 75, 80, 85, 90, 110, 120, 130, 170, 180], sel5
-assert len(sel5) == 10
+assert [r["latency"] for r in sel] == [r["latency"] for r in rows], sel
+# exactly 20: still all
+rows20 = [{"ip": f"10.0.1.{i}", "latency": 50.0 + i * 20, "loss": 0.0,
+           "speed": 0.0} for i in range(20)]
+assert len(cf_update.select_bands(rows20)) == 20
+# 100 rows across bands: quotas 10/6/4 = 20, lowest latency per band
+lats = ([60 + i for i in range(40)] + [100 + i * 2 for i in range(30)]
+        + [160 + i * 4 for i in range(30)])
+rows100 = [{"ip": f"10.0.2.{i}", "latency": float(lat), "loss": 0.0,
+            "speed": 0.0} for i, lat in enumerate(lats)]
+sel = cf_update.select_bands(rows100)
+assert len(sel) == 20, len(sel)
+assert [r["latency"] for r in sel] == (
+    [float(60 + i) for i in range(10)]
+    + [float(100 + i * 2) for i in range(6)]
+    + [float(160 + i * 4) for i in range(4)]), [r["latency"] for r in sel]
+# shortfall cascades: band1 has 3, band2 quota 6+7=13, band3 4
+lats = [70, 80, 90] + [100 + i * 3 for i in range(20)] \
+    + [170 + i * 5 for i in range(10)]
+rows_c = [{"ip": f"10.0.3.{i}", "latency": float(lat), "loss": 0.0,
+           "speed": 0.0} for i, lat in enumerate(lats)]
+sel = cf_update.select_bands(rows_c)
+assert len(sel) == 20
+assert [r["latency"] for r in sel] == (
+    [70.0, 80.0, 90.0] + [float(100 + i * 3) for i in range(13)]
+    + [float(170 + i * 5) for i in range(4)]), [r["latency"] for r in sel]
+# empty first bands: shortfall cascades down to band3, then fill
+# from the remainder (>300ms) latency-ascending up to 20
+lats = [170 + i * 5 for i in range(10)] + [310 + i * 10 for i in range(20)]
+rows_d = [{"ip": f"10.0.4.{i}", "latency": float(lat), "loss": 0.0,
+           "speed": 0.0} for i, lat in enumerate(lats)]
+sel = cf_update.select_bands(rows_d)
+assert len(sel) == 20
+assert [r["latency"] for r in sel] == (
+    [float(170 + i * 5) for i in range(10)]
+    + [float(310 + i * 10) for i in range(10)]), [r["latency"] for r in sel]
+# nearly all >300ms: bands yield a handful, fill rest to 20
+lats = [80, 120, 200] + [305 + i * 5 for i in range(50)]
+rows_e = [{"ip": f"10.0.5.{i}", "latency": float(lat), "loss": 0.0,
+           "speed": 0.0} for i, lat in enumerate(lats)]
+sel = cf_update.select_bands(rows_e)
+assert len(sel) == 20
+assert [r["latency"] for r in sel] == (
+    [80.0, 120.0, 200.0]
+    + [float(305 + i * 5) for i in range(17)]), [r["latency"] for r in sel]
 print("13a select_bands OK")
 
 # pick_best: qualified -> highest weighted score (0.6 speed + 0.4
@@ -904,5 +940,162 @@ finally:
     resolve_candidates.build_candidates = _orig_build
     _tcping.run_probes = _orig_probes
 print("17 OK")
+
+# ---------- 18. history trigger: manual/cron persisted, legacy
+# rows derive from run_id suffix in history.py ----------
+resolve_candidates.build_candidates = lambda **k: (
+    ["104.16.0.10", "104.16.0.11"],
+    {"cname": 0, "vps789": 2, "cfpool": 0, "seed": 0, "excluded": 0,
+     "isp_tags": {}, "sources": {}})
+_tcping.run_probes = _fake_probes
+run_cfst.HISTORY_PATH = os.path.join(TMP, "history18.jsonl")
+try:
+    cfg = {"preferred_cnames": "",
+           "groups": [{"name": "tokyo", "test_url": "https://jp/x.bin",
+                       "record_names": "a.example.com", "isp": "ct"}]}
+    s1 = run_cfst.run_round(cfg, "latency", True,
+                            run_id="20261215-030000-latency-manual",
+                            trigger="manual")
+    s2 = run_cfst.run_round(cfg, "latency", True,
+                            run_id="20261215-040000-latency-cron",
+                            trigger="cron")
+finally:
+    resolve_candidates.build_candidates = _orig_build
+    _tcping.run_probes = _orig_probes
+assert s1["trigger"] == "manual" and s2["trigger"] == "cron"
+hist18 = [json.loads(l) for l in open(run_cfst.HISTORY_PATH) if l.strip()]
+assert [r["trigger"] for r in hist18] == ["manual", "cron"], hist18
+assert all(r["event"] == "latency_round" for r in hist18), \
+    "detailed event kept in data"
+# legacy rows: no trigger field -> history.py derives from run_id
+import history as _history
+legacy = os.path.join(TMP, "history18-legacy.jsonl")
+with open(legacy, "w") as f:
+    for row in ({"ts": 1, "run_id": "20261214-010000-full-cron",
+                 "event": "dry_run_would_update"},
+                {"ts": 2, "run_id": "20261214-020000-full-manual",
+                 "event": "colo_empty"},
+                {"ts": 3, "event": "latency_round"},
+                {"ts": 4, "run_id": "20261214-030000-full-cron",
+                 "trigger": "manual", "event": "updated"}):
+        f.write(json.dumps(row) + "\n")
+_history.HISTORY_PATH = legacy
+buf = io.StringIO()
+sys.argv = ["history.py", "10"]
+with contextlib.redirect_stdout(buf):
+    _history.main()
+rows18 = json.loads(buf.getvalue())
+by_ts = {r["ts"]: r for r in rows18}
+assert by_ts[1]["trigger"] == "cron", by_ts[1]
+assert by_ts[2]["trigger"] == "manual", by_ts[2]
+assert by_ts[3]["trigger"] == "manual", by_ts[3]
+assert by_ts[4]["trigger"] == "manual", "explicit trigger wins"
+assert by_ts[1]["event"] == "dry_run_would_update"
+print("18 OK")
+
+# ---------- 19. DNS top-2 + qualified cache ----------
+# pick_top: two qualified by score; one qualified -> one; none ->
+# fastest one only
+rows19 = [{"ip": "1.0.0.1", "latency": 80.0, "speed": 5.0, "loss": 0.0},
+          {"ip": "1.0.0.2", "latency": 60.0, "speed": 3.0, "loss": 0.0},
+          {"ip": "1.0.0.3", "latency": 50.0, "speed": 2.5, "loss": 0.0},
+          {"ip": "1.0.0.4", "latency": 40.0, "speed": 1.0, "loss": 0.0}]
+top, q = cf_update.pick_top(rows19, 2.0)
+assert q and [r["ip"] for r in top] == ["1.0.0.1", "1.0.0.2"], top
+top, q = cf_update.pick_top(rows19[:1] + rows19[3:], 2.0)
+assert q and [r["ip"] for r in top] == ["1.0.0.1"], top
+top, q = cf_update.pick_top(
+    [{"ip": "1.0.0.4", "latency": 40.0, "speed": 1.0, "loss": 0.0},
+     {"ip": "1.0.0.5", "latency": 30.0, "speed": 1.5, "loss": 0.0}], 2.0)
+assert not q and [r["ip"] for r in top] == ["1.0.0.5"], top
+
+# decide dry-run writes top-2 in entry; legacy single-IP state read
+gdir19 = os.path.join(TMP, "groups", "top2test")
+os.makedirs(gdir19, exist_ok=True)
+cf_update.save_json(os.path.join(gdir19, "current.json"),
+                    {"ip": "9.9.9.9", "updated_at": int(time.time()) - 7200})
+assert cf_update.state_ips({"ip": "9.9.9.9"}) == ["9.9.9.9"]
+assert cf_update.state_ips({"ips": ["1.1.1.1", "2.2.2.2"],
+                            "ip": "1.1.1.1"}) == ["1.1.1.1", "2.2.2.2"]
+code, entry = cf_update.decide(
+    [{"ip": "9.9.9.9", "loss": 0.0, "latency": 100.0, "speed": 1.0},
+     {"ip": "2.2.2.2", "loss": 0.0, "latency": 70.0, "speed": 6.0},
+     {"ip": "4.4.4.4", "loss": 0.0, "latency": 90.0, "speed": 4.0},
+     {"ip": "5.5.5.5", "loss": 0.0, "latency": 95.0, "speed": 3.0}],
+    mode="speed", dry_run=True, state_dir=gdir19, audit=False)
+assert entry["event"] == "dry_run_would_update", entry
+assert entry["written_ips"] == ["2.2.2.2", "4.4.4.4"], entry
+assert entry["second_ip"] == "4.4.4.4"
+# set already current -> already_best, no update
+cf_update.save_json(os.path.join(gdir19, "current.json"),
+                    {"ips": ["4.4.4.4", "2.2.2.2"], "ip": "2.2.2.2",
+                     "updated_at": int(time.time()) - 7200})
+code, entry = cf_update.decide(
+    [{"ip": "2.2.2.2", "loss": 0.0, "latency": 70.0, "speed": 6.0},
+     {"ip": "4.4.4.4", "loss": 0.0, "latency": 90.0, "speed": 4.0}],
+    mode="speed", dry_run=True, state_dir=gdir19, audit=False)
+assert entry["event"] == "already_best", entry
+
+# reconcile_records against a mock CF API: patch surplus, create
+# missing, delete extras, keep matching
+_mock_recs = [{"id": "r1", "content": "1.1.1.1"},
+              {"id": "r2", "content": "8.8.8.8"},
+              {"id": "r3", "content": "7.7.7.7"}]
+_calls = []
+_orig = (cf_update.get_records, cf_update.patch_record,
+         cf_update.create_record, cf_update.delete_record)
+cf_update.get_records = lambda zid, name: list(_mock_recs)
+cf_update.patch_record = lambda zid, rid, name, ip: _calls.append(
+    ("patch", rid, ip))
+cf_update.create_record = lambda zid, name, ip: _calls.append(
+    ("create", ip))
+cf_update.delete_record = lambda zid, rid: _calls.append(("delete", rid))
+try:
+    old = cf_update.reconcile_records("z", "t.example.com",
+                                      ["1.1.1.1", "2.2.2.2"])
+    assert old == ["1.1.1.1", "8.8.8.8", "7.7.7.7"], old
+    assert _calls == [("patch", "r2", "2.2.2.2"), ("delete", "r3")], _calls
+    _calls.clear()
+    cf_update.get_records = lambda zid, name: []
+    cf_update.reconcile_records("z", "t.example.com",
+                                ["1.1.1.1", "2.2.2.2"])
+    assert _calls == [("create", "1.1.1.1"), ("create", "2.2.2.2")], _calls
+finally:
+    (cf_update.get_records, cf_update.patch_record,
+     cf_update.create_record, cf_update.delete_record) = _orig
+
+# qualified cache: merge/dedupe/cap/expire, written excluded
+cdir = os.path.join(TMP, "groups", "cachetest")
+os.makedirs(cdir, exist_ok=True)
+now19 = int(time.time())
+rows_c19 = [{"ip": f"10.1.0.{i}", "latency": 50.0 + i, "speed": 5.0,
+             "colo": "NRT", "loss": 0.0} for i in range(30)]
+entries = run_cfst.refresh_qualified_cache(
+    cdir, rows_c19, 2.0, {"10.1.0.0", "10.1.0.1"}, now=now19)
+assert len(entries) == 20, len(entries)
+assert "10.1.0.0" not in [e["ip"] for e in entries]
+assert entries[0]["score"] >= entries[-1]["score"]
+# expired entries pruned on load (8 days later)
+assert run_cfst.load_qualified_cache(cdir, now=now19 + 8 * 86400) == []
+assert len(run_cfst.load_qualified_cache(cdir, now=now19 + 3600)) == 20
+# unqualified rows never cached
+entries = run_cfst.refresh_qualified_cache(
+    cdir, [{"ip": "10.2.0.1", "latency": 50.0, "speed": 1.0,
+            "colo": "", "loss": 0.0}], 2.0, set(), now=now19 + 60)
+assert "10.2.0.1" not in [e["ip"] for e in entries]
+
+# priority sampling: cached IPs take <=10 slots, bands fill to 20;
+# cached IP absent from filtered rows (COLO/ISP fail) not forced in
+lats = [60 + i for i in range(40)] + [100 + i * 2 for i in range(30)] \
+    + [160 + i * 4 for i in range(30)]
+rows_p = [{"ip": f"10.3.0.{i}", "latency": float(lat), "loss": 0.0,
+           "speed": 0.0} for i, lat in enumerate(lats)]
+prio = [f"10.3.0.{i}" for i in range(85, 100)] + ["10.9.9.9"]
+sel = cf_update.select_bands(rows_p, priority_ips=prio)
+assert len(sel) == 20, len(sel)
+sel_ips = [r["ip"] for r in sel]
+assert all(f"10.3.0.{i}" in sel_ips for i in range(85, 95)), sel_ips
+assert "10.3.0.95" not in sel_ips and "10.9.9.9" not in sel_ips
+print("19 OK")
 
 print("ALL SANDBOX TESTS PASSED")
