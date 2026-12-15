@@ -46,6 +46,7 @@
   "latency_cache_minutes": {{ (_p.latency_cache_minutes|default('60') or '60')|int }},
   "dead_cooldown_hours": {{ (_p.dead_cooldown_hours|default('24') or '24')|int }},
   "speed_streams": {{ (_p.speed_streams|default('1') or '1')|int }},
+  "speed_test_urls": {{ _p.get('speed_test_urls', '')|tojson }},
   "exclude_cidrs": {{ _p.exclude_cidrs|default('')|tojson }},
   "official_ranges": {{ _p.official_ranges|default('')|tojson }},
   "preferred_cnames": {{ _p.preferred_cnames|default('')|tojson }},

@@ -100,6 +100,22 @@ class SettingsController extends ApiMutableModelControllerBase
                     }
                 }
             }
+            if (isset($probe['speed_test_urls'])) {
+                // Extra speed-test stations, one URL per line
+                // (commas also accepted, same split as the runner).
+                foreach (preg_split('/[\s,]+/', (string)$probe['speed_test_urls']) as $line) {
+                    $line = trim($line);
+                    if ($line === '') {
+                        continue;
+                    }
+                    $err = $this->poolUrlError($line, false);
+                    if ($err !== null) {
+                        $validations['cfst.probe.speed_test_urls'] =
+                            '测速站地址无效: ' . $line . '（' . $err . '）';
+                        break;
+                    }
+                }
+            }
             if (isset($probe['colo_filter'])) {
                 $err = $this->coloFilterError($probe['colo_filter']);
                 if ($err !== null) {

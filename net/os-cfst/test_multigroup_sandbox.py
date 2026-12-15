@@ -1098,4 +1098,98 @@ assert all(f"10.3.0.{i}" in sel_ips for i in range(85, 95)), sel_ips
 assert "10.3.0.95" not in sel_ips and "10.9.9.9" not in sel_ips
 print("19 OK")
 
+# ---------- 20. multi-station speed-test rotation (429 spread) ----------
+# Station table: [group test_url] + extra lines, deduped in order;
+# invalid lines collected as errors and skipped; empty extra =
+# single station (behavior unchanged).
+sites, errs = run_cfst.build_speed_sites(
+    "https://speed.cloudflare.com/__down?bytes=50000000",
+    "https://a.example.com/50mb.bin\n"
+    "https://speed.cloudflare.com/__down?bytes=50000000\n"
+    "ftp://bad.example.com/x, https://b.example.com:8443/50mb.bin")
+assert [s["host"] for s in sites] == [
+    "speed.cloudflare.com", "a.example.com", "b.example.com"], sites
+assert sites[2]["port"] == 8443 and len(errs) == 1, (sites, errs)
+sites1, errs1 = run_cfst.build_speed_sites(
+    "https://speed.cloudflare.com/__down?bytes=50000000", "")
+assert len(sites1) == 1 and not errs1
+sites0, _ = run_cfst.build_speed_sites("", "")
+assert sites0 == []
+# URL validation rules shared with cfpool (userinfo/fragment/shell)
+for bad in ("https://user:pw@a.example.com/x",
+            "https://a.example.com/x#frag",
+            "https://a.example.com/$(x)"):
+    _s, e = run_cfst.build_speed_sites("", bad)
+    assert _s == [] and len(e) == 1, bad
+
+def _cand(ip):
+    return {"ip": ip, "loss": 0.0, "latency": 50.0}
+
+def _ok(ip, url, host, port, mt, ct):
+    return {"time": 1.0, "size": 1048576.0, "speed": 1.0,
+            "code": "200", "err": ""}
+
+# Round-robin assignment order across 3 stations
+sel = [_cand(f"104.16.0.{i}") for i in range(10, 17)]
+logs = []
+out = run_cfst.probe_candidates_rotating(
+    sel, sites, _ok, 10, 3, log_fn=logs.append, group_name="g")
+assert [o["site"]["host"] for o in out] == [
+    "speed.cloudflare.com", "a.example.com", "b.example.com",
+    "speed.cloudflare.com", "a.example.com", "b.example.com",
+    "speed.cloudflare.com"], out
+assert all(o["result"]["speed"] > 0 for o in out)
+
+# 429: station cools for the round, candidate retries next station;
+# later candidates never get the cooled station again
+calls = []
+def _flaky(ip, url, host, port, mt, ct):
+    calls.append((ip, host))
+    if host == "a.example.com":
+        return {"time": 0.1, "size": 0.0, "speed": 0.0,
+                "code": "429", "err": "HTTP 429"}
+    return _ok(ip, url, host, port, mt, ct)
+logs = []
+out = run_cfst.probe_candidates_rotating(
+    sel, sites, _flaky, 10, 3, log_fn=logs.append, group_name="g")
+assert all(o["result"]["speed"] > 0 for o in out), out
+assert sum(1 for _ip, h in calls if h == "a.example.com") == 1, calls
+assert any("429" in l and "冷却" in l for l in logs), logs
+
+# All stations 429: candidate fails with 429, round does not crash,
+# cooled stations are not re-tried for later candidates
+calls = []
+def _all429(ip, url, host, port, mt, ct):
+    calls.append((ip, host))
+    return {"time": 0.1, "size": 0.0, "speed": 0.0,
+            "code": "429", "err": "HTTP 429"}
+out = run_cfst.probe_candidates_rotating(
+    sel[:3], sites, _all429, 10, 3, log_fn=lambda m: None,
+    group_name="g")
+assert all(o["result"]["speed"] == 0 and o["result"]["code"] == "429"
+           for o in out), out
+assert len(calls) == 3, calls  # each station tried once total
+
+# Non-429 failure: no retry on another station
+calls = []
+def _fail(ip, url, host, port, mt, ct):
+    calls.append((ip, host))
+    return {"time": 0.1, "size": 0.0, "speed": 0.0,
+            "code": "403", "err": "HTTP 403"}
+out = run_cfst.probe_candidates_rotating(
+    sel[:2], sites, _fail, 10, 3, log_fn=lambda m: None, group_name="g")
+assert len(calls) == 2 and all(o["result"]["code"] == "403" for o in out)
+
+# Pre-flight filter: unreachable station dropped, all-down -> []
+alive = run_cfst.filter_speed_sites(
+    sites, check_fn=lambda u: (False, "HTTP 503")
+    if "a.example" in u else (True, ""),
+    log_fn=lambda m: None)
+assert [s["host"] for s in alive] == ["speed.cloudflare.com",
+                                      "b.example.com"]
+assert run_cfst.filter_speed_sites(
+    sites, check_fn=lambda u: (False, "down"),
+    log_fn=lambda m: None) == []
+print("20 OK")
+
 print("ALL SANDBOX TESTS PASSED")

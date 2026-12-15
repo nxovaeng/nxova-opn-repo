@@ -239,6 +239,108 @@ def check_test_url(url, timeout=10):
         os.environ.update(old_env)
 
 
+def build_speed_sites(group_test_url, extra_text):
+    """Effective speed-test station table for one group:
+    [group test_url] + probe.speed_test_urls lines, deduped in
+    order. Rotating candidates across stations spreads the
+    download requests so no single station (speed.cloudflare.com
+    in particular) rate-limits the round with HTTP 429 when the
+    box is fast; the file stays 50MB. Empty extra list = the
+    single group station, behavior unchanged. Invalid lines are
+    collected as errors (save-time validation rejects them, this
+    is the runtime re-check) and skipped. Returns (sites, errors)
+    with sites = [{url, host, port}]."""
+    urls = []
+    seen = set()
+    errors = []
+    candidates = [(group_test_url or "").strip()]
+    candidates += split_lines(extra_text or "")
+    for url in candidates:
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        err = resolve_candidates.pool_url_error(url)
+        if err:
+            errors.append(f"{url} ({err})")
+            continue
+        parsed = urllib.parse.urlparse(url)
+        label = parsed.hostname
+        if parsed.query:
+            label = f"{label}?{parsed.query}"[:64]
+        urls.append({
+            "url": url,
+            "host": parsed.hostname,
+            "port": parsed.port or (443 if parsed.scheme == "https" else 80),
+            "label": label,
+        })
+    return urls, errors
+
+
+def filter_speed_sites(sites, check_fn=None, log_fn=None):
+    """Pre-flight each station (Range GET via check_test_url);
+    unreachable stations are dropped for this round. Returns the
+    surviving sites; empty = caller reports url_unreachable."""
+    check_fn = check_fn or check_test_url
+    log_fn = log_fn or log
+    alive = []
+    for site in sites:
+        ok, err = check_fn(site["url"])
+        if ok:
+            alive.append(site)
+        else:
+            log_fn(f"  测速站不可达, 本轮剔除: {site['url']} ({err})")
+    return alive
+
+
+def probe_candidates_rotating(selected, sites, probe_fn, max_time,
+                              connect_timeout, log_fn=None,
+                              group_name=""):
+    """Speed-probe candidates round-robin across stations.
+
+    Candidate i starts at station i % len(sites) (skipping cooled
+    stations). A 429 cools that station for the rest of the round
+    and the candidate retries on the next available station
+    (each station at most once per candidate); if every station
+    is cooled/429 the candidate fails with reason 429 and the
+    round carries on. Non-429 failures are the candidate's own
+    problem and are not retried. Returns a list parallel to
+    `selected`: {candidate, result, site}."""
+    log_fn = log_fn or log
+    cooled = set()
+    out = []
+    n = len(sites)
+    for idx, cand in enumerate(selected):
+        result = None
+        used = None
+        tried = []
+        for step in range(n):
+            site = sites[(idx + step) % n]
+            if site["url"] in cooled or site["url"] in tried:
+                continue
+            tried.append(site["url"])
+            r = probe_fn(cand["ip"], site["url"], site["host"],
+                         site["port"], max_time, connect_timeout)
+            if str(r.get("code")) == "429":
+                cooled.add(site["url"])
+                log_fn(f"  [{group_name}] 测速站 {site['label']} 返回 429, "
+                       f"本轮冷却不再分配"
+                       + (f", {cand['ip']} 换站重试"
+                          if len(tried) < n - len(cooled) + 1 else ""))
+                result, used = r, site
+                continue
+            result, used = r, site
+            break
+        if result is None:
+            # Every station already cooled before this candidate.
+            result = {"time": 0.0, "size": 0.0, "speed": 0.0,
+                      "code": "429", "err": "HTTP 429 (全部测速站冷却)"}
+            used = sites[idx % n]
+        elif str(result.get("code")) == "429" and not result.get("err"):
+            result = dict(result, err="HTTP 429 (全部测速站限流)")
+        out.append({"candidate": cand, "result": result, "site": used})
+    return out
+
+
 def current_ips(state_dir):
     return cf_update.state_ips(
         cf_update.load_json(os.path.join(state_dir, "current.json")))
@@ -777,9 +879,18 @@ def run_round(cfg, mode, dry_run_flag, run_id="", trigger="manual"):
             write_hist(hist)
             continue
 
-        # --- 3. speedtest URL must be reachable ---
+        # --- 3. speedtest stations must be reachable ---
+        # Station table = [group test_url] + probe.speed_test_urls,
+        # candidates rotate across stations so a fast box does not
+        # hammer one station into HTTP 429. Each station is
+        # pre-flighted; unreachable ones drop out for this round,
+        # only all-down is a group-level url_unreachable.
         test_url = group["test_url"]
-        if not test_url:
+        sites, site_errors = build_speed_sites(
+            test_url, cfg.get("speed_test_urls", ""))
+        for e in site_errors:
+            log(f"  [{group['name']}] 测速站地址无效, 跳过: {e}")
+        if not sites:
             gsum["result"] = "error"
             gsum["event"] = "url_unreachable"
             gsum["error"] = f"分组 {group['name']} 未配置测速文件 URL"
@@ -787,24 +898,24 @@ def run_round(cfg, mode, dry_run_flag, run_id="", trigger="manual"):
             hist["error"] = gsum["error"]
             write_hist(hist)
             continue
-        ok, err = check_test_url(test_url)
-        if not ok:
+        sites = filter_speed_sites(sites)
+        if not sites:
             gsum["result"] = "error"
             gsum["event"] = "url_unreachable"
-            gsum["error"] = f"分组 {group['name']}: {err}"
+            gsum["error"] = f"分组 {group['name']}: 全部测速站不可达"
             hist["event"] = "url_unreachable"
             hist["error"] = gsum["error"]
             write_hist(hist)
             continue
+        if len(sites) > 1:
+            log(f"  [{group['name']}] 测速站轮换 {len(sites)} 个: " +
+                ", ".join(s["label"] for s in sites))
 
         # --- 4. single-stream speed probe (<=20 filtered rows all
         # probed, more sampled 20 across latency bands 10/6/4 +
         # current IP forced in). No longer "lowest-latency top N":
         # the lowest-latency IPs are the most crowded ones at peak
         # hours, so sample across bands.
-        parsed = urllib.parse.urlparse(test_url)
-        host = parsed.hostname
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
 
         cache = load_qualified_cache(gdir)
         cache_ips = [e["ip"] for e in cache]
@@ -841,16 +952,21 @@ def run_round(cfg, mode, dry_run_flag, run_id="", trigger="manual"):
                 selected.append({"ip": cur_one, "loss": 0.0,
                                  "latency": 0.0, "sent": 0, "recv": 0})
         rows = []
-        for c in selected:
-            r = speed_probe.probe_one(c["ip"], test_url, host, port,
-                                      max_time, connect_timeout)
+        site_by_ip = {}
+        probed = probe_candidates_rotating(
+            selected, sites, speed_probe.probe_one, max_time,
+            connect_timeout, group_name=group["name"])
+        for entry in probed:
+            c, r, site = entry["candidate"], entry["result"], entry["site"]
+            site_by_ip[c["ip"]] = site
             tag = " [当前在用]" if c["ip"] in cur_ips else ""
+            via = f" @{site['label']}" if len(sites) > 1 else ""
             if r["speed"] > 0:
                 done = "下完" if r["size"] >= file_size_mb * 1048576 * 0.98 else "限时截断"
                 log(f"  [{group['name']}] {c['ip']}: {r['time']:.2f}s, {r['size']/1048576:.1f}MB, "
-                    f"{r['speed']:.2f}MB/s ({done}){tag}")
+                    f"{r['speed']:.2f}MB/s ({done}){via}{tag}")
             else:
-                log(f"  [{group['name']}] {c['ip']}: 测速失败 ({r['err'] or 'code=' + str(r['code'])}){tag}")
+                log(f"  [{group['name']}] {c['ip']}: 测速失败 ({r['err'] or 'code=' + str(r['code'])}){via}{tag}")
             rows.append({"ip": c["ip"], "loss": c["loss"], "latency": c["latency"],
                          "speed": r["speed"], "colo": c.get("colo", "")})
         # 选优与 decide() 同规则: 速度达标的里面按延时+速度加权分
@@ -884,8 +1000,10 @@ def run_round(cfg, mode, dry_run_flag, run_id="", trigger="manual"):
             targets = [best["ip"]] + [ip for ip in cur_ips
                                       if ip != best["ip"]]
             for tip in targets:
-                m = speed_probe.probe_multi(tip, test_url, host, port,
-                                            max_time, connect_timeout, streams)
+                site = site_by_ip.get(tip) or sites[0]
+                m = speed_probe.probe_multi(tip, site["url"], site["host"],
+                                            site["port"], max_time,
+                                            connect_timeout, streams)
                 log(f"  [{group['name']}] {tip}: 多流 x{streams} = {m['speed']:.2f} MB/s "
                     f"({', '.join(f'{s:.2f}' for s in m['streams'])} MB/s 各流)")
                 if tip == best["ip"]:

@@ -54,6 +54,12 @@
         <help>测速轮先在速度达标的里面按延时与速度加权分（0.6 速度 + 0.4 延时）排序取最高；当前 IP 速度跌破此值时绕过冷却期强行切走。</help>
     </field>
     <field>
+        <id>cfst.probe.speed_test_urls</id>
+        <label>额外测速站（轮换防 429）</label>
+        <type>textbox</type>
+        <help>一行一个 URL，默认留空。生效站表 = 分组测速 URL + 这里的地址，候选轮流分配分散请求防单站限流 429；某站 429 本轮冷却、该 IP 换站重试。站须为橙云域名大文件或 __down 类地址，文件配 50MB 即可。不同站口径不同：自建站含边缘到源站段，speed.cloudflare.com 只测客户端到边缘，混用自行斟酌。</help>
+    </field>
+    <field>
         <id>cfst.probe.latency_cache_minutes</id>
         <label>延迟缓存（分钟）</label>
         <type>text</type>
