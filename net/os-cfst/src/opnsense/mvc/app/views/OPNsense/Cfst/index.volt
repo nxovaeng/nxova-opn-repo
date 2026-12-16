@@ -321,6 +321,12 @@ $("#poolPrevAct").click(function() { if (poolPage > 0) { poolPage--; renderPoolP
 $("#poolNextAct").click(function() { poolPage++; renderPoolPage(); });
 $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 });
+    // Long URLs ellipsis-truncate in single-line inputs; full value on hover.
+    $(document).on('mouseover focus',
+        'input[id$=".test_url"], input[id$=".cfpool_url_primary"], ' +
+        'input[id$=".cfpool_url_fallback"], input[id$=".colo_trace_url"], ' +
+        'input[id$=".vps789_api_url"]',
+        function() { this.title = this.value; });
 </script>
 
 <style>
@@ -328,6 +334,13 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
        long values stay fully visible. Fixed columns use em widths only
        (percentages collapse in hidden tabs); long-text columns flex. */
     .tabulator-row .tabulator-cell { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+
+    /* Description paragraphs sit directly in the pane, outside the 15px
+       column padding forms/grids get; pad them to the same left line. */
+    .tab-pane > p.text-muted, .content-box > p.text-muted, .content-box > p {
+        padding-left: 15px; padding-right: 15px;
+    }
+    .tab-pane > .form-inline { padding-left: 15px; padding-right: 15px; }
 </style>
 
 <p class="text-muted" style="margin-bottom: 10px;">Cloudflare 优选 IP：纯 Python 探测，定时跑 + 手动跑，无守护进程；先影子模式跑几天，稳定再开「实际更新 DNS」。各页保存后点底部「应用」再生配置与定时任务。</p>
@@ -482,11 +495,16 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 </div>
 
 <div class="content-box" style="margin-top: 20px; padding: 15px 0;">
-    <div class="col-md-12">
+    <table style="table-layout: fixed; width: 100%;">
+        <colgroup><col style="width: 25%;"/><col style="width: 40%;"/><col style="width: 35%;"/></colgroup>
+        <tbody><tr><td></td>
+        <td>
         <button class="btn btn-primary" id="applyAct" type="button">
-            <b>应用</b> <i id="applyAct_progress"></i>
-        </button>
-    </div>
+                <b>应用</b> <i id="applyAct_progress"></i>
+            </button>
+        </td>
+        <td></td></tr></tbody>
+    </table>
     <div class="col-md-12" style="margin-top: 10px;">
         <div id="responseMsg" class="alert hidden" role="alert"></div>
     </div>

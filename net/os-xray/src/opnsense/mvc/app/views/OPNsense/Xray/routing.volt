@@ -382,6 +382,15 @@
        long values stay fully visible. Fixed columns use em widths only
        (percentages collapse in hidden tabs); long-text columns flex. */
     .tabulator-row .tabulator-cell { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+
+    /* Description paragraphs sit directly in the pane, outside the 15px
+       column padding forms/grids get; pad them to the same left line. */
+    .tab-pane > p.text-muted, .content-box > p.text-muted, .content-box > p {
+        padding-left: 15px; padding-right: 15px;
+    }
+    /* Few-column grid: Tabulator still renders a grey horizontal scroll
+       track; columns flex/wrap, so no horizontal scroll is needed. */
+    .tabulator .tabulator-tableholder { overflow-x: hidden; }
 </style>
 
 <div id="validationBanner" class="alert alert-danger hidden" role="alert" style="white-space: pre-wrap;"></div>
@@ -424,11 +433,16 @@
 </div>
 
 <div class="content-box" style="margin-top: 20px; padding: 15px 0;">
-    <div class="col-md-12">
+    <table style="table-layout: fixed; width: 100%;">
+        <colgroup><col style="width: 25%;"/><col style="width: 40%;"/><col style="width: 35%;"/></colgroup>
+        <tbody><tr><td></td>
+        <td>
         <button class="btn btn-primary" id="reconfigureAct" type="button">
-            <b>应用</b> <i id="reconfigureAct_progress"></i>
-        </button>
-    </div>
+                <b>应用</b> <i id="reconfigureAct_progress"></i>
+            </button>
+        </td>
+        <td></td></tr></tbody>
+    </table>
     <div class="col-md-12" style="margin-top: 10px;">
         <div id="responseMsg" class="alert hidden" role="alert"></div>
     </div>

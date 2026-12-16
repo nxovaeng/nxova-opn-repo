@@ -147,11 +147,16 @@
 </div>
 
 <div class="content-box" style="margin-top: 20px; padding: 15px 0;">
-    <div class="col-md-12">
+    <table style="table-layout: fixed; width: 100%;">
+        <colgroup><col style="width: 25%;"/><col style="width: 40%;"/><col style="width: 35%;"/></colgroup>
+        <tbody><tr><td></td>
+        <td>
         <button class="btn btn-primary" id="reconfigureAct" type="button">
-            <b>应用</b> <i id="reconfigureAct_progress"></i>
-        </button>
-    </div>
+                <b>应用</b> <i id="reconfigureAct_progress"></i>
+            </button>
+        </td>
+        <td></td></tr></tbody>
+    </table>
     <div class="col-md-12" style="margin-top: 10px;">
         <div id="responseMsg" class="alert hidden" role="alert"></div>
     </div>

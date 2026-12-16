@@ -34,6 +34,6 @@
         <button class="btn btn-default btn-sm" id="clearLogAct" type="button">清空 mosdns 日志</button>
     </div>
     <div class="col-md-12" style="margin-top: 10px;">
-        <pre id="mosdnsLog" style="max-height: 500px; overflow-y: auto; background: #000; color: #0f0;"></pre>
+        <pre id="mosdnsLog" style="min-height: 200px; max-height: 500px; overflow-y: auto; white-space: pre-wrap; word-break: break-all; background: #000; color: #0f0;"></pre>
     </div>
 </div>

@@ -19,6 +19,12 @@
         text-overflow: clip;
         overflow-wrap: anywhere;
     }
+
+    /* Description paragraphs sit directly in the pane, outside the 15px
+       column padding forms/grids get; pad them to the same left line. */
+    .tab-pane > p.text-muted, .content-box > p.text-muted, .content-box > p {
+        padding-left: 15px; padding-right: 15px;
+    }
 </style>
 
 <script>
@@ -945,6 +951,10 @@
         $(document).on('change', '#DialogNode select', cascadeNode);
         $(document).on('shown.bs.modal', '#DialogNode', function() { setTimeout(cascadeNode, 60); });
     });
+    // Long subscription URL ellipsis-truncates in the dialog input;
+    // full value on hover.
+    $(document).on('mouseover focus', 'input[id="subscription.url"]',
+        function() { this.title = this.value; });
 </script>
 
 <div id="validationBanner" class="alert alert-danger hidden" role="alert" style="white-space: pre-wrap;"></div>
@@ -1107,11 +1117,16 @@
 </div>
 
 <div class="content-box" style="margin-top: 20px; padding: 15px 0;">
-    <div class="col-md-12">
+    <table style="table-layout: fixed; width: 100%;">
+        <colgroup><col style="width: 25%;"/><col style="width: 40%;"/><col style="width: 35%;"/></colgroup>
+        <tbody><tr><td></td>
+        <td>
         <button class="btn btn-primary" id="reconfigureAct" type="button">
-            <b>应用</b> <i id="reconfigureAct_progress"></i>
-        </button>
-    </div>
+                <b>应用</b> <i id="reconfigureAct_progress"></i>
+            </button>
+        </td>
+        <td></td></tr></tbody>
+    </table>
     <div class="col-md-12" style="margin-top: 10px;">
         <div id="responseMsg" class="alert hidden" role="alert"></div>
     </div>

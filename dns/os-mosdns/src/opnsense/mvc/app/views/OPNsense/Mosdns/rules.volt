@@ -266,6 +266,12 @@
        long values stay fully visible. Fixed columns use em widths only
        (percentages collapse in hidden tabs); long-text columns flex. */
     .tabulator-row .tabulator-cell { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+
+    /* Description paragraphs sit directly in the pane, outside the 15px
+       column padding forms/grids get; pad them to the same left line. */
+    .tab-pane > p.text-muted, .content-box > p.text-muted, .content-box > p {
+        padding-left: 15px; padding-right: 15px;
+    }
 </style>
 
 <p class="text-muted" style="margin-bottom: 10px;">
@@ -441,12 +447,16 @@
 <div id="remoteMsg" class="alert hidden" role="alert" style="margin-top: 10px;"></div>
 
 <div class="content-box" style="margin-top: 20px; padding: 15px 0;">
-    <div class="col-md-12">
+    <table style="table-layout: fixed; width: 100%;">
+        <colgroup><col style="width: 25%;"/><col style="width: 40%;"/><col style="width: 35%;"/></colgroup>
+        <tbody><tr><td></td>
+        <td>
         <button class="btn btn-primary" id="applyRulesAct" type="button">
-            <b>应用</b> <i id="applyRulesAct_progress"></i>
-        </button>
-        <span class="text-muted" style="margin-left: 10px;">按当前启用的组重写 mosdns 配置并重启生效：没有合并步骤，各组文件直接列进配置由 mosdns 加载，改哪组都只需点这一次。</span>
-    </div>
+                <b>应用</b> <i id="applyRulesAct_progress"></i>
+            </button>
+        </td>
+        <td style="padding-left: 15px;"><span class="text-muted">按当前启用的组重写 mosdns 配置并重启生效：没有合并步骤，各组文件直接列进配置由 mosdns 加载，改哪组都只需点这一次。</span></td></tr></tbody>
+    </table>
     <div class="col-md-12" style="margin-top: 10px;">
         <div id="applyMsg" class="alert hidden" role="alert"></div>
     </div>

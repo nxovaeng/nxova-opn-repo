@@ -8,6 +8,17 @@
     .upstream-editor .upstream-preset { width: 128px; flex: none; }
     .upstream-editor .upstream-val { flex: 1; }
     .upstream-editor .upstream-invalid { border-color: #a94442 !important; background-color: #f2dede; }
+
+    /* Description paragraphs sit directly in the pane, outside the 15px
+       column padding forms/grids get; pad them to the same left line. */
+    .tab-pane > p.text-muted, .content-box > p.text-muted, .content-box > p {
+        padding-left: 15px; padding-right: 15px;
+    }
+    #previewAct { margin-left: 15px; }
+    #settingsMsg, #configPreview { margin-left: 15px; margin-right: 15px; }
+    /* Few-column grid: Tabulator still renders a grey horizontal scroll
+       track; columns flex/wrap, so no horizontal scroll is needed. */
+    .tabulator .tabulator-tableholder { overflow-x: hidden; }
 </style>
 
 <script>
@@ -426,9 +437,13 @@
         <pre id="configPreview" style="margin-top: 10px; max-height: 400px; overflow: auto;"></pre>
     </div>
     <div id="logs" class="tab-pane fade">
-        <button class="btn btn-default btn-sm" id="refreshLogAct" type="button">刷新</button>
-        <button class="btn btn-default btn-sm" id="clearLogAct" type="button">清空日志</button>
-        <pre id="xrayLog" style="margin-top: 10px; max-height: 500px; overflow-y: auto; background: #000; color: #0f0;"></pre>
+        <div class="col-md-12">
+            <button class="btn btn-default btn-sm" id="refreshLogAct" type="button">刷新</button>
+            <button class="btn btn-default btn-sm" id="clearLogAct" type="button">清空日志</button>
+        </div>
+        <div class="col-md-12" style="margin-top: 10px;">
+            <pre id="xrayLog" style="min-height: 200px; max-height: 500px; overflow-y: auto; white-space: pre-wrap; word-break: break-all; background: #000; color: #0f0;"></pre>
+        </div>
     </div>
     <div id="conntest" class="tab-pane fade">
         <p class="text-muted">经所选 socks 入口 + 当前 live 配置出站检测（命中规则走规则出站，否则走默认出站）；点卡片检测。</p>
@@ -503,11 +518,16 @@
 </div>
 
 <div class="content-box" style="margin-top: 20px; padding: 15px 0;">
-    <div class="col-md-12">
+    <table style="table-layout: fixed; width: 100%;">
+        <colgroup><col style="width: 25%;"/><col style="width: 40%;"/><col style="width: 35%;"/></colgroup>
+        <tbody><tr><td></td>
+        <td>
         <button class="btn btn-primary" id="reconfigureAct" type="button">
-            <b>应用</b> <i id="reconfigureAct_progress"></i>
-        </button>
-    </div>
+                <b>应用</b> <i id="reconfigureAct_progress"></i>
+            </button>
+        </td>
+        <td></td></tr></tbody>
+    </table>
     <div class="col-md-12" style="margin-top: 10px;">
         <div id="responseMsg" class="alert hidden" role="alert"></div>
     </div>

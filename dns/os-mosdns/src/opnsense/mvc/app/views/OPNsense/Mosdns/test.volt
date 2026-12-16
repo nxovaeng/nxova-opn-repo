@@ -28,10 +28,12 @@
 </script>
 
 <div class="content-box">
+    <div class="col-md-12">
     <p class="text-muted">按规则分析模拟域名分流走向（不发真实 DNS 查询）。</p>
     <div class="form-inline">
         <input type="text" id="testDomain" class="form-control" placeholder="example.com" style="min-width: 300px;"/>
         <button class="btn btn-primary btn-sm" id="testDomainAct" type="button">测试</button>
     </div>
     <div id="testResult" style="margin-top: 15px;"></div>
+    </div>
 </div>
