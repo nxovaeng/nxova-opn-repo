@@ -320,6 +320,40 @@ $("#poolRefreshAct").click(loadPool);
 $("#poolPrevAct").click(function() { if (poolPage > 0) { poolPage--; renderPoolPage(); } });
 $("#poolNextAct").click(function() { poolPage++; renderPoolPage(); });
 $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
+
+// ---- manual cleanup (paths fixed server-side; refused mid-round) ----
+$("#clearCacheAct").click(function() {
+stdDialogConfirm('清延迟缓存',
+'删除延迟缓存（latency_cache.json，含死 IP 冷却标记）？下轮将全量 TCPing 重新探测，之前判死的 IP 也会重测，耗时更长。',
+'清理', '取消', function() {
+ajaxCall(url="/api/cfst/run/clearCache", sendData={}, callback=function(data, status) {
+if (data && data['result'] === 'ok') {
+showAlertMsg("#poolResult", "alert-success",
+data['removed']? "延迟缓存已清除，下轮全量 TCPing（死 IP 也重测）。": "延迟缓存本来就是空的，无需清理。", true);
+} else {
+showAlertMsg("#poolResult", "alert-danger",
+"清延迟缓存失败：" + escHtml((data && data['error']) || '无输出'), true);
+}
+});
+}, 'danger');
+});
+$("#clearLogsAct").click(function() {
+stdDialogConfirm('清日志',
+'删除 /var/db/cfst/logs/ 下全部轮次日志，并清空历史记录（history.jsonl）？历史 tab 会一并变空，此操作不可恢复。',
+'清理', '取消', function() {
+ajaxCall(url="/api/cfst/run/clearLogs", sendData={}, callback=function(data, status) {
+if (data && data['result'] === 'ok') {
+showAlertMsg("#historyResult", "alert-success",
+"日志与历史已清除（删 " + escHtml(String(data['removed'] || 0)) + " 个日志文件"
++ (data['history_removed']? "，历史记录已清空": "") + "）。", true);
+$("#grid-history").bootgrid("reload");
+} else {
+showAlertMsg("#historyResult", "alert-danger",
+"清日志失败：" + escHtml((data && data['error']) || '无输出'), true);
+}
+});
+}, 'danger');
+});
 });
     // Long URLs ellipsis-truncate in single-line inputs; full value on hover.
     $(document).on('mouseover focus',
@@ -428,6 +462,7 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 <option value="cm">移动</option>
 </select>
 <button class="btn btn-default" id="poolRefreshAct" type="button">刷新</button>
+<button class="btn btn-default" id="clearCacheAct" type="button" title="删 latency_cache.json（含死 IP 冷却标记），下轮全量 TCPing">清延迟缓存</button>
 <span class="text-muted" id="poolCount" style="margin-left: 8px;"></span>
 <span style="margin-left: 16px;">
 <button class="btn btn-default btn-xs" id="poolPrevAct" type="button">上一页</button>
@@ -436,6 +471,7 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 </span>
 </div>
 <p class="text-muted">上轮扫出来的候选 IP 池（存在 /var/db/cfst/pool.json，每轮刷新；未跑过一轮时为空）。延迟为空表示该 IP 本轮未合格。同一接口也可直接调：GET /api/cfst/run/pool?isp=ct。</p>
+<div class="col-md-12"><div id="poolResult" class="alert hidden" role="alert"></div></div>
 <table class="table table-condensed table-hover table-striped">
 <thead>
 <tr><th>IP</th><th>延迟（ms）</th><th>丢包</th><th>来源</th><th>COLO</th><th>运营商</th></tr>
@@ -475,6 +511,11 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 </div>
 <div class="tab-pane fade" id="tab-history">
 <p class="text-muted">每轮每组一行，存在 /var/db/cfst/history.jsonl；只保留最近 10 轮，每轮日志单独存 /var/db/cfst/logs/，点「日志」看当轮全文。</p>
+<div class="form-inline" style="margin-bottom: 10px;">
+<button class="btn btn-default" id="clearLogsAct" type="button" title="删 logs/ 全部轮次日志 + history.jsonl">清日志</button>
+<span class="text-muted" style="margin-left: 8px;">清掉全部轮次日志，历史记录一并清空；运行中拒绝清理。</span>
+</div>
+<div class="col-md-12"><div id="historyResult" class="alert hidden" role="alert"></div></div>
 <table id="grid-history" class="table table-condensed table-hover table-striped">
 <thead>
 <tr>

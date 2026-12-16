@@ -74,6 +74,45 @@ class RunController extends ApiControllerBase
     }
 
     /**
+     * Clear the latency cache (latency_cache.json, incl. dead-IP
+     * cooldown marks) so the next round TCPings the full pool.
+     * The path is fixed in cleanup.py; the frontend sends no path.
+     * Refused while a round is running. POST /api/cfst/run/clearCache
+     */
+    public function clearCacheAction()
+    {
+        if (!$this->request->isPost()) {
+            return ['result' => 'failed', 'error' => '需要 POST'];
+        }
+        $backend = new Backend();
+        $raw = trim($backend->configdRun('cfst clearcache'));
+        $data = json_decode($raw, true);
+        if (!is_array($data)) {
+            return ['result' => 'failed', 'error' => $raw !== '' ? $raw : '清理无输出'];
+        }
+        return $data;
+    }
+
+    /**
+     * Clear all per-round log files and history.jsonl. The paths
+     * are fixed in cleanup.py; the frontend sends no path.
+     * Refused while a round is running. POST /api/cfst/run/clearLogs
+     */
+    public function clearLogsAction()
+    {
+        if (!$this->request->isPost()) {
+            return ['result' => 'failed', 'error' => '需要 POST'];
+        }
+        $backend = new Backend();
+        $raw = trim($backend->configdRun('cfst clearlogs'));
+        $data = json_decode($raw, true);
+        if (!is_array($data)) {
+            return ['result' => 'failed', 'error' => $raw !== '' ? $raw : '清理无输出'];
+        }
+        return $data;
+    }
+
+    /**
      * Candidate pool for the IP池 tab, filtered by ISP.
      * GET /api/cfst/run/pool?isp=ct&current=&rowCount=&searchPhrase=
      * -> {"rows": [...], "total": N, "current": N, "ts": N}.
