@@ -75,6 +75,14 @@ AllAvg/CT/CU/CM，CNAME 与 cfpool、离线种子的 IP 无 tag，全组
 - 未配任何分组时走 legacy 回退：用「通用」页里的默认测速 URL /
   记录名 / 运营商合成一个 `default` 组，行为与单目标版完全一
   致，老用户升级后不用改配置。
+- **分组 Zone 覆盖（模型 1.6.0）**：每组可填自己的 `zone_name`
+  （根域名，如 nxova.eu.cc），留空继承通用 Zone；填了按名查
+  zone（通用 zone id 不复用），token 须有该 zone 权限，记录名
+  须属于该 zone（保存时字段级校验、运行时再查）。查不到 zone
+  只跳该组记 `zone_not_found`，不回落通用 zone 误写；影子模式
+  同样按组 zone 走决策并在 log 打实际 zone（有 token 时只读
+  查 zone 验证）。只加 zone_name 不加 zone_id：按名查足够，少
+  一个易错字段。
 - 历史每轮每组一行（新增 `group` 字段）；手动跑的轮询改为每
   15 秒同时取历史与 `cfst status`（run.lock 探锁），有本轮新行
   **且** status 报 not running 才算完成（最多 8 分钟），结果横

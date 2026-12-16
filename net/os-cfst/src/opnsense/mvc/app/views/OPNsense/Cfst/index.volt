@@ -62,6 +62,10 @@ return escHtml(m[row.isp] || row.isp || '');
 testUrlFmt: function(column, row) {
 return row.test_url? escHtml(row.test_url):
 '<span class="text-muted">继承默认</span>';
+},
+zoneFmt: function(column, row) {
+return row.zone_name? escHtml(row.zone_name):
+'<span class="text-muted">继承默认</span>';
 }
 }
 }
@@ -334,6 +338,7 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 <th data-column-id="name" data-type="string">分组名</th>
 <th data-column-id="test_url" data-type="string" data-formatter="testUrlFmt">测速文件 URL</th>
 <th data-column-id="record_names" data-type="string">记录名</th>
+<th data-column-id="zone_name" data-type="string" data-formatter="zoneFmt">Zone</th>
 <th data-column-id="isp" data-type="string" data-formatter="ispFmt">运营商</th>
 <th data-column-id="colo_filter" data-type="string">COLO 白名单</th>
 <th data-column-id="commands" data-width="7em" data-formatter="commands" data-sortable="false">操作</th>

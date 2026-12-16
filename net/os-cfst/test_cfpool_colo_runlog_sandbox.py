@@ -339,7 +339,7 @@ def _read(rel):
     with open(os.path.join(HERE, rel), encoding="utf-8") as f:
         return f.read()
 _model = _read("src/opnsense/mvc/app/models/OPNsense/Cfst/Cfst.xml")
-assert "<version>1.5.0</version>" in _model
+assert "<version>1.6.0</version>" in _model
 assert "<speed_test_urls type=" in _model
 assert "cfst.probe.speed_test_urls" in _read(
     "src/opnsense/mvc/app/controllers/OPNsense/Cfst/forms/probe.xml")
@@ -352,7 +352,7 @@ assert '"colo_filter": {{ _g.colo_filter' in _read(
     "src/opnsense/service/templates/OPNsense/Cfst/config.json")
 _ctrl = _read("src/opnsense/mvc/app/controllers/OPNsense/Cfst/Api/"
               "SettingsController.php")
-assert "'group.colo_filter'" in _ctrl and "groupColoValidation" in _ctrl
+assert "'group.colo_filter'" in _ctrl and "groupValidation" in _ctrl
 assert 'data-column-id="colo_filter"' in _read(
     "src/opnsense/mvc/app/views/OPNsense/Cfst/index.volt")
 print("9 static wiring OK")

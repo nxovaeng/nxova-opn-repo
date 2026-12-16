@@ -180,20 +180,71 @@ class SettingsController extends ApiMutableModelControllerBase
     }
 
     /**
-     * Per-group COLO whitelist: reject an invalid value with a
-     * field-level message before add/set persists anything.
+     * Per-group zone override: empty inherits the general zone;
+     * otherwise a dotted root domain (nxova.eu.cc). Returns an
+     * error string, or null when valid.
+     */
+    private function zoneNameError($zone)
+    {
+        $zone = trim((string)$zone);
+        if ($zone !== ''
+            && !preg_match('/^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$/', $zone)) {
+            return '填 Zone 根域名，如 nxova.eu.cc（留空继承通用 Zone）';
+        }
+        return null;
+    }
+
+    /**
+     * Per-group field checks (COLO whitelist, zone override):
+     * reject invalid values with a field-level message before
+     * add/set persists anything. When the group pins its own
+     * zone, every record name must belong to that zone (suffix
+     * match) -- writing another zone's name into this zone would
+     * fail at the API or, worse, create a stray record. Empty
+     * zone keeps the legacy behaviour (no suffix check against
+     * the general zone, so existing configs are never blocked).
      * Returns a failed-result array, or null when valid/absent.
      */
-    private function groupColoValidation()
+    private function groupValidation()
     {
         if ($this->request->isPost() && $this->request->hasPost('group')) {
             $data = $this->request->getPost('group');
-            if (is_array($data) && isset($data['colo_filter'])) {
+            if (!is_array($data)) {
+                return null;
+            }
+            $validations = [];
+            if (isset($data['colo_filter'])) {
                 $err = $this->coloFilterError($data['colo_filter']);
                 if ($err !== null) {
-                    return ['result' => 'failed',
-                            'validations' => ['group.colo_filter' => $err]];
+                    $validations['group.colo_filter'] = $err;
                 }
+            }
+            $zone = isset($data['zone_name'])
+                ? strtolower(trim((string)$data['zone_name'])) : '';
+            if (isset($data['zone_name'])) {
+                $err = $this->zoneNameError($zone);
+                if ($err !== null) {
+                    $validations['group.zone_name'] = $err;
+                }
+            }
+            if ($zone !== '' && !isset($validations['group.zone_name'])
+                && isset($data['record_names'])) {
+                foreach (explode(',', (string)$data['record_names']) as $name) {
+                    $name = strtolower(trim($name));
+                    if ($name === '') {
+                        continue;
+                    }
+                    if ($name !== $zone
+                        && substr($name, -strlen($zone) - 1) !== '.' . $zone) {
+                        $validations['group.record_names'] =
+                            '记录名 ' . $name . ' 不属于本组 Zone ' . $zone;
+                        break;
+                    }
+                }
+            }
+            if (!empty($validations)) {
+                return ['result' => 'failed',
+                        'validations' => $validations];
             }
         }
         return null;
@@ -205,7 +256,7 @@ class SettingsController extends ApiMutableModelControllerBase
             return ['result' => 'failed',
                     'validations' => ['group' => '最多 ' . self::MAX_GROUPS . ' 个分组']];
         }
-        $invalid = $this->groupColoValidation();
+        $invalid = $this->groupValidation();
         if ($invalid !== null) {
             return $invalid;
         }
@@ -214,7 +265,7 @@ class SettingsController extends ApiMutableModelControllerBase
 
     public function setGroupAction($uuid)
     {
-        $invalid = $this->groupColoValidation();
+        $invalid = $this->groupValidation();
         if ($invalid !== null) {
             return $invalid;
         }

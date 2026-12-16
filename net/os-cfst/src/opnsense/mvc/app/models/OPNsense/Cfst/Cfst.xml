@@ -1,6 +1,6 @@
 <model>
     <mount>//OPNsense/cfst</mount>
-    <version>1.5.0</version>
+    <version>1.6.0</version>
     <description>Cloudflare preferred-IP prober (cron-driven, no daemon)</description>
     <items>
         <general>
@@ -190,6 +190,10 @@ https://cdn.jsdelivr.net/gh/DustinWin/BestCF@bestcf/bestcf-ip.txt</default>
                     <Required>Y</Required>
                     <help>该分组要更新的灰云 A 记录名，多个用逗号分隔，如 best-jp.example.com, best-jp2.example.com。都会被写成同一最优 IP，proxied=false。</help>
                 </record_names>
+                <zone_name type="TextField">
+                    <Mask>/^([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+)?$/</Mask>
+                    <help>该分组记录所在的 Cloudflare Zone（根域名，如 nxova.eu.cc），可留空：留空继承通用页的 Zone（cf_zone_name/cf_zone_id）；填了以本组为准、按名查 zone，API token 须有该 zone 的权限。本组记录名须属于该 zone。查不到该 zone 时跳过本组不更新 DNS，不回落通用 zone。</help>
+                </zone_name>
                 <isp type="OptionField">
                     <default>all</default>
                     <Required>Y</Required>

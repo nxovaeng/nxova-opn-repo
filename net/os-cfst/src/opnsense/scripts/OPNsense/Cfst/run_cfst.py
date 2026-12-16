@@ -424,10 +424,13 @@ def normalize_isp(isp):
 def load_groups(cfg):
     """Normalize cfg['groups'] (Jinja-rendered array) to a list of
     group dicts {name, test_url, record_names[list], isp,
-    colo_filter}. colo_filter missing/empty = inherit the global
-    probe.colo_filter default; test_url empty = inherit the
-    general default test_url (both empty -> the group is skipped
-    at speed time, named in log/history).
+    colo_filter, zone_name}. colo_filter missing/empty = inherit
+    the global probe.colo_filter default; test_url empty = inherit
+    the general default test_url (both empty -> the group is
+    skipped at speed time, named in log/history); zone_name
+    empty = inherit the general cf_zone_name/cf_zone_id, set =
+    this group writes its records into that zone (looked up by
+    name; the general zone id is never reused for it).
 
     The template renders a clean JSON array, but the loader also
     tolerates the other shapes an OPNsense ArrayField can take in
@@ -452,18 +455,21 @@ def load_groups(cfg):
             records = split_list(item.get("record_names", ""))
             isp = normalize_isp(item.get("isp", "all"))
             colo_filter = (item.get("colo_filter") or "").strip()
+            zone_name = cf_update.normalize_zone_name(
+                item.get("zone_name") or "")
             if not name and not records:
                 continue
             groups.append({"name": name, "test_url": test_url,
                            "record_names": records, "isp": isp,
-                           "colo_filter": colo_filter})
+                           "colo_filter": colo_filter,
+                           "zone_name": zone_name})
     if groups:
         return groups
     return [{"name": "default",
              "test_url": (cfg.get("test_url") or "").strip(),
              "record_names": split_list(cfg.get("record_name", "")),
              "isp": normalize_isp(cfg.get("isp", "all")),
-             "colo_filter": ""}]
+             "colo_filter": "", "zone_name": ""}]
 
 
 def filter_by_isp(rows, isp_tags, group_isp):
@@ -571,6 +577,7 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
         "candidates_tested": 0,
         "candidates_total": 0,
         "colo_filter": "",
+        "zone": "",
         "colo_kept": None,
         "colo_dist": {},
         "best_colo": "",
@@ -598,10 +605,18 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
         write_hist(hist)
         return summary
 
+    def effective_zone(group):
+        """The zone this group writes into: its own zone_name
+        override, else the general cf_zone_name (may be '' when
+        only cf_zone_id is configured)."""
+        return group.get("zone_name") or cf_update.normalize_zone_name(
+            cfg.get("cf_zone_name", ""))
+
     def group_hist(group, group_dir):
         row = dict(hist_base)
         row["group"] = group["name"]
         row["isp"] = group["isp"]
+        row["zone"] = effective_zone(group)
         row["previous_ip"] = current_ip(group_dir)
         return row
 
@@ -609,6 +624,7 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
         return {
             "name": group["name"],
             "isp": group["isp"],
+            "zone": effective_zone(group),
             "result": "ok",
             "event": "",
             "best_ip": "",
@@ -807,6 +823,45 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
         gsum = group_summary(group, gdir)
         summary["groups"].append(gsum)
         hist = group_hist(group, gdir)
+        # --- zone gate (before any probing for this group) ---
+        # Log the effective zone every round, shadow included.
+        # A group pinning its own zone must keep its record names
+        # inside it; a zone that cannot be resolved (not found /
+        # token has no rights) skips ONLY this group -- never fall
+        # back to the general zone and write into the wrong place.
+        # Resolution is a read-only GET, so shadow mode checks it
+        # too when a token is configured; tokenless shadow keeps
+        # the old behaviour (decision only, nothing to verify).
+        zone = effective_zone(group)
+        log(f"  [{group['name']}] Zone: {zone or '(未配, 用通用 zone id)'}"
+            f"{' (本组覆盖)' if group.get('zone_name') else ' (继承通用)'}")
+        outside = cf_update.records_outside_zone(
+            group["record_names"], group.get("zone_name", ""))
+        zone_error = ""
+        zone_event = ""
+        if outside:
+            zone_event = "record_zone_mismatch"
+            zone_error = (f"分组 {group['name']} 记录名 "
+                          f"{', '.join(outside)} 不属于本组 Zone "
+                          f"{group['zone_name']}, 跳过该组不更新 DNS")
+        elif (cfg.get("cf_api_token") or "").strip():
+            cf_update.set_config(_cf_env(cfg, group))
+            try:
+                cf_update.get_zone_id(group.get("zone_name") or None)
+            except Exception as e:
+                zone_event = "zone_not_found"
+                zone_error = (f"分组 {group['name']} Zone "
+                              f"{zone or '(通用)'} 解析失败: {e}; "
+                              f"跳过该组不更新 DNS")
+        if zone_event:
+            gsum["result"] = "error"
+            gsum["event"] = zone_event
+            gsum["error"] = zone_error
+            hist["event"] = zone_event
+            hist["error"] = zone_error
+            log(f"  [{group['name']}] {zone_error}")
+            write_hist(hist)
+            continue
         rows_f, isp_rows = group_rows(idx, group, hist)
         hist["candidates_tested"] = len(rows_f)
         gsum["candidates_tested"] = len(rows_f)
@@ -1024,10 +1079,15 @@ def _cf_env(cfg, group=None):
     record_name = (cfg.get("record_name", "") or "").strip()
     if group is not None and group.get("record_names"):
         record_name = group["record_names"][0]
+    # Group zone override: pin CF_ZONE_NAME to the group's zone and
+    # blank CF_ZONE_ID (that id is the general zone's; reusing it
+    # would write this group's records into the wrong zone).
+    zone_name = cf_update.normalize_zone_name(
+        (group or {}).get("zone_name", ""))
     return {
         "CF_API_TOKEN": cfg.get("cf_api_token", ""),
-        "CF_ZONE_NAME": cfg.get("cf_zone_name", ""),
-        "CF_ZONE_ID": cfg.get("cf_zone_id", ""),
+        "CF_ZONE_NAME": zone_name or cfg.get("cf_zone_name", ""),
+        "CF_ZONE_ID": "" if zone_name else cfg.get("cf_zone_id", ""),
         "CF_RECORD_NAME": record_name,
         "CF_RECORD_TTL": "1",
         "UPDATE_ENABLED": "true" if cfg.get("update_enabled") else "false",

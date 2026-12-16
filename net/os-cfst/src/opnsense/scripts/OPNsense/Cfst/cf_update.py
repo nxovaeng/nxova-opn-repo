@@ -183,17 +183,65 @@ def cf_api(method, path, body=None, max_retries=3):
             raise RuntimeError(f"Cloudflare API 网络错误: {e}")
 
 
-def get_zone_id():
+def normalize_zone_name(zone):
+    """Lowercase, strip whitespace and the trailing dot."""
+    return (zone or "").strip().lower().rstrip(".")
+
+
+def records_outside_zone(names, zone):
+    """Record names that do not belong to `zone` (suffix match;
+    the zone apex itself counts as inside). Empty zone = no check
+    (legacy behaviour, never blocks existing configs)."""
+    zone = normalize_zone_name(zone)
+    if not zone:
+        return []
+    out = []
+    for name in names or []:
+        n = normalize_zone_name(name)
+        if n and n != zone and not n.endswith("." + zone):
+            out.append(name)
+    return out
+
+
+# Zone name/id -> zone id, cached for the whole round: several
+# groups may share one zone (inherited or the same override) and
+# must not each re-query it. One process = one round, so no TTL.
+_ZONE_CACHE = {}
+
+
+def clear_zone_cache():
+    _ZONE_CACHE.clear()
+
+
+def get_zone_id(zone_name=None):
+    """Resolve the effective zone id.
+
+    zone_name given (a group's own override): look it up by name,
+    ignoring CF_ZONE_ID -- that id belongs to the general zone and
+    using it here would silently write into the wrong zone.
+    zone_name None: legacy general behaviour (CF_ZONE_ID wins,
+    else CF_ZONE_NAME lookup). Raises RuntimeError when the zone
+    is unconfigured, not found, or the token cannot see it.
+    """
+    if zone_name is not None:
+        name = normalize_zone_name(zone_name)
+        if not name:
+            raise RuntimeError("未配置 Zone 名称")
+        key = ("name", name)
+        if key in _ZONE_CACHE:
+            return _ZONE_CACHE[key]
+        zones = cf_api("GET", "/zones?name="
+                       + urllib.parse.quote(name, safe=""))
+        if not zones:
+            raise RuntimeError(
+                f"Cloudflare 账户下未找到域名托管区域: {name}"
+                "（或 API token 无该 zone 权限）")
+        _ZONE_CACHE[key] = zones[0]["id"]
+        return _ZONE_CACHE[key]
     zid = env("CF_ZONE_ID")
     if zid:
         return zid
-    name = env("CF_ZONE_NAME")
-    if not name:
-        raise RuntimeError("未配置 CF_ZONE_NAME 或 CF_ZONE_ID")
-    zones = cf_api("GET", f"/zones?name={name}")
-    if not zones:
-        raise RuntimeError(f"Cloudflare 账户下未找到域名托管区域: {name}")
-    return zones[0]["id"]
+    return get_zone_id(env("CF_ZONE_NAME"))
 
 
 def get_records(zone_id, name):
@@ -476,7 +524,8 @@ def decide(rows, dry_run=None, rollback=False, state_dir=None,
         _audit(entry)
         return 0, entry
 
-    entry = {"ts": int(time.time()), "rows": len(rows)}
+    entry = {"ts": int(time.time()), "rows": len(rows),
+             "zone": normalize_zone_name(env("CF_ZONE_NAME"))}
 
     # === 测速轮 ===
     # 选优: 速度达标 (>= SPEED_MIN) 的里面按延时+速度加权分排序取
@@ -590,7 +639,8 @@ def decide(rows, dry_run=None, rollback=False, state_dir=None,
     if dry:
         entry["event"] = "dry_run_would_update"
         _audit(entry)
-        log(f"[影子/dry-run] 将把 {', '.join(names) or '(未配记录名)'} 从 "
+        log(f"[影子/dry-run] Zone {entry['zone'] or '(未配)'}: "
+            f"将把 {', '.join(names) or '(未配记录名)'} 从 "
             f"{', '.join(cur_ips) or '(无)'} 更新为 {', '.join(target_ips)} "
             f"(最优 {best['speed']:.2f} MB/s, {best['latency']:.0f}ms), "
             f"未调用 Cloudflare API")
@@ -632,7 +682,8 @@ def decide(rows, dry_run=None, rollback=False, state_dir=None,
     entry["old_ip"] = old_ip
     _audit(entry)
 
-    log_msg = f"DNS 更新成功: {', '.join(names)} " \
+    log_msg = f"DNS 更新成功 (Zone {entry['zone'] or '(未配)'}): " \
+              f"{', '.join(names)} " \
               f"{', '.join(first_old_ips) or '(新建)'} -> {', '.join(target_ips)} " \
               f"({best['speed']:.2f} MB/s, {best['latency']:.0f}ms, proxied=false, ttl={env('CF_RECORD_TTL', '1')})"
     log(log_msg)

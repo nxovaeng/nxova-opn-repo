@@ -18,6 +18,12 @@
         <help>该分组要更新的灰云 A 记录名，多个用逗号分隔，如 best-jp.example.com, best-jp2.example.com。都会被写成同一最优 IP，proxied=false。</help>
     </field>
     <field>
+        <id>group.zone_name</id>
+        <label>Zone（本组）</label>
+        <type>text</type>
+        <help>该分组记录所在的 Cloudflare Zone 根域名，如 nxova.eu.cc。留空 = 继承通用页的 Zone；填了以本组为准，API token 须有该 zone 的权限，本组记录名须属于该 zone。查不到该 zone 时跳过本组不更新 DNS。</help>
+    </field>
+    <field>
         <id>group.isp</id>
         <label>运营商线路</label>
         <type>dropdown</type>
