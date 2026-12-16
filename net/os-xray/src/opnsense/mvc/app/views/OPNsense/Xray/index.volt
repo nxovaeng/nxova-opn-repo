@@ -11,6 +11,26 @@
 </style>
 
 <script>
+
+    // Result banners: success/info auto-hide after 3s (delayMs
+    // overrides; 0 = stay), danger/warning stay until the next
+    // message. The timer lives on the element and is cleared on
+    // every show, so repeat clicks are never hidden by a stale one.
+    function showAlertMsg(el, cls, content, isHtml, delayMs) {
+        var $el = $(el);
+        clearTimeout($el.data('alertTimer'));
+        $el.removeClass('hidden alert-success alert-danger alert-info alert-warning')
+           .addClass(cls);
+        if (isHtml) { $el.html(content); } else { $el.text(content); }
+        var delay = (delayMs === undefined)
+            ? ((cls === 'alert-success' || cls === 'alert-info') ? 3000 : 0)
+            : delayMs;
+        if (delay > 0) {
+            $el.data('alertTimer', setTimeout(function() {
+                $el.addClass('hidden');
+            }, delay));
+        }
+    }
     function escHtml(s) {
         return $('<div>').text(s == null ? '' : String(s)).html();
     }
@@ -40,8 +60,7 @@
         $("#saveGeneralAct").click(function() {
             saveFormToEndpoint(url="/api/xray/settings/set", formid='frm_GeneralSettings',
                 callback_ok=function() {
-                    $("#responseMsg").removeClass("hidden alert-danger alert-info").addClass("alert-success")
-                        .html("设置已保存，点底部「应用」生效。");
+                    showAlertMsg("#responseMsg", "alert-success", "设置已保存，点底部「应用」生效。", true);
                 });
         });
 
@@ -253,7 +272,7 @@
                 $("#reconfigureAct_progress").removeClass("fa fa-spinner fa-pulse");
                 var msg = data['status'] == 'ok' ? "配置已应用。" : (data['status_msg'] || "应用失败。");
                 var cls = data['status'] == 'ok' ? "alert-success" : "alert-danger";
-                $("#responseMsg").removeClass("hidden alert-success alert-danger alert-info").addClass(cls).html(escHtml(msg));
+                showAlertMsg("#responseMsg", cls, escHtml(msg), true);
                 updateServiceControlUI('xray');
                 refreshValidationBanner();
             });
@@ -269,9 +288,9 @@
             ajaxCall(url="/api/xray/service/testConfig", sendData={}, callback=function(data, status) {
                 var $m = $("#settingsMsg");
                 if (data['result'] == 'ok') {
-                    $m.removeClass("hidden alert-danger").addClass("alert-success").text("当前已生成的配置校验通过（xray -test）。");
+                    showAlertMsg($m, "alert-success", "当前已生成的配置校验通过（xray -test）。");
                 } else {
-                    $m.removeClass("hidden alert-success").addClass("alert-danger").text("校验失败：" + (data['output'] || ''));
+                    showAlertMsg($m, "alert-danger", "校验失败：" + (data['output'] || ''));
                 }
             });
         });

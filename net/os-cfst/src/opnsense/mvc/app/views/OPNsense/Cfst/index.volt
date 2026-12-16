@@ -4,6 +4,26 @@
 #}
 
 <script>
+
+    // Result banners: success/info auto-hide after 3s (delayMs
+    // overrides; 0 = stay), danger/warning stay until the next
+    // message. The timer lives on the element and is cleared on
+    // every show, so repeat clicks are never hidden by a stale one.
+    function showAlertMsg(el, cls, content, isHtml, delayMs) {
+        var $el = $(el);
+        clearTimeout($el.data('alertTimer'));
+        $el.removeClass('hidden alert-success alert-danger alert-info alert-warning')
+           .addClass(cls);
+        if (isHtml) { $el.html(content); } else { $el.text(content); }
+        var delay = (delayMs === undefined)
+            ? ((cls === 'alert-success' || cls === 'alert-info') ? 3000 : 0)
+            : delayMs;
+        if (delay > 0) {
+            $el.data('alertTimer', setTimeout(function() {
+                $el.addClass('hidden');
+            }, delay));
+        }
+    }
 function escHtml(s) {
 return $('<div>').text(s == null? '': String(s)).html();
 }
@@ -26,8 +46,7 @@ function bindSave(btnId, formId) {
 $(btnId).click(function() {
 saveFormToEndpoint(url="/api/cfst/settings/set", formid=formId,
 callback_ok=function() {
-$("#responseMsg").removeClass("hidden alert-danger alert-info").addClass("alert-success")
-.html("设置已保存，点右上角「应用」生效。");
+showAlertMsg("#responseMsg", "alert-success", "设置已保存，点右上角「应用」生效。", true);
 });
 });
 }
@@ -42,7 +61,7 @@ $("#applyAct_progress").removeClass("fa fa-spinner fa-pulse");
 var ok = data['status'] === 'ok';
 var cls = ok? "alert-success": "alert-danger";
 var msg = ok? "已应用：配置与定时任务已重新生成。": "应用失败。";
-$("#responseMsg").removeClass("hidden alert-success alert-danger alert-info").addClass(cls).html(escHtml(msg));
+showAlertMsg("#responseMsg", cls, escHtml(msg), true);
 });
 });
 
@@ -120,8 +139,7 @@ $log.scrollTop($log[0].scrollHeight);
 });
 }
 function finishPoll(html, ok) {
-$("#runResult").removeClass("hidden alert-info alert-success alert-danger")
-.addClass(ok? "alert-success": "alert-danger").html(html);
+showAlertMsg("#runResult", ok? "alert-success": "alert-danger", html, true, ok? 10000: 0);
 $btn.prop('disabled', false);
 $prog.removeClass("fa fa-spinner fa-pulse");
 $("#grid-history").bootgrid("reload");
@@ -167,8 +185,7 @@ var $btn = $(this);
 var startTs = Math.floor(Date.now() / 1000);
 $btn.prop('disabled', true);
 $("#runNowAct_progress").addClass("fa fa-spinner fa-pulse");
-$("#runResult").removeClass("hidden alert-success alert-danger").addClass("alert-info")
-.html("本轮已启动，后台运行中（分组越多越久），页面正在等结果……");
+showAlertMsg("#runResult", "alert-info", "本轮已启动，后台运行中（分组越多越久），页面正在等结果……", true, 0);
 $("#runLog").removeClass("hidden").text("等日志……");
 ajaxCall(url="/api/cfst/run/run", sendData={}, callback=function(data, status) {
 if (data['result'] === 'started') {
@@ -176,8 +193,7 @@ pollRunResult(startTs, $btn, $("#runNowAct_progress"));
 } else {
 $btn.prop('disabled', false);
 $("#runNowAct_progress").removeClass("fa fa-spinner fa-pulse");
-$("#runResult").removeClass("alert-info alert-success").addClass("alert-danger")
-.html("启动失败：" + escHtml(data['error'] || '无输出'));
+showAlertMsg("#runResult", "alert-danger", "启动失败：" + escHtml(data['error'] || '无输出'), true);
 $("#grid-history").bootgrid("reload");
 }
 });

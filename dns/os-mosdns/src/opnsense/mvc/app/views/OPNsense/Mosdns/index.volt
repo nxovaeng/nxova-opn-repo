@@ -11,6 +11,26 @@
 </style>
 
 <script>
+
+    // Result banners: success/info auto-hide after 3s (delayMs
+    // overrides; 0 = stay), danger/warning stay until the next
+    // message. The timer lives on the element and is cleared on
+    // every show, so repeat clicks are never hidden by a stale one.
+    function showAlertMsg(el, cls, content, isHtml, delayMs) {
+        var $el = $(el);
+        clearTimeout($el.data('alertTimer'));
+        $el.removeClass('hidden alert-success alert-danger alert-info alert-warning')
+           .addClass(cls);
+        if (isHtml) { $el.html(content); } else { $el.text(content); }
+        var delay = (delayMs === undefined)
+            ? ((cls === 'alert-success' || cls === 'alert-info') ? 3000 : 0)
+            : delayMs;
+        if (delay > 0) {
+            $el.data('alertTimer', setTimeout(function() {
+                $el.addClass('hidden');
+            }, delay));
+        }
+    }
     $(document).ready(function() {
         var data_get_map = {
             'frm_GeneralSettings': "/api/mosdns/settings/get",
@@ -26,14 +46,10 @@
         function saveSection(formid) {
             saveFormToEndpoint(url="/api/mosdns/settings/set", formid=formid,
                 callback_ok=function() {
-                    $("#responseMsg").removeClass("hidden")
-                        .removeClass("alert-danger alert-info").addClass("alert-success")
-                        .html("{{ lang._('Settings saved. Press Apply to activate.') }}");
+                    showAlertMsg("#responseMsg", "alert-success", "{{ lang._('Settings saved. Press Apply to activate.') }}", true);
                 },
                 callback_fail=function() {
-                    $("#responseMsg").removeClass("hidden")
-                        .removeClass("alert-success alert-info").addClass("alert-danger")
-                        .html("{{ lang._('Failed to save settings.') }}");
+                    showAlertMsg("#responseMsg", "alert-danger", "{{ lang._('Failed to save settings.') }}", true);
                 }
             );
         }
@@ -54,7 +70,7 @@
                     msg = (data['status_msg'] || "{{ lang._('Apply failed.') }}");
                     cls = "alert-danger";
                 }
-                $("#responseMsg").removeClass("hidden alert-success alert-danger alert-info").addClass(cls).html(msg);
+                showAlertMsg("#responseMsg", cls, msg, true);
                 updateServiceControlUI('mosdns');
             });
         });

@@ -23,6 +23,26 @@
 </style>
 
 <script>
+
+    // Result banners: success/info auto-hide after 3s (delayMs
+    // overrides; 0 = stay), danger/warning stay until the next
+    // message. The timer lives on the element and is cleared on
+    // every show, so repeat clicks are never hidden by a stale one.
+    function showAlertMsg(el, cls, content, isHtml, delayMs) {
+        var $el = $(el);
+        clearTimeout($el.data('alertTimer'));
+        $el.removeClass('hidden alert-success alert-danger alert-info alert-warning')
+           .addClass(cls);
+        if (isHtml) { $el.html(content); } else { $el.text(content); }
+        var delay = (delayMs === undefined)
+            ? ((cls === 'alert-success' || cls === 'alert-info') ? 3000 : 0)
+            : delayMs;
+        if (delay > 0) {
+            $el.data('alertTimer', setTimeout(function() {
+                $el.addClass('hidden');
+            }, delay));
+        }
+    }
     function escHtml(s) {
         return $('<div>').text(s == null ? '' : String(s)).html();
     }
@@ -222,9 +242,7 @@
             ajaxCall(url='/api/xray/settings/toggleNode/' + uuid + '/' + target,
                 sendData={}, callback=function(data, status) {
                     if (data && (data['result'] === 'failed' || data['status'] === 'failed')) {
-                        $("#responseMsg").removeClass("hidden alert-success alert-info")
-                            .addClass("alert-danger")
-                            .text(data['error'] || data['status_msg'] || '切换失败。');
+                        showAlertMsg("#responseMsg", "alert-danger", data['error'] || data['status_msg'] || '切换失败。');
                     }
                     $("#grid-nodes").bootgrid("reload");
                     refreshNodeMap();
@@ -281,8 +299,7 @@
                 if (data['result'] === 'saved') {
                     window.__activeUuid = uuid;
                     updateActiveUI();
-                    $("#responseMsg").removeClass("hidden alert-danger alert-info").addClass("alert-success")
-                        .html("活动节点已切换，点底部「应用」生效。");
+                    showAlertMsg("#responseMsg", "alert-success", "活动节点已切换，点底部「应用」生效。", true);
                 }
             });
         }
@@ -379,8 +396,7 @@
                     if (isSub) {
                         $("#subResult").removeClass("text-danger").addClass("text-success").text(msg);
                     } else {
-                        $("#responseMsg").removeClass("hidden alert-danger alert-info")
-                            .addClass("alert-success").html(escHtml(msg));
+                        showAlertMsg("#responseMsg", "alert-success", escHtml(msg), true);
                     }
                     $("#grid-nodes").bootgrid("reload");
                     $("#grid-subscriptions").bootgrid("reload");
@@ -394,8 +410,7 @@
                     if (isSub) {
                         $("#subResult").removeClass("text-success").addClass("text-danger").text(err);
                     } else {
-                        $("#responseMsg").removeClass("hidden alert-success alert-info")
-                            .addClass("alert-danger").html(escHtml(err));
+                        showAlertMsg("#responseMsg", "alert-danger", escHtml(err), true);
                     }
                 }
             });
@@ -767,7 +782,7 @@
                 $("#reconfigureAct_progress").removeClass("fa fa-spinner fa-pulse");
                 var msg = data['status'] == 'ok' ? "配置已应用。" : (data['status_msg'] || "应用失败。");
                 var cls = data['status'] == 'ok' ? "alert-success" : "alert-danger";
-                $("#responseMsg").removeClass("hidden alert-success alert-danger alert-info").addClass(cls).html(escHtml(msg));
+                showAlertMsg("#responseMsg", cls, escHtml(msg), true);
                 updateServiceControlUI('xray');
                 refreshValidationBanner();
             });

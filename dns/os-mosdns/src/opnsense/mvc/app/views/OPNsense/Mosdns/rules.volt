@@ -127,6 +127,7 @@
 
         $("#applyRulesAct").click(function() {
             var $m = $("#applyMsg");
+            clearTimeout($m.data('alertTimer'));
             $m.removeClass("text-danger text-success").addClass("text-muted").text("应用中…");
             ajaxCall("/api/mosdns/service/applyRules", {}, function(data, status) {
                 if (data && data['result'] === 'ok') {
@@ -136,6 +137,8 @@
                         $m.removeClass("text-muted").addClass("text-danger").text(txt);
                     } else {
                         $m.removeClass("text-muted text-danger").addClass("text-success").text(txt);
+                        // success ack auto-clears; warnings/errors stay
+                        $m.data('alertTimer', setTimeout(function() { $m.text(''); }, 3000));
                     }
                 } else {
                     $m.removeClass("text-muted").addClass("text-danger")

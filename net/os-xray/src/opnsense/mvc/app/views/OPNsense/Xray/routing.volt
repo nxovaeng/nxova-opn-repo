@@ -4,6 +4,26 @@
  #}
 
 <script>
+
+    // Result banners: success/info auto-hide after 3s (delayMs
+    // overrides; 0 = stay), danger/warning stay until the next
+    // message. The timer lives on the element and is cleared on
+    // every show, so repeat clicks are never hidden by a stale one.
+    function showAlertMsg(el, cls, content, isHtml, delayMs) {
+        var $el = $(el);
+        clearTimeout($el.data('alertTimer'));
+        $el.removeClass('hidden alert-success alert-danger alert-info alert-warning')
+           .addClass(cls);
+        if (isHtml) { $el.html(content); } else { $el.text(content); }
+        var delay = (delayMs === undefined)
+            ? ((cls === 'alert-success' || cls === 'alert-info') ? 3000 : 0)
+            : delayMs;
+        if (delay > 0) {
+            $el.data('alertTimer', setTimeout(function() {
+                $el.addClass('hidden');
+            }, delay));
+        }
+    }
     function escHtml(s) {
         return $('<div>').text(s == null ? '' : String(s)).html();
     }
@@ -142,7 +162,7 @@
                 $("#reconfigureAct_progress").removeClass("fa fa-spinner fa-pulse");
                 var msg = data['status'] == 'ok' ? "配置已应用。" : (data['status_msg'] || "应用失败。");
                 var cls = data['status'] == 'ok' ? "alert-success" : "alert-danger";
-                $("#responseMsg").removeClass("hidden alert-success alert-danger alert-info").addClass(cls).html(escHtml(msg));
+                showAlertMsg("#responseMsg", cls, escHtml(msg), true);
                 updateServiceControlUI('xray');
                 refreshValidationBanner();
             });
