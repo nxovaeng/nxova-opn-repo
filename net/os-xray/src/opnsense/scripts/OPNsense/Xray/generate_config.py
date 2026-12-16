@@ -45,7 +45,8 @@ skipped silently. leastLoad is deliberately not offered (needs
 burstObservatory + settings, judges stability, not bandwidth).
 
 Fixed infrastructure inbounds (always present):
-  tun2socks-in  127.0.0.1:10808  socks (udp, sniffing http/tls/quic routeOnly)
+  tun2socks-in  127.0.0.1:10808  socks (udp, sniffing http/tls/quic,
+                                  destOverride replaces the target)
   mosdns-in     127.0.0.1:10853  dokodemo-door -> 1.1.1.1:53
   api           127.0.0.1:10085  dokodemo-door (xray stats/handler API, loopback only)
 """
@@ -124,12 +125,25 @@ def iter_items(section):
     return []
 
 
-def sniffing_obj():
+def sniffing_obj(route_only=True):
     # object form (never the bool!) - see sniffing bool bug in old controller
+    #
+    # route_only=False only for tun2socks-in: that inbound receives
+    # bare IPs (tun2socks has no domain to pass), so with routeOnly
+    # the sniffed domain picks the route but the destination stays
+    # the literal IP. A single-stack node (v4-only Google VPS, or
+    # v6-only) then cannot dial an opposite-family target and the
+    # connection hangs, even though the same node works by domain.
+    # Replacing the target with the sniffed domain lets the server
+    # resolve in its own stack. User inbounds keep routeOnly=True:
+    # their clients pass domains already, and IP rules still match.
+    # Private-IP / port-53 system rules are unaffected either way:
+    # such connections carry no sniffable domain, so the target
+    # stays the literal IP and the ip/port matchers still fire.
     return {
         'enabled': True,
         'destOverride': ['http', 'tls', 'quic'],
-        'routeOnly': True,
+        'routeOnly': route_only,
     }
 
 
@@ -141,7 +155,7 @@ def build_inbounds(model):
             'listen': '127.0.0.1',
             'port': 10808,
             'settings': {'auth': 'noauth', 'udp': True},
-            'sniffing': sniffing_obj(),
+            'sniffing': sniffing_obj(route_only=False),
         },
         {
             'tag': 'mosdns-in',
