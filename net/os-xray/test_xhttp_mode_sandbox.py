@@ -80,4 +80,60 @@ w = imp.parse_link(
 ob = gc.build_outbound_from_fields(w)
 assert 'xhttpSettings' not in ob['streamSettings']
 
-print('xhttp mode sandbox: all 9 sections passed')
+# 10. M1_11_0 backfill: nodes migrated to 1.10.0 got xhttp_mode=auto
+# (field default) while params still holds the subscription mode, and
+# explicit auto blocks the generator fallback. Mirror the PHP
+# migration logic and check the shipped files carry it.
+def backfill(node):
+    current = (node.get('xhttp_mode') or '').strip().lower()
+    if current not in ('', 'auto'):
+        return node
+    try:
+        params = json.loads(node.get('params') or '')
+    except Exception:
+        return node
+    if not isinstance(params, dict):
+        return node
+    mode = ((params.get('streamSettings') or {}).get('xhttpSettings')
+            or {}).get('mode')
+    if mode is None:
+        mode = (params.get('xhttpSettings') or {}).get('mode')
+    if mode is None:
+        mode = params.get('mode')
+    if isinstance(mode, str) and mode.strip().lower() in (
+            'packet-up', 'stream-up', 'stream-one'):
+        node = dict(node, xhttp_mode=mode.strip().lower())
+    return node
+
+
+n = imp.parse_link(link('&mode=packet-up'), 'sub1')
+migrated = dict(n, xhttp_mode='auto')  # 1.10.0 default fill
+assert 'mode' not in gen_xh(migrated)  # the bug: explicit auto
+fixed = backfill(migrated)
+assert fixed['xhttp_mode'] == 'packet-up'
+assert gen_xh(fixed)['mode'] == 'packet-up'
+# concrete value never overwritten
+assert backfill(dict(n, xhttp_mode='stream-one'))['xhttp_mode'] \
+    == 'stream-one'
+# empty field also backfills; no/illegal params mode keeps auto
+assert backfill(dict(n, xhttp_mode=''))['xhttp_mode'] == 'packet-up'
+assert backfill(dict(n, xhttp_mode='auto', params='{}'))['xhttp_mode'] \
+    == 'auto'
+assert backfill(dict(n, xhttp_mode='auto', params='not json'))[
+    'xhttp_mode'] == 'auto'
+bad_params = json.dumps(
+    {'streamSettings': {'xhttpSettings': {'mode': 'bogus'}}})
+assert backfill(dict(n, xhttp_mode='auto', params=bad_params))[
+    'xhttp_mode'] == 'auto'
+
+here = os.path.dirname(__file__)
+mig = open(os.path.join(
+    here, 'src/opnsense/mvc/app/models/OPNsense/Xray/Migrations/'
+    'M1_11_0.php')).read()
+assert 'namespace OPNsense\\Xray\\Migrations;' in mig
+assert 'class M1_11_0 extends BaseModelMigration' in mig
+xml = open(os.path.join(
+    here, 'src/opnsense/mvc/app/models/OPNsense/Xray/Xray.xml')).read()
+assert '<version>1.11.0</version>' in xml
+
+print('xhttp mode sandbox: all 10 sections passed')
