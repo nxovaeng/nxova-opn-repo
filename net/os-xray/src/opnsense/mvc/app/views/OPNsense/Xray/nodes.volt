@@ -114,10 +114,15 @@
                     probeFmt: function(column, row) {
                         return '<button type="button" class="btn btn-xs btn-default node-probe" data-uuid="' + row.uuid + '" data-tag="' + escHtml(row.tag || row.uuid.substring(0, 8)) + '">出口探测</button>';
                     },
-                    // own commands column: edit/copy keep the core
+                    // own commands column: the formatter MUST be named
+                    // "commands" -- core opnsense_bootgrid.js only looks
+                    // up that name for the commands column and ignores
+                    // data-formatter there, so a custom name never runs
+                    // and core's default delete silently swallows the
+                    // referenced-delete refusal. Edit/copy keep the core
                     // command-* classes, delete is ours so the prompt can
                     // list referencing rules before anything is deleted
-                    nodeCommandsFmt: function(column, row) {
+                    commands: function(column, row) {
                         return '<button type="button" class="btn btn-xs btn-default command-edit bootgrid-tooltip" data-row-id="' + row.uuid + '" title="编辑"><span class="fa fa-fw fa-pencil"></span></button>' +
                             '<button type="button" class="btn btn-xs btn-default command-copy bootgrid-tooltip" data-row-id="' + row.uuid + '" title="克隆"><span class="fa fa-fw fa-clone"></span></button>' +
                             '<button type="button" class="btn btn-xs btn-default node-del" data-uuid="' + row.uuid + '" title="删除"><span class="fa fa-fw fa-trash-o"></span></button>';
@@ -141,7 +146,7 @@
                     // delete is ours: deleting a subscription cascades to
                     // its nodes, so the prompt must say how many nodes go
                     // and what happens to referencing rules
-                    subCommandsFmt: function(column, row) {
+                    commands: function(column, row) {
                         return '<button type="button" class="btn btn-xs btn-default sub-del" data-uuid="' + row.uuid + '" title="删除"><span class="fa fa-fw fa-trash-o"></span></button>';
                     }
                 }
@@ -200,7 +205,7 @@
                     },
                     // delete is ours: a referenced group needs the
                     // three-way prompt (cancel / rewrite / delete rules)
-                    groupCommandsFmt: function(column, row) {
+                    commands: function(column, row) {
                         return '<button type="button" class="btn btn-xs btn-default command-edit bootgrid-tooltip" data-row-id="' + row.uuid + '" title="编辑"><span class="fa fa-fw fa-pencil"></span></button>' +
                             '<button type="button" class="btn btn-xs btn-default command-copy bootgrid-tooltip" data-row-id="' + row.uuid + '" title="克隆"><span class="fa fa-fw fa-clone"></span></button>' +
                             '<button type="button" class="btn btn-xs btn-default group-del" data-uuid="' + row.uuid + '" title="删除"><span class="fa fa-fw fa-trash-o"></span></button>';
@@ -372,7 +377,7 @@
                     }
                     lines.push('· 节点组「' + g.name + '」' + (g.enabled === '1' ? '' : '（已停用）') +
                         '（' + parts.join('；') + '），删除后剩余成员 ' + g.remaining_members + ' 个' +
-                        (g.remaining_members === 0 ? '——组将无成员，若被规则/默认出站引用，生成配置会失败' : ''));
+                        (g.remaining_members === 0 ? '——组将变空，引用它的规则/默认出站将按所选方式同步处理' : ''));
                 });
             }
             return lines;
@@ -396,6 +401,12 @@
                     }
                     if (data['groups_updated']) {
                         msg += '已同步清理 ' + data['groups_updated'] + ' 个节点组（成员移除/fallback 重置）。';
+                    }
+                    if (data['emptied_groups'] && data['emptied_groups'].length) {
+                        msg += '节点组「' + data['emptied_groups'].join('、') + '」已无成员，引用它的规则/默认出站已同步处理。';
+                    }
+                    if (data['default_reset']) {
+                        msg += '默认出站原指向变空的节点组，已重置为活动节点。';
                     }
                     msg += '点底部「应用」生效。';
                     if (isSub) {
@@ -993,7 +1004,7 @@
                     <th data-column-id="active" data-width="3em" data-type="string" data-sortable="false" data-formatter="activeFmt">活动</th>
                     <th data-column-id="ping" data-width="6em" data-type="string" data-sortable="false" data-formatter="pingFmt">连通测试</th>
                     <th data-column-id="probe" data-width="6em" data-type="string" data-sortable="false" data-formatter="probeFmt">出口探测</th>
-                    <th data-column-id="commands" data-width="6.5em" data-formatter="nodeCommandsFmt" data-sortable="false">操作</th>
+                    <th data-column-id="commands" data-width="6.5em" data-formatter="commands" data-sortable="false">操作</th>
                 </tr>
             </thead>
             <tbody></tbody>
@@ -1040,7 +1051,7 @@
                             <th data-column-id="strategy" data-width="10.5em" data-type="string" data-formatter="strategyFmt">策略</th>
                             <th data-column-id="probe_interval" data-width="6em" data-type="string">探测间隔</th>
                             <th data-column-id="fallback" data-width="9em" data-type="string" data-formatter="fallbackFmt">兜底</th>
-                            <th data-column-id="commands" data-width="6.5em" data-formatter="groupCommandsFmt" data-sortable="false">操作</th>
+                            <th data-column-id="commands" data-width="6.5em" data-formatter="commands" data-sortable="false">操作</th>
                         </tr>
                     </thead>
                     <tbody></tbody>
@@ -1072,7 +1083,7 @@
                             <th data-column-id="url" data-type="string">订阅链接</th>
                             <th data-column-id="count" data-type="numeric" data-width="6em" data-sortable="false" data-formatter="subCountFmt">条数</th>
                             <th data-column-id="update" data-type="string" data-width="8em" data-sortable="false" data-formatter="subUpdateFmt">更新</th>
-                            <th data-column-id="commands" data-width="7em" data-formatter="subCommandsFmt" data-sortable="false">操作</th>
+                            <th data-column-id="commands" data-width="7em" data-formatter="commands" data-sortable="false">操作</th>
                         </tr>
                     </thead>
                     <tbody></tbody>

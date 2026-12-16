@@ -442,6 +442,55 @@ class SettingsController extends ApiMutableModelControllerBase
                 'emptied' => $emptied];
     }
 
+
+    /**
+     * Fix references to groups emptied by node removal (delNode /
+     * delSubscription cleanup). An enabled empty group still pointed
+     * at by a routing rule or general.default_outbound hard-fails
+     * generation at Apply time, so the references are handled with
+     * the same semantics as delNodeGroup: mode 'default' rewrites
+     * referencing rules to '' (active node / default group), mode
+     * 'delete_rules' deletes them, and a default_outbound pointing
+     * at an emptied group resets to 'proxy-default' either way.
+     * The group itself stays (now empty) so the user can refill it.
+     * Returns counts + emptied group names for the UI message.
+     * Caller saves.
+     */
+    private function handleEmptiedGroupRefs($mdl, $emptiedUuids, $mode)
+    {
+        $rewritten = 0;
+        $deleted = 0;
+        $defaultReset = false;
+        $names = [];
+        foreach ($emptiedUuids as $groupUuid) {
+            $refs = $this->groupRefs($mdl, $groupUuid);
+            if (!$this->groupIsReferenced($refs)) {
+                continue;
+            }
+            $group = $this->findByUuid($mdl->nodegroups->group, $groupUuid);
+            $names[] = $group != null ? (string)$group->name : $groupUuid;
+            foreach ($refs['rules'] as $desc) {
+                if ($mode === 'delete_rules') {
+                    if ($mdl->rules->rule->del($desc['uuid'])) {
+                        $deleted++;
+                    }
+                } else {
+                    $rule = $this->findByUuid($mdl->rules->rule, $desc['uuid']);
+                    if ($rule != null) {
+                        $rule->outbound_tag = '';
+                        $rewritten++;
+                    }
+                }
+            }
+            if ($refs['is_default']) {
+                $mdl->general->default_outbound = 'proxy-default';
+                $defaultReset = true;
+            }
+        }
+        return ['rewritten' => $rewritten, 'deleted_rules' => $deleted,
+                'default_reset' => $defaultReset, 'emptied_groups' => $names];
+    }
+
     /**
      * Validate node-group POST data BEFORE addBase/setBase runs (both
      * persist immediately, so validating afterwards would leave bad
@@ -720,6 +769,9 @@ class SettingsController extends ApiMutableModelControllerBase
         $groupFix = $this->cleanupGroupsForRemovedNodes($mdl, $targets);
         $fix = $this->handleRemovedNodeRefs(
             $mdl, $removedTags, $mode === 'delete_rules' ? 'delete_rules' : 'default');
+        $emptyFix = $this->handleEmptiedGroupRefs(
+            $mdl, $groupFix['emptied'],
+            $mode === 'delete_rules' ? 'delete_rules' : 'default');
         $activeCleared = false;
         if ($isActive) {
             $mdl->general->active_node = '';
@@ -729,10 +781,12 @@ class SettingsController extends ApiMutableModelControllerBase
         return [
             'result' => 'deleted',
             'nodes_deleted' => count($targets),
-            'rules_rewritten' => $fix['rewritten'],
-            'rules_deleted' => $fix['deleted_rules'],
+            'rules_rewritten' => $fix['rewritten'] + $emptyFix['rewritten'],
+            'rules_deleted' => $fix['deleted_rules'] + $emptyFix['deleted_rules'],
             'active_cleared' => $activeCleared,
             'groups_updated' => $groupFix['updated'],
+            'emptied_groups' => $emptyFix['emptied_groups'],
+            'default_reset' => $emptyFix['default_reset'],
         ];
     }
 
@@ -1214,6 +1268,9 @@ class SettingsController extends ApiMutableModelControllerBase
         $groupFix = $this->cleanupGroupsForRemovedNodes($mdl, $nodeUuids);
         $fix = $this->handleRemovedNodeRefs(
             $mdl, $removedTags, $mode === 'delete_rules' ? 'delete_rules' : 'default');
+        $emptyFix = $this->handleEmptiedGroupRefs(
+            $mdl, $groupFix['emptied'],
+            $mode === 'delete_rules' ? 'delete_rules' : 'default');
         $activeCleared = false;
         if ($isActive) {
             $mdl->general->active_node = '';
@@ -1224,10 +1281,12 @@ class SettingsController extends ApiMutableModelControllerBase
             'result' => 'deleted',
             'subscriptions_deleted' => count($existingSubs),
             'nodes_deleted' => count($nodeUuids),
-            'rules_rewritten' => $fix['rewritten'],
-            'rules_deleted' => $fix['deleted_rules'],
+            'rules_rewritten' => $fix['rewritten'] + $emptyFix['rewritten'],
+            'rules_deleted' => $fix['deleted_rules'] + $emptyFix['deleted_rules'],
             'active_cleared' => $activeCleared,
             'groups_updated' => $groupFix['updated'],
+            'emptied_groups' => $emptyFix['emptied_groups'],
+            'default_reset' => $emptyFix['default_reset'],
         ];
     }
 
