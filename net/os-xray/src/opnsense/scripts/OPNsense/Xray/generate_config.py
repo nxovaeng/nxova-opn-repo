@@ -202,6 +202,21 @@ def build_stream(nd):
         xh = {'path': path or '/'}
         if host:
             xh['host'] = host
+        # mode: structured field wins; nodes imported before the field
+        # existed have no xhttp_mode key, so fall back to the mode the
+        # importer stored in params. An explicit 'auto' (key present)
+        # means negotiate and must not resurrect the params value.
+        mode = nd.get('xhttp_mode')
+        if mode is None:
+            try:
+                params = json.loads(nd.get('params') or '{}')
+            except Exception:
+                params = {}
+            mode = ((params.get('streamSettings') or {})
+                    .get('xhttpSettings') or {}).get('mode')
+        if isinstance(mode, str) and mode.lower() in (
+                'packet-up', 'stream-up', 'stream-one'):
+            xh['mode'] = mode.lower()
         ss['xhttpSettings'] = xh
     elif net == 'grpc':
         ss['grpcSettings'] = {'serviceName': path, 'multiMode': False}

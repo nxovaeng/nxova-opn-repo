@@ -1,6 +1,6 @@
 <model>
     <mount>//OPNsense/xray</mount>
-    <version>1.9.0</version>
+    <version>1.10.0</version>
     <description>Xray-core routing engine manager (custom config, no conflict with official package)</description>
     <items>
         <general>
@@ -149,6 +149,16 @@
                 <host type="TextField">
                     <help>ws / xhttp 的 Host 头（伪装域名）。</help>
                 </host>
+                <xhttp_mode type="OptionField">
+                    <default>auto</default>
+                    <OptionValues>
+                        <auto>auto（协商）</auto>
+                        <packet-up>packet-up</packet-up>
+                        <stream-up>stream-up</stream-up>
+                        <stream-one>stream-one</stream-one>
+                    </OptionValues>
+                    <help>仅 xhttp：客户端出站 mode。auto 不写进生成配置、由 xray 与服务端协商；订阅链接带 mode 时导入自动填充。服务端入站 mode 只是接受过滤器，这里决定实际模式。</help>
+                </xhttp_mode>
                 <fingerprint type="TextField">
                     <help>TLS / REALITY 指纹：chrome、firefox、safari、ios、android、edge、random。留空默认 chrome（仅 REALITY）。</help>
                 </fingerprint>

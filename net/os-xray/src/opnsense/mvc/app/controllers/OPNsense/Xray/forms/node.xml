@@ -94,6 +94,12 @@
         <help>ws / xhttp 的 Host 伪装域名，可留空。</help>
     </field>
     <field>
+        <id>node.xhttp_mode</id>
+        <label>xhttp mode</label>
+        <type>dropdown</type>
+        <help>仅 xhttp：auto 协商（不写生成配置），或 packet-up / stream-up / stream-one。订阅链接带 mode 时自动填充。</help>
+    </field>
+    <field>
         <id>node.fingerprint</id>
         <label>指纹</label>
         <type>text</type>

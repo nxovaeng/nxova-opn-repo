@@ -1353,7 +1353,7 @@ class SettingsController extends ApiMutableModelControllerBase
         $added = 0;
         foreach ($nodes as $ndata) {
             $node = $mdl->nodes->node->add();
-            foreach (['tag', 'protocol', 'address', 'port', 'network', 'security', 'sni', 'path', 'user_id', 'password', 'ss_method', 'vmess_cipher', 'flow', 'alter_id', 'host', 'fingerprint', 'allow_insecure', 'public_key', 'short_id', 'spider_x', 'params', 'sub_id'] as $f) {
+            foreach (['tag', 'protocol', 'address', 'port', 'network', 'security', 'sni', 'path', 'user_id', 'password', 'ss_method', 'vmess_cipher', 'flow', 'alter_id', 'host', 'xhttp_mode', 'fingerprint', 'allow_insecure', 'public_key', 'short_id', 'spider_x', 'params', 'sub_id'] as $f) {
                 if (isset($ndata[$f])) {
                     $node->$f = $ndata[$f];
                 }
@@ -1452,8 +1452,9 @@ class SettingsController extends ApiMutableModelControllerBase
 
         $mutable = ['tag', 'protocol', 'address', 'port', 'network', 'security',
             'sni', 'path', 'user_id', 'password', 'ss_method', 'vmess_cipher',
-            'flow', 'alter_id', 'host', 'fingerprint', 'allow_insecure',
-            'public_key', 'short_id', 'spider_x', 'params'];
+            'flow', 'alter_id', 'host', 'xhttp_mode', 'fingerprint',
+            'allow_insecure', 'public_key', 'short_id', 'spider_x',
+            'params'];
         // snapshot old rows of this subscription before touching anything
         $oldRows = [];
         foreach ($mdl->nodes->node->iterateItems() as $nodeUuid => $node) {
@@ -1769,8 +1770,9 @@ class SettingsController extends ApiMutableModelControllerBase
         $mdl = $this->getModel();
         $fields = ['protocol', 'address', 'port', 'network', 'security', 'sni',
             'path', 'host', 'user_id', 'password', 'ss_method', 'vmess_cipher',
-            'flow', 'alter_id', 'fingerprint', 'allow_insecure', 'public_key',
-            'short_id', 'spider_x', 'tag', 'params'];
+            'flow', 'alter_id', 'xhttp_mode', 'fingerprint',
+            'allow_insecure', 'public_key', 'short_id', 'spider_x',
+            'tag', 'params'];
         $nd = null;
         foreach ($mdl->nodes->node->iterateItems() as $nodeUuid => $node) {
             if ($nodeUuid === $uuid) {

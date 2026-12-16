@@ -50,8 +50,8 @@ def stream_settings(query, default_sni, default_host):
         xh = {'path': urllib.parse.unquote(path) or '/'}
         if host:
             xh['host'] = host
-        mode = (query.get('mode') or query.get('xhttp_mode') or [''])[0]
-        if mode:
+        mode = (query.get('mode') or query.get('xhttp_mode') or [''])[0].lower()
+        if mode in ('packet-up', 'stream-up', 'stream-one'):
             xh['mode'] = mode
         ss['xhttpSettings'] = xh
     elif net == 'grpc':
@@ -91,6 +91,10 @@ def flat_stream_fields(query, ss):
     if xh.get('host'):
         host = xh['host']
     return {
+        # structured copy of xhttp mode; 'auto' = negotiate (not written
+        # to generated config). Without this the generator's structured
+        # path dropped mode even though params carried it.
+        'xhttp_mode': xh.get('mode') or 'auto',
         'host': host,
         'fingerprint': (query.get('fp') or [''])[0],
         'allow_insecure': '1' if (query.get('allowInsecure') or query.get('insecure') or ['0'])[0] == '1' else '0',
@@ -165,6 +169,7 @@ def parse_vmess(link, sub_id):
         'vmess_cipher': data.get('scy') or 'auto',
         'host': ((ss.get('wsSettings') or {}).get('headers') or {}).get('Host') or data.get('host') or '',
         'allow_insecure': '1' if str(data.get('allowInsecure', '')).lower() in ('1', 'true') else '0',
+        'xhttp_mode': (ss.get('xhttpSettings') or {}).get('mode') or 'auto',
         'params': json.dumps(outbound), 'sub_id': sub_id,
     }
 

@@ -952,6 +952,7 @@
             showRow(nodeField('alter_id'), proto === 'vmess');
             showRow(nodeField('path'), net === 'ws' || net === 'xhttp' || net === 'grpc');
             showRow(nodeField('host'), net === 'ws' || net === 'xhttp');
+            showRow(nodeField('xhttp_mode'), net === 'xhttp');
             showRow(nodeField('sni'), sec === 'tls' || sec === 'reality');
             showRow(nodeField('fingerprint'), sec === 'tls' || sec === 'reality');
             showRow(nodeField('allow_insecure'), sec === 'tls');
