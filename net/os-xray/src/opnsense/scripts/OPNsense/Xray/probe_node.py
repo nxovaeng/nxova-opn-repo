@@ -47,7 +47,9 @@ Usage: probe_node.py '<json node fields>' [endpoint-key]
   explicit speed-segment error, never silently replaced.
 Output: one JSON object. Backward-compatible fields: ok, ip, loc,
   trace_ms (successful egress endpoint ms), speed_mbps, error.
-  New fields: partial, delay_ms, delay_source, delay_error,
+  New fields: partial, delay_ms (warm, connection-reused),
+  delay_cold_ms (first request incl. handshake chain), delay_source,
+  delay_error,
   ip_source, ip_error, ip_errors, speed_source, speed_bytes,
   speed_error. ok=true when at least one segment succeeded (partial
   = some other segment failed, error then summarizes the failures);
@@ -341,27 +343,49 @@ def curl_error(rc, stderr, timeout):
 
 
 def probe_delay(proxy):
-    """Segment 1: first generate_204 that answers 204 wins."""
+    """Segment 1: first generate_204 that answers 204 wins.
+
+    Each endpoint is requested twice in ONE curl invocation so the
+    second request reuses the connection (socks + tunnel transport +
+    target TLS all stay up). delay_ms is the SECOND request's total:
+    one HTTP round trip through the node. The first (cold) request
+    pays the whole handshake chain -- measured on cloudopn through a
+    ws node: appconnect alone ~500 ms, cold total ~620 ms, reused
+    request ~130 ms -- so reporting the cold number as "delay"
+    mostly reports handshake RTT count, not latency (a ~500 ms-RTT
+    node reads ~2000 ms). delay_cold_ms keeps the cold number for
+    diagnosis. If the second request fails but the first answered
+    204, the cold number is reported (delay_ms == delay_cold_ms).
+    """
     errors = []
     for name, url in DELAY_ENDPOINTS:
         rc, out, err = run_curl(
-            ['-sS', '-o', '/dev/null', '-w', '%{http_code} %{time_total}',
+            ['-sS', '-o', '/dev/null', '-w', '%{http_code} %{time_total}\n',
+             '-o', '/dev/null', '-w', '%{http_code} %{time_total}\n',
              '-A', USER_AGENT, '--proxy', proxy,
-             '--max-time', str(DELAY_TIMEOUT), url],
+             '--max-time', str(DELAY_TIMEOUT), url, url],
             DELAY_TIMEOUT)
-        parts = (out or '').strip().split()
-        code = parts[0] if parts else ''
-        try:
-            ms = round(float(parts[1]) * 1000) if len(parts) > 1 else 0
-        except ValueError:
-            ms = 0
-        if rc == 0 and code == '204':
-            return {'delay_ms': ms, 'delay_source': name, 'delay_error': ''}
+        attempts = []
+        for line in (out or '').strip().splitlines():
+            parts = line.strip().split()
+            if len(parts) != 2:
+                continue
+            try:
+                attempts.append((parts[0], round(float(parts[1]) * 1000)))
+            except ValueError:
+                continue
+        if attempts and attempts[0][0] == '204':
+            cold_ms = attempts[0][1]
+            warm_ms = attempts[1][1] if len(attempts) > 1 \
+                and attempts[1][0] == '204' else cold_ms
+            return {'delay_ms': warm_ms, 'delay_cold_ms': cold_ms,
+                    'delay_source': name, 'delay_error': ''}
+        code = attempts[0][0] if attempts else ''
         if code and code != '000':
             errors.append('%s: HTTP %s' % (name, code))
         else:
             errors.append('%s: %s' % (name, curl_error(rc, err, DELAY_TIMEOUT)))
-    return {'delay_ms': None, 'delay_source': '',
+    return {'delay_ms': None, 'delay_cold_ms': None, 'delay_source': '',
             'delay_error': '; '.join(errors)}
 
 
@@ -521,7 +545,8 @@ def empty_result(error):
     # (outbound build / temp xray start), error carries it once.
     return {'ok': False, 'partial': False, 'ip': '', 'loc': '',
             'trace_ms': 0, 'speed_mbps': None, 'error': error,
-            'delay_ms': None, 'delay_source': '', 'delay_error': '',
+            'delay_ms': None, 'delay_cold_ms': None, 'delay_source': '',
+            'delay_error': '',
             'ip_source': '', 'ip_error': '', 'ip_errors': [],
             'speed_source': '', 'speed_bytes': 0, 'speed_error': ''}
 

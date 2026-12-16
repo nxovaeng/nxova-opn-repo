@@ -1443,9 +1443,16 @@ class SettingsController extends ApiMutableModelControllerBase
         }
 
         $byFp = [];
+        $dupUuids = [];
         foreach ($oldRows as $nodeUuid => $row) {
             if (!isset($byFp[$row['fp']])) {
                 $byFp[$row['fp']] = $nodeUuid; // first row wins on duplicates
+            } else {
+                // duplicate-fingerprint row: same identity as the row
+                // kept in $byFp, so it can never match a feed entry of
+                // its own -- it is always removed below, whether or
+                // not the fingerprint survives in the feed
+                $dupUuids[] = $nodeUuid;
             }
         }
         $added = 0; $updated = 0; $removed = 0; $skipped = 0;
@@ -1526,9 +1533,20 @@ class SettingsController extends ApiMutableModelControllerBase
                 }
             }
         }
-        // rows left in $byFp disappeared from the feed
+        // rows left in $byFp disappeared from the feed, plus every
+        // duplicate-fingerprint row collected above. NOTE: $byFp is
+        // fingerprint => node uuid; iterating it as uuid => fingerprint
+        // (the old code) called del() with the fingerprint string,
+        // which matches no row -- removed was counted and reported
+        // but the old node stayed (e.g. after a path change).
         $removedUuids = [];
-        foreach ($byFp as $nodeUuid => $fp) {
+        $toRemove = array_values($byFp);
+        foreach ($dupUuids as $dupUuid) {
+            if (!in_array($dupUuid, $toRemove, true)) {
+                $toRemove[] = $dupUuid;
+            }
+        }
+        foreach ($toRemove as $nodeUuid) {
             if ($nodeUuid === $activeUuid || isset($refTags[$oldRows[$nodeUuid]['tag']])
                 || isset($routedMemberUuids[$nodeUuid])) {
                 $touched = true;
