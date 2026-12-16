@@ -1,6 +1,6 @@
 <model>
     <mount>//OPNsense/cfst</mount>
-    <version>1.7.0</version>
+    <version>1.8.0</version>
     <description>Cloudflare preferred-IP prober (cron-driven, no daemon)</description>
     <items>
         <general>
@@ -135,7 +135,7 @@
             </colo_filter>
             <colo_trace_url type="TextField">
                 <Mask>/^(https?:\/\/[A-Za-z0-9._~:\/?#\[\]@!&amp;()*+,;=%-]+)?$/</Mask>
-                <help>COLO 追踪 URL：填客户端实际连的橙云域名 https://&lt;域名&gt;/cdn-cgi/trace。留空时从测速 URL 的域名派生（分组测速 URL 优先，其次通用测速 URL，再其次域名 Zone）。勿填 cfpool 域名（Vercel 无此路径）；官方 speed.cloudflare.com 筛不出被边缘限制（1034）的 IP。</help>
+                <help>COLO 追踪 URL（全局默认）：填客户端实际连的橙云域名 https://&lt;域名&gt;/cdn-cgi/trace。1034 按 zone 判：多 zone 时各分组在分组对话框填本组 zone 的追踪 URL，组内留空才继承这里。留空时从测速 URL 的域名派生（分组测速 URL 优先，其次通用测速 URL，再其次域名 Zone）。勿填 cfpool 域名（Vercel 无此路径）；官方 speed.cloudflare.com 筛不出被边缘限制（1034）的 IP。</help>
             </colo_trace_url>
             <use_vps789 type="BooleanField">
                 <default>1</default>
@@ -209,6 +209,10 @@ https://cdn.jsdelivr.net/gh/DustinWin/BestCF@bestcf/bestcf-ip.txt</default>
                     <Mask>/^([A-Za-z]{3}([, ]+[A-Za-z]{3})*)?$/</Mask>
                     <help>该分组的 COLO 白名单：逗号分隔的机场码（自动大写去重），只保留 colo 在白名单内的 IP 进该组测速/写记录，按地区填多个码、任一命中即保留，如 bestjp 组填 NRT,KIX、bestus 组填美西 LAX,SJC,SEA、bestsg 组填 SIN。留空 = 继承 IP源配置里的 COLO 默认白名单；默认也留空则该组不筛选。筛后为空只跳过该组，不回落未筛选池子。</help>
                 </colo_filter>
+                <colo_trace_url type="TextField">
+                    <Mask>/^(https?:\/\/[A-Za-z0-9._~:\/?#\[\]@!&amp;()*+,;=%-]+)?$/</Mask>
+                    <help>该分组的 COLO 追踪 URL，可留空：留空继承 IP源配置的全局追踪 URL（全局也留空则从测速 URL 派生）；填了以本组为准。1034 按 zone 判，多 zone 时须填本组 zone 里的橙云域名 https://&lt;域名&gt;/cdn-cgi/trace，筛的才是本组记录能用的 IP；本组填了 Zone 时追踪域名须属于该 zone。追踪无效或探测全失败只跳过本组，不回落全局追踪误筛。</help>
+                </colo_trace_url>
             </group>
         </groups>
     </items>

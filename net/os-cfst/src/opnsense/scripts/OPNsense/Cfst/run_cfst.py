@@ -444,13 +444,17 @@ def normalize_isp(isp):
 def load_groups(cfg):
     """Normalize cfg['groups'] (Jinja-rendered array) to a list of
     group dicts {name, test_url, record_names[list], isp,
-    colo_filter, zone_name}. colo_filter missing/empty = inherit
+    colo_filter, zone_name, colo_trace_url}. colo_filter
+    missing/empty = inherit
     the global probe.colo_filter default; test_url empty = inherit
     the general default test_url (both empty -> the group is
     skipped at speed time, named in log/history); zone_name
     empty = inherit the general cf_zone_name/cf_zone_id, set =
     this group writes its records into that zone (looked up by
-    name; the general zone id is never reused for it).
+    name; the general zone id is never reused for it);
+    colo_trace_url empty = inherit the global probe trace URL
+    (then the derived one), set = screen 1034/colo with a trace
+    hostname inside this group's own zone.
 
     The template renders a clean JSON array, but the loader also
     tolerates the other shapes an OPNsense ArrayField can take in
@@ -477,19 +481,22 @@ def load_groups(cfg):
             colo_filter = (item.get("colo_filter") or "").strip()
             zone_name = cf_update.normalize_zone_name(
                 item.get("zone_name") or "")
+            colo_trace_url = (item.get("colo_trace_url") or "").strip()
             if not name and not records:
                 continue
             groups.append({"name": name, "test_url": test_url,
                            "record_names": records, "isp": isp,
                            "colo_filter": colo_filter,
-                           "zone_name": zone_name})
+                           "zone_name": zone_name,
+                           "colo_trace_url": colo_trace_url})
     if groups:
         return groups
     return [{"name": "default",
              "test_url": (cfg.get("test_url") or "").strip(),
              "record_names": split_list(cfg.get("record_name", "")),
              "isp": normalize_isp(cfg.get("isp", "all")),
-             "colo_filter": "", "zone_name": ""}]
+             "colo_filter": "", "zone_name": "",
+             "colo_trace_url": ""}]
 
 
 def filter_by_isp(rows, isp_tags, group_isp):
@@ -740,8 +747,9 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
     # --- 2.5 COLO stage (cfst-gui funnel: latency -> COLO -> speed).
     # Per-group whitelists (bestjp=NRT, bestus=US-west): a group's
     # own colo_filter wins, empty inherits the global default, both
-    # empty = that group is not filtered. The trace probe itself
-    # runs ONCE for the whole round and the results are shared;
+    # empty = that group is not filtered. The trace probe runs
+    # once per effective trace URL (per-group override, else the
+    # global/derived one) and groups sharing a URL share results;
     # each group then filters its own rows in group_rows() below.
     # Fail-closed per group: a group filtered to empty is skipped
     # (no DNS write for it, never falls back to the unfiltered
@@ -766,55 +774,108 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
             group_codes.append(codes)
         else:
             group_codes.append(list(global_codes))
-    any_filter = any(group_codes)
-    colo_results = {}
-    colo_probed = False
-    if any_filter:
-        trace_url, trace_err = colo_probe.derive_trace_url(cfg, groups)
-        if trace_err or not trace_url:
-            summary["result"] = "error"
-            return finish("colo_config_error",
-                          trace_err or "追踪 URL 无效")
-        elif latency_results:
-            colo_results = colo_probe.probe_colos(
-                [r["ip"] for r in latency_results], trace_url,
+    # Per-group trace URL: a group's own colo_trace_url wins,
+    # empty inherits the global probe trace, both empty derives
+    # from a test_url host. 1034 is judged per zone, so groups
+    # writing into different zones must screen with different
+    # trace hostnames; groups sharing one effective URL share one
+    # probe (cache is per trace host, results never cross zones).
+    # An invalid trace, or a probe where every IP failed, skips
+    # ONLY that group -- never fall back to another zone's trace.
+    group_traces = []
+    for idx, group in enumerate(groups):
+        if not group_codes[idx]:
+            group_traces.append({"url": "", "error": "", "source": ""})
+            continue
+        url, err, source = colo_probe.effective_trace_url(
+            cfg, group, groups)
+        group_traces.append({"url": url or "", "error": err or "",
+                             "source": source})
+    colo_by_url = {}
+    colo_dist_by_url = {}
+    colo_fail_by_url = {}
+    if latency_results:
+        for url in dict.fromkeys(
+                t["url"] for t in group_traces if t["url"]):
+            results = colo_probe.probe_colos(
+                [r["ip"] for r in latency_results], url,
                 concurrency=10, timeout=5.0,
                 cache_path=COLO_CACHE_PATH,
                 cache_ttl_s=cache_min * 60)
-            colo_probed = True
-            # Annotate every row with its colo + round distribution;
-            # per-group filtering happens in group_rows().
+            colo_by_url[url] = results
             _all, dist, reasons = colo_probe.apply_colo_filter(
-                latency_results, colo_results, [])
-            hist_base["colo_dist"] = dist
+                [dict(r) for r in latency_results], results, [])
+            colo_dist_by_url[url] = dist
+            if not dist:
+                colo_fail_by_url[url] = reasons
             dist_txt = " / ".join(
                 f"{c} {n}" for c, n in sorted(
                     dist.items(), key=lambda kv: -kv[1])) or "无"
             reason_txt = " / ".join(
                 f"{r} {n}" for r, n in sorted(
                     reasons.items(), key=lambda kv: -kv[1]))
-            log(f"COLO 探测: 延时合格 {len(latency_results)} 个, "
-                f"分布 {dist_txt}"
+            users = ", ".join(
+                groups[i]["name"] for i, t in enumerate(group_traces)
+                if t["url"] == url)
+            log(f"COLO 探测[{users}]: 延时合格 "
+                f"{len(latency_results)} 个, 分布 {dist_txt}"
                 f"{'; 探测失败 ' + reason_txt if reason_txt else ''}; "
-                f"追踪 {trace_url}")
+                f"追踪 {url}")
+    # Pool tab colo column: annotate from the first group's
+    # effective trace (single-trace rounds unchanged; with several
+    # traces the per-group history colo_dist is authoritative).
+    for t in group_traces:
+        if t["url"] in colo_by_url:
+            colo_probe.apply_colo_filter(
+                latency_results, colo_by_url[t["url"]], [])
+            break
+    if len(colo_dist_by_url) == 1:
+        hist_base["colo_dist"] = next(iter(colo_dist_by_url.values()))
+
+    def group_trace_error(idx):
+        """'' when the group may use its COLO results, else the
+        skip reason (invalid trace URL / probe all failed)."""
+        trace = group_traces[idx]
+        if not group_codes[idx]:
+            return ""
+        if trace["error"] or not trace["url"]:
+            return (f"分组 {groups[idx]['name']} COLO 追踪 URL 无效: "
+                    f"{trace['error'] or '无法派生'}; "
+                    f"跳过该组不更新 DNS")
+        if trace["url"] in colo_fail_by_url and latency_results:
+            reasons = colo_fail_by_url[trace["url"]]
+            reason_txt = " / ".join(
+                f"{r} {n}" for r, n in sorted(
+                    reasons.items(), key=lambda kv: -kv[1]))
+            return (f"分组 {groups[idx]['name']} COLO 探测全失败 "
+                    f"({reason_txt or '无结果'}), 追踪 "
+                    f"{trace['url']}; 跳过该组不更新 DNS")
+        return ""
 
     def group_rows(idx, group, hist):
         """Rows for one group: ISP filter, then the group's own
-        COLO whitelist over the shared probe results. Fills the
-        group's history colo_filter/colo_kept (colo_dist stays the
-        whole-round distribution from hist_base) and logs the
-        per-group counts. Returns (rows, isp_rows) so callers can
-        tell colo_empty (isp rows existed, filter emptied them)
-        from no_candidates."""
+        COLO whitelist over ITS trace URL's probe results. Fills
+        the group's history colo_filter/colo_kept/colo_dist and
+        logs the effective trace URL + per-group counts. Returns
+        (rows, isp_rows) so callers can tell colo_empty (isp rows
+        existed, filter emptied them) from no_candidates. Rows are
+        copied before colo annotation: the same latency row can
+        carry a different colo under another zone's trace."""
         codes = group_codes[idx]
         hist["colo_filter"] = ",".join(codes)
         isp_rows = filter_by_isp(latency_results, isp_tags, group["isp"])
-        if not colo_probed:
+        trace = group_traces[idx]
+        results = colo_by_url.get(trace["url"])
+        if results is None:
             hist["colo_kept"] = None
             return isp_rows, isp_rows
+        src_txt = {"group": "本组覆盖", "global": "继承全局",
+                   "derived": "派生"}.get(trace["source"], trace["source"])
+        log(f"  [{group['name']}] COLO 追踪 {trace['url']} ({src_txt})")
+        hist["colo_dist"] = colo_dist_by_url.get(trace["url"], {})
         kept, _dist, _reasons = colo_probe.apply_colo_filter(
-            isp_rows, colo_results, codes)
-        hist["colo_kept"] = len(kept)
+            [dict(r) for r in isp_rows], results, codes)
+        hist["colo_kept"] = len(kept) if codes else None
         log(f"  [{group['name']}] COLO 白名单 "
             f"{','.join(codes) if codes else '未设(不筛选)'}: "
             f"延时合格 {len(isp_rows)} -> 筛后 {len(kept)}")
@@ -881,6 +942,17 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
             hist["event"] = zone_event
             hist["error"] = zone_error
             log(f"  [{group['name']}] {zone_error}")
+            write_hist(hist)
+            continue
+        trace_error = group_trace_error(idx)
+        if trace_error:
+            gsum["result"] = "error"
+            gsum["event"] = "colo_trace_error"
+            gsum["error"] = trace_error
+            hist["event"] = "colo_trace_error"
+            hist["error"] = trace_error
+            hist["colo_filter"] = ",".join(group_codes[idx])
+            log(f"  [{group['name']}] {trace_error}")
             write_hist(hist)
             continue
         rows_f, isp_rows = group_rows(idx, group, hist)

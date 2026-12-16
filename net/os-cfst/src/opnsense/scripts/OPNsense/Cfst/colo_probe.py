@@ -84,6 +84,24 @@ def derive_trace_url(cfg, groups=None):
     return "", "无法派生追踪 URL（无测速 URL / 域名），请在 IP源配置填 colo 追踪 URL"
 
 
+def effective_trace_url(cfg, group, groups=None):
+    """One group's trace URL. Returns (url, error, source) with
+    source 'group' (own colo_trace_url override), 'global'
+    (probe.colo_trace_url) or 'derived' (from a test_url host /
+    zone name). Error 1034 is judged per zone, so a group writing
+    into its own zone must screen with a trace hostname inside
+    that zone; an invalid override is an error for THIS group
+    only, never a silent fall-back to the global trace."""
+    own = ((group or {}).get("colo_trace_url") or "").strip()
+    if own:
+        err = trace_url_error(own)
+        return ("", err, "group") if err else (own, None, "group")
+    url, err = derive_trace_url(cfg, groups)
+    source = "global" if (cfg.get("colo_trace_url") or "").strip() \
+        else "derived"
+    return url, err, source
+
+
 def parse_trace_body(body):
     """colo= value from a /cdn-cgi/trace body, or ''."""
     for line in (body or "").splitlines():

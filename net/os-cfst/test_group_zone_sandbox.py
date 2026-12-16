@@ -154,7 +154,7 @@ def _read(rel):
 
 
 _model = _read("src/opnsense/mvc/app/models/OPNsense/Cfst/Cfst.xml")
-assert "<version>1.7.0</version>" in _model
+assert "<version>1.8.0</version>" in _model
 assert "<zone_name type=" in _model
 assert "group.zone_name" in _read(
     "src/opnsense/mvc/app/controllers/OPNsense/Cfst/forms/groups.xml")

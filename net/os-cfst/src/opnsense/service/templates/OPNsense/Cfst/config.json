@@ -91,7 +91,8 @@
       "record_names": {{ _g.record_names|default('')|tojson }},
       "isp": {{ _g.isp|default('all')|tojson }},
       "zone_name": {{ _g.get('zone_name', '')|tojson }},
-      "colo_filter": {{ _g.colo_filter|default('')|tojson }}
+      "colo_filter": {{ _g.colo_filter|default('')|tojson }},
+      "colo_trace_url": {{ _g.get('colo_trace_url', '')|tojson }}
     }{{ "," if not loop.last }}
 {% endfor %}
   ]

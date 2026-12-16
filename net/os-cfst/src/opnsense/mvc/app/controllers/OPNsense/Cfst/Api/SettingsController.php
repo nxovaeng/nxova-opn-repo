@@ -80,6 +80,27 @@ class SettingsController extends ApiMutableModelControllerBase
     }
 
     /**
+     * COLO trace URL check (global default + per-group override):
+     * https://<橙云域名>/cdn-cgi/trace only. Empty is handled by
+     * the caller (inherit / derive). Returns an error string, or
+     * null when valid. The Python side re-validates.
+     */
+    private function traceUrlError($trace)
+    {
+        $err = $this->poolUrlError($trace, true);
+        if ($err === null && !preg_match('#^https://#i', $trace)) {
+            $err = '追踪 URL 须为 https://<橙云域名>/cdn-cgi/trace';
+        }
+        if ($err === null) {
+            $path = (string)(parse_url($trace)['path'] ?? '');
+            if (rtrim($path, '/') !== '/cdn-cgi/trace') {
+                $err = '追踪 URL 路径须为 /cdn-cgi/trace（勿填 cfpool 域名）';
+            }
+        }
+        return $err;
+    }
+
+    /**
      * Settings save: reject bad cfpool / COLO values with a
      * field-level message before the base class persists anything.
      * Only fields actually present in the POST are checked, so
@@ -126,16 +147,7 @@ class SettingsController extends ApiMutableModelControllerBase
             if (isset($probe['colo_trace_url'])) {
                 $trace = trim((string)$probe['colo_trace_url']);
                 if ($trace !== '') {
-                    $err = $this->poolUrlError($trace, true);
-                    if ($err === null && !preg_match('#^https://#i', $trace)) {
-                        $err = '追踪 URL 须为 https://<橙云域名>/cdn-cgi/trace';
-                    }
-                    if ($err === null) {
-                        $path = (string)(parse_url($trace)['path'] ?? '');
-                        if (rtrim($path, '/') !== '/cdn-cgi/trace') {
-                            $err = '追踪 URL 路径须为 /cdn-cgi/trace（勿填 cfpool 域名）';
-                        }
-                    }
+                    $err = $this->traceUrlError($trace);
                     if ($err !== null) {
                         $validations['cfst.probe.colo_trace_url'] = $err;
                     }
@@ -195,7 +207,8 @@ class SettingsController extends ApiMutableModelControllerBase
     }
 
     /**
-     * Per-group field checks (COLO whitelist, zone override):
+     * Per-group field checks (COLO whitelist, zone override,
+     * trace URL override):
      * reject invalid values with a field-level message before
      * add/set persists anything. When the group pins its own
      * zone, every record name must belong to that zone (suffix
@@ -239,6 +252,32 @@ class SettingsController extends ApiMutableModelControllerBase
                         $validations['group.record_names'] =
                             '记录名 ' . $name . ' 不属于本组 Zone ' . $zone;
                         break;
+                    }
+                }
+            }
+            $trace = isset($data['colo_trace_url'])
+                ? trim((string)$data['colo_trace_url']) : '';
+            if ($trace !== '') {
+                $err = $this->traceUrlError($trace);
+                if ($err !== null) {
+                    $validations['group.colo_trace_url'] = $err;
+                } elseif ($zone !== ''
+                    && !isset($validations['group.zone_name'])) {
+                    // 1034 is judged per zone: a trace hostname
+                    // outside the group's own zone screens the
+                    // wrong zone's permissions. Only checked when
+                    // BOTH are pinned -- an empty zone inheriting
+                    // the general one with a trace in that zone is
+                    // the normal single-zone setup.
+                    $host = strtolower((string)(
+                        parse_url($trace)['host'] ?? ''));
+                    if ($host !== $zone
+                        && substr($host, -strlen($zone) - 1)
+                            !== '.' . $zone) {
+                        $validations['group.colo_trace_url'] =
+                            '追踪域名 ' . $host . ' 不属于本组 Zone '
+                            . $zone . '（1034 按 zone 判，须填本组 '
+                            . 'zone 里的橙云域名）';
                     }
                 }
             }

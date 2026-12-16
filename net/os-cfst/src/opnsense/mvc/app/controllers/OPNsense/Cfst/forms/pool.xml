@@ -45,7 +45,7 @@
         <id>cfst.probe.colo_trace_url</id>
         <label>COLO 追踪 URL</label>
         <type>text</type>
-        <help>填客户端实际连的橙云域名 https://&lt;域名&gt;/cdn-cgi/trace。留空从测速 URL 域名派生（分组优先，其次通用，再其次 Zone 域名）。勿填 cfpool 域名（Vercel 无此路径）；官方 speed.cloudflare.com 筛不出 1034。</help>
+        <help>全局默认追踪 URL：填客户端实际连的橙云域名 https://&lt;域名&gt;/cdn-cgi/trace。1034 按 zone 判，多 zone 时各分组填本组追踪 URL、组内留空继承这里。留空从测速 URL 域名派生（分组优先，其次通用，再其次 Zone 域名）。勿填 cfpool 域名（Vercel 无此路径）；官方 speed.cloudflare.com 筛不出 1034。</help>
     </field>
     <field>
         <id>cfst.probe.use_vps789</id>
