@@ -5,7 +5,9 @@
    - 延时与速度加权排序: 测速轮先在速度 >= SPEED_MIN 的里面按
      加权分 (0.6 速度 + 0.4 延时, 饱和归一) 取最高者, 延迟优势
      须达到阈值 (默认比当前低 20%) 才允许触发
-     切换; 无人达标时仍取最快 (靠劣化逃生兜底);
+     切换; 无人达标时最快者仅为回落候选: 当前在用 IP 未彻底死亡
+     则保留现记录不写 (晚高峰不拿烂 IP 覆盖可用记录), 无现记录
+     或当前 IP 已死亡才回落写入逃生;
    - 冷却时间保护 (默认 1 小时), 避免频繁 DNS 震荡;
    - 劣化逃生通道: 当检测到当前 IP 丢包超标、连接中断或速度跌破最低底线 (SPEED_MIN) 时, 立即绕过冷却期强行切到最优 IP;
 2. 状态与审计自愈:
@@ -529,7 +531,8 @@ def decide(rows, dry_run=None, rollback=False, state_dir=None,
 
     # === 测速轮 ===
     # 选优: 速度达标 (>= SPEED_MIN) 的里面按延时+速度加权分排序取
-    # 最高; 无人达标时仍取最快 (靠劣化逃生/防抖兜底, 不让一轮白跑)。
+    # 最高; 无人达标时最快者为回落候选, 是否写入见下方第 3 步
+    # (现记录可用则保留不写, 无记录/当前已死亡才回落写入)。
     speed_min = float(env("SPEED_MIN", "2.0"))  # 速度达标底线 MB/s
     targets, speed_qualified = pick_top(rows, speed_min)
     best = targets[0]
@@ -606,7 +609,35 @@ def decide(rows, dry_run=None, rollback=False, state_dir=None,
         if degraded:
             break
 
-    # 3. 防抖检查: 若当前 IP 健康且新 IP 延迟优势未达到阈值, 拒绝更新。
+    # 3. 无人达标且当前在用 IP 未彻底死亡 -> 保留现记录, 不写 DNS。
+    # 晚高峰全组低于 SPEED_MIN 时回落取最快只会把烂 IP 写进记录
+    # 覆盖现有可用记录; 当前 IP 还活着就等下一轮。判定复用
+    # degraded: 无人达标时 best < SPEED_MIN, 上面速度断崖条件
+    # (best >= 2*SPEED_MIN) 不可能成立, 故 degraded 恰等价于任一
+    # 在用 IP 死亡类劣化 (本轮未测到/丢包超标/速度=0, 集合语义
+    # 与劣化逃生一致); degraded 时不走这里, 落到下方逃生回落
+    # 写入。无当前记录 (cur_ips 空, 含 dry-run 无本地 state 又
+    # 不能向 CF 同步时) 同样回落写入, 空记录比烂 IP 更差。
+    # already_best 在第 1 步已处理, 目标即当前集合时事件不变;
+    # 本步在防抖/冷却之前, 无人达标时以本事件说明不写原因
+    # (三者都不写, 本事件最贴近根因)。dry-run 影子同样保留,
+    # 只在 log 标注。written_ips 置空明确表示本轮未写 DNS
+    # (already_best/cooldown 等旧事件沿用 target_ips 不动);
+    # pick_rule 仍 fastest_fallback 描述 best 的选取方式, 是否
+    # 写入由 event 表达。state 不动, updated_at 不刷新, 下一轮
+    # 达标更新不受冷却拖累。
+    if not speed_qualified and cur_ips and not degraded:
+        entry["event"] = "below_speed_min_keep_current"
+        entry["written_ips"] = []
+        entry["current_ips"] = cur_ips
+        _audit(entry)
+        log(f"{'[影子/dry-run] ' if dry else ''}全组无人速度达标 "
+            f"(最快 {best['ip']} {best['speed']:.2f} MB/s < "
+            f"{speed_min:.1f} MB/s), 当前在用 IP "
+            f"{', '.join(cur_ips)} 未彻底死亡, 保留现记录不更新 DNS")
+        return 0, entry
+
+    # 4. 防抖检查: 若当前 IP 健康且新 IP 延迟优势未达到阈值, 拒绝更新。
     # 选优是加权分排序, 防抖仍比较延迟 (健康当前 IP 不轻易切换)。
     # 当前 IP 延迟未知 (latency=0, 未进延迟轮) 时跳过本步。
     ratio = float(env("MIN_IMPROVE_RATIO", "0.20"))
@@ -622,7 +653,7 @@ def decide(rows, dry_run=None, rollback=False, state_dir=None,
                 f"({cur_row['latency']:.0f}ms) 延迟优势不足 {ratio:.0%}, 保持当前解析避免抖动")
             return 0, entry
 
-    # 4. 冷却保护: 离上次更新时间太短且当前在用 IP 未劣化, 拒绝更新
+    # 5. 冷却保护: 离上次更新时间太短且当前在用 IP 未劣化, 拒绝更新
     cooldown = int(env("UPDATE_COOLDOWN_SECONDS", "3600"))
     last_update = state.get("updated_at", 0)
     if not degraded and last_update and (time.time() - last_update < cooldown):
@@ -635,7 +666,7 @@ def decide(rows, dry_run=None, rollback=False, state_dir=None,
     if degraded:
         log(f"触发应急逃生: {degrade_reason}, 立即放行更新!")
 
-    # 5. 执行更新 (或 dry-run 模拟)
+    # 6. 执行更新 (或 dry-run 模拟)
     if dry:
         entry["event"] = "dry_run_would_update"
         _audit(entry)

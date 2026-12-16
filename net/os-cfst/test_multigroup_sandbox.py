@@ -1179,15 +1179,16 @@ assert all(o["result"]["speed"] == 0 and o["result"]["code"] == "429"
            for o in out), out
 assert len(calls) == 3, calls  # each station tried once total
 
-# Non-429 failure: no retry on another station
+# Non-429/403 failure: no retry on another station (403 retries
+# without cooling, covered in test_403_keep_current_sandbox.py)
 calls = []
 def _fail(ip, url, host, port, mt, ct):
     calls.append((ip, host))
     return {"time": 0.1, "size": 0.0, "speed": 0.0,
-            "code": "403", "err": "HTTP 403"}
+            "code": "500", "err": "HTTP 500"}
 out = run_cfst.probe_candidates_rotating(
     sel[:2], sites, _fail, 10, 3, log_fn=lambda m: None, group_name="g")
-assert len(calls) == 2 and all(o["result"]["code"] == "403" for o in out)
+assert len(calls) == 2 and all(o["result"]["code"] == "500" for o in out)
 
 # Pre-flight filter: unreachable station dropped, all-down -> []
 alive = run_cfst.filter_speed_sites(

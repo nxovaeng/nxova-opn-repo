@@ -302,9 +302,14 @@ def probe_candidates_rotating(selected, sites, probe_fn, max_time,
     and the candidate retries on the next available station
     (each station at most once per candidate); if every station
     is cooled/429 the candidate fails with reason 429 and the
-    round carries on. Non-429 failures are the candidate's own
-    problem and are not retried. Returns a list parallel to
-    `selected`: {candidate, result, site}."""
+    round carries on. A 403 also retries on the next station but
+    does NOT cool it: the edge judges IP usability per SNI zone,
+    so 403 is an IP x zone property (this candidate may be fine
+    on the user's own zone) while other candidates can still
+    measure on that station. Other failures are the candidate's
+    own problem and are not retried. Single station = unchanged
+    behaviour. Returns a list parallel to `selected`:
+    {candidate, result, site}."""
     log_fn = log_fn or log
     cooled = set()
     out = []
@@ -313,6 +318,7 @@ def probe_candidates_rotating(selected, sites, probe_fn, max_time,
         result = None
         used = None
         tried = []
+        codes = []
         for step in range(n):
             site = sites[(idx + step) % n]
             if site["url"] in cooled or site["url"] in tried:
@@ -320,12 +326,22 @@ def probe_candidates_rotating(selected, sites, probe_fn, max_time,
             tried.append(site["url"])
             r = probe_fn(cand["ip"], site["url"], site["host"],
                          site["port"], max_time, connect_timeout)
-            if str(r.get("code")) == "429":
-                cooled.add(site["url"])
-                log_fn(f"  [{group_name}] 测速站 {site['label']} 返回 429, "
-                       f"本轮冷却不再分配"
-                       + (f", {cand['ip']} 换站重试"
-                          if len(tried) < n - len(cooled) + 1 else ""))
+            code = str(r.get("code"))
+            codes.append(code)
+            if code in ("429", "403"):
+                if code == "429":
+                    cooled.add(site["url"])
+                more = any(s["url"] not in cooled
+                           and s["url"] not in tried for s in sites)
+                if code == "429":
+                    log_fn(f"  [{group_name}] 测速站 {site['label']} "
+                           f"返回 429, 本轮冷却不再分配"
+                           + (f", {cand['ip']} 换站重试" if more else ""))
+                elif n > 1:
+                    log_fn(f"  [{group_name}] {cand['ip']} 在测速站 "
+                           f"{site['label']} 返回 403 "
+                           f"(该 IP 对此 zone 不可用, 不冷却该站)"
+                           + (", 换站重试" if more else ""))
                 result, used = r, site
                 continue
             result, used = r, site
@@ -337,6 +353,10 @@ def probe_candidates_rotating(selected, sites, probe_fn, max_time,
             used = sites[idx % n]
         elif str(result.get("code")) == "429" and not result.get("err"):
             result = dict(result, err="HTTP 429 (全部测速站限流)")
+        elif (str(result.get("code")) == "403" and len(codes) > 1
+                and all(c == "403" for c in codes)):
+            result = dict(result, err="HTTP 403 (全部测速站均 403, "
+                                      "该 IP 对各站 zone 均不可用)")
         out.append({"candidate": cand, "result": result, "site": used})
     return out
 
@@ -984,7 +1004,8 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
             rows.append({"ip": c["ip"], "loss": c["loss"], "latency": c["latency"],
                          "speed": r["speed"], "colo": c.get("colo", "")})
         # 选优与 decide() 同规则: 速度达标的里面按延时+速度加权分
-        # 排序取最高, 无人达标时取最快 (历史以这个 best 为准)。
+        # 排序取最高, 无人达标时最快者为回落候选 (历史以这个 best
+        # 为准; 是否真写入由 decide() 决定, 现记录可用时保留不写)。
         ranked, qualified = cf_update.rank_rows(rows, speed_min)
         best = ranked[0]
         top = "; ".join(
@@ -996,7 +1017,7 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
             log(f"  [{group['name']}] 加权排序前 {min(3, len(ranked))}: {top}")
         else:
             log(f"  [{group['name']}] 无 IP 速度达标 (>= {speed_min:.1f}MB/s), "
-                f"回落取最快; 前 {min(3, len(ranked))}: {top}")
+                f"是否回落写入见决策日志; 前 {min(3, len(ranked))}: {top}")
         if not best or best["speed"] <= 0:
             gsum["result"] = "error"
             gsum["event"] = "best_speed_zero"
