@@ -32,15 +32,23 @@ import urllib.request
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 
-# Cloudflare 官方 IPv4 网段 (标准 Anycast CDN 节点)
-# 注意: 官方公布的 162.158.0.0/15 包含了 162.158.0.0/16 与 162.159.0.0/16.
-# 其中 162.159.0.0/16 专用于 Enterprise / 百度云加速 / Pages 等商用定制服务,
-# 普通个人域名连接会触发 HTTP 403 / Error 1034 边缘拒绝, 故官方网段采用拆分后的 162.158.0.0/16.
-DEFAULT_CF_V4_RANGES = [
+# 完整 Cloudflare 官方 IPv4 网段 (付费/企业 zone 可把这份填回
+# official_ranges)。注意官方公布的 162.158.0.0/15 含 162.159.0.0/16
+# 商用段 (Enterprise / 百度云加速 / Pages, 普通域名 HTTP 403 / 1034),
+# 故拆成 162.158.0.0/16; 商用排除表另行始终生效。
+OFFICIAL_CF_V4_RANGES_FULL = [
     "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
     "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
     "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/16", "104.16.0.0/13",
     "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+]
+
+# 默认白名单只留免费套餐 zone 可用段粗筛 (104.16-104.27 /
+# 172.64-172.71): 108.162 / 141.101 / 198.41 / 162.158 等段对免费
+# zone 基本必 1034, 进池只是白测 TCPing。official_ranges 留空即用
+# 这份; 付费/企业 zone 在界面填回上面的完整段。
+DEFAULT_CF_V4_RANGES = [
+    "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13",
 ]
 
 # 默认跳过的 Cloudflare 商用/限制/非网页服务网段
@@ -665,7 +673,7 @@ def build_candidates(cnames=None, isp="all",
         "seed": len(seed_candidates),
         "cfpool": len(cfpool_candidates),
         "total": len(sorted_ips),
-        "rejected_non_cf": len(rejected_non_cf),
+        "rejected_non_cf": len({ip for _, ip in rejected_non_cf}),
         "excluded": len(skipped_commercial),
         "excluded_ips": sorted({ip for _, ip in skipped_commercial}),
         "skipped_dot1": len(skipped_dot1),

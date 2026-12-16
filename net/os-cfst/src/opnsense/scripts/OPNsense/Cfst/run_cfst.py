@@ -671,8 +671,9 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
     isp_tags = stats.get("isp_tags", {}) or {}
     hist_base["candidates_total"] = len(candidates)
     _skip_tail = stats.get('skipped_dot1', 0) + stats.get('skipped_dot0', 0)
+    _wl_tail = stats.get('rejected_non_cf', 0)
     log(f"候选池: {len(candidates)} 个 (CNAME {stats['cname']} / VPS789 {stats['vps789']} / "
-        f"cfpool {stats.get('cfpool', 0)} / 第三方 {stats.get('thirdparty', 0)} / 种子 {stats['seed']}，商用段排除 {stats['excluded']} 个"
+        f"cfpool {stats.get('cfpool', 0)} / 第三方 {stats.get('thirdparty', 0)} / 种子 {stats['seed']}，白名单外粗筛 {_wl_tail} 个，商用段排除 {stats['excluded']} 个"
         f"{'，.1/.0 跳过 ' + str(_skip_tail) + ' 个' if _skip_tail else ''})")
     if not candidates:
         summary["result"] = "error"
