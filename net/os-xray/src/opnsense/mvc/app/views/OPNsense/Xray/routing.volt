@@ -377,6 +377,13 @@
     });
 </script>
 
+<style>
+    /* UIBootgrid/Tabulator defaults cells to nowrap+ellipsis; wrap so
+       long values stay fully visible. Fixed columns use em widths only
+       (percentages collapse in hidden tabs); long-text columns flex. */
+    .tabulator-row .tabulator-cell { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+</style>
+
 <div id="validationBanner" class="alert alert-danger hidden" role="alert" style="white-space: pre-wrap;"></div>
 <div class="content-box">
     <p>

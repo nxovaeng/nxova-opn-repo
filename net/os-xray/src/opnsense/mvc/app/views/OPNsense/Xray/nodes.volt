@@ -13,8 +13,7 @@
        overflows by the per-column margin in the visible one.
        Tag/address/source/members carry no data-width and flex-share
        the remaining width under layout:'fitColumns'. */
-    #grid-nodes .tabulator-row .tabulator-cell,
-    #grid-nodegroups .tabulator-row .tabulator-cell {
+    .tabulator-row .tabulator-cell {
         white-space: normal;
         overflow: visible;
         text-overflow: clip;
@@ -955,7 +954,7 @@
     <li><a data-toggle="tab" href="#subscriptions">订阅</a></li>
     <li><a data-toggle="tab" href="#import">快捷导入</a></li>
 </ul>
-<div class="tab-content content-box tab-content">
+<div class="tab-content content-box">
     <div id="nodes" class="tab-pane fade in active">
         <div class="alert alert-info" style="padding: 8px 12px; margin-bottom: 10px;">
             <div class="pull-right">

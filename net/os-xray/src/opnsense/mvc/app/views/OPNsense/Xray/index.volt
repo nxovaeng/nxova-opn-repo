@@ -361,6 +361,13 @@
     });
 </script>
 
+<style>
+    /* UIBootgrid/Tabulator defaults cells to nowrap+ellipsis; wrap so
+       long values stay fully visible. Fixed columns use em widths only
+       (percentages collapse in hidden tabs); long-text columns flex. */
+    .tabulator-row .tabulator-cell { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+</style>
+
 <div id="validationBanner" class="alert alert-danger hidden" role="alert" style="white-space: pre-wrap;"></div>
 <ul class="nav nav-tabs" data-tabs="tabs" id="maintabs">
     <li class="active"><a data-toggle="tab" href="#inbounds">入站</a></li>
@@ -368,7 +375,7 @@
     <li><a data-toggle="tab" href="#logs">日志</a></li>
     <li><a data-toggle="tab" href="#conntest">连接检测</a></li>
 </ul>
-<div class="tab-content content-box tab-content">
+<div class="tab-content content-box">
     <div id="inbounds" class="tab-pane fade in active">
         <p class="text-muted">内置固定入站：tun2socks-in（127.0.0.1:10808，给 tun2socks 用）、mosdns-in（127.0.0.1:10853）。下面可加自定义入站，如给局域网开一个带认证的 socks。</p>
         <table id="grid-inbounds" class="table table-condensed table-hover table-striped" data-editDialog="DialogInbound">
@@ -377,9 +384,9 @@
                     <th data-column-id="uuid" data-type="string" data-identifier="true" data-visible="false">ID</th>
                     <th data-column-id="enabled" data-width="6em" data-type="string" data-formatter="rowtoggle">启用</th>
                     <th data-column-id="tag" data-type="string">标签</th>
-                    <th data-column-id="protocol" data-type="string">协议</th>
+                    <th data-column-id="protocol" data-width="7em" data-type="string">协议</th>
                     <th data-column-id="listen" data-type="string">监听</th>
-                    <th data-column-id="port" data-type="string">端口</th>
+                    <th data-column-id="port" data-width="6em" data-type="string">端口</th>
                     <th data-column-id="commands" data-width="7em" data-formatter="commands" data-sortable="false">操作</th>
                 </tr>
             </thead>
@@ -416,12 +423,12 @@
         <button class="btn btn-default" id="previewAct" type="button">预览生成的配置</button>
         <button class="btn btn-default" id="testConfigAct" type="button">校验当前配置</button>
         <div id="settingsMsg" class="alert hidden" role="alert" style="margin-top: 10px;"></div>
-        <pre id="configPreview" style="margin-top:10px; max-height:400px; overflow:auto;"></pre>
+        <pre id="configPreview" style="margin-top: 10px; max-height: 400px; overflow: auto;"></pre>
     </div>
     <div id="logs" class="tab-pane fade">
         <button class="btn btn-default btn-sm" id="refreshLogAct" type="button">刷新</button>
         <button class="btn btn-default btn-sm" id="clearLogAct" type="button">清空日志</button>
-        <pre id="xrayLog" style="margin-top:10px; max-height:500px; overflow:auto; background:#000; color:#0f0;"></pre>
+        <pre id="xrayLog" style="margin-top: 10px; max-height: 500px; overflow-y: auto; background: #000; color: #0f0;"></pre>
     </div>
     <div id="conntest" class="tab-pane fade">
         <p class="text-muted">经所选 socks 入口 + 当前 live 配置出站检测（命中规则走规则出站，否则走默认出站）；点卡片检测。</p>

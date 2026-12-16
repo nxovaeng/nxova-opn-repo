@@ -28,10 +28,12 @@
 </script>
 
 <div class="content-box">
-    <p>
-        <button class="btn btn-default btn-sm" id="refreshMosdnsLog" type="button">mosdns {{ lang._('Refresh') }}</button>
-        <button class="btn btn-default btn-sm" id="refreshAliasdLog" type="button">pf-aliasd {{ lang._('Refresh') }}</button>
+    <div class="col-md-12">
+        <button class="btn btn-default btn-sm" id="refreshMosdnsLog" type="button">刷新 mosdns 日志</button>
+        <button class="btn btn-default btn-sm" id="refreshAliasdLog" type="button">刷新 pf-aliasd 日志</button>
         <button class="btn btn-default btn-sm" id="clearLogAct" type="button">清空 mosdns 日志</button>
-    </p>
-    <pre id="mosdnsLog" style="max-height:500px; overflow:auto; background:#000; color:#0f0;"></pre>
+    </div>
+    <div class="col-md-12" style="margin-top: 10px;">
+        <pre id="mosdnsLog" style="max-height: 500px; overflow-y: auto; background: #000; color: #0f0;"></pre>
+    </div>
 </div>

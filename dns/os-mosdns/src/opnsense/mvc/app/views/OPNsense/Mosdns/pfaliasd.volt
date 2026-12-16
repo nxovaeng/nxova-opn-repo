@@ -36,10 +36,10 @@
         $("#savePfaliasdAct").click(function() {
             saveFormToEndpoint(url="/api/mosdns/settings/set", formid='frm_PfaliasdSettings',
                 callback_ok=function() {
-                    showAlertMsg("#responseMsg", "alert-success", "{{ lang._('Settings saved. Press Apply to activate.') }}", true);
+                    showAlertMsg("#responseMsg", "alert-success", "设置已保存，点底部「应用」生效。", true);
                 },
                 callback_fail=function() {
-                    showAlertMsg("#responseMsg", "alert-danger", "{{ lang._('Failed to save settings.') }}", true);
+                    showAlertMsg("#responseMsg", "alert-danger", "保存失败。", true);
                 }
             );
         });
@@ -50,10 +50,10 @@
                 $("#reconfigureAct_progress").removeClass("fa fa-spinner fa-pulse");
                 var msg, cls;
                 if (data['status'] == 'ok') {
-                    msg = "{{ lang._('Configuration applied.') }}";
+                    msg = "已应用。";
                     cls = "alert-success";
                 } else {
-                    msg = (data['status_msg'] || "{{ lang._('Apply failed.') }}");
+                    msg = (data['status_msg'] || "应用失败。");
                     cls = "alert-danger";
                 }
                 showAlertMsg("#responseMsg", cls, msg, true);
@@ -70,10 +70,10 @@
                 var html = '<span class="label label-opnsense label-opnsense-sm ' + (running ? 'label-success' : 'label-danger') + '">'
                          + '<i class="fa fa-' + (running ? 'play' : 'stop') + ' fa-fw"></i></span> ';
                 if (running) {
-                    html += '<span id="pfSvcRestart" class="btn btn-sm btn-default" title="{{ lang._('Restart') }}"><i class="fa fa-repeat fa-fw"></i></span>';
-                    html += '<span id="pfSvcStop" class="btn btn-sm btn-default" title="{{ lang._('Stop') }}"><i class="fa fa-stop fa-fw"></i></span>';
+                    html += '<span id="pfSvcRestart" class="btn btn-sm btn-default" title="重启"><i class="fa fa-repeat fa-fw"></i></span>';
+                    html += '<span id="pfSvcStop" class="btn btn-sm btn-default" title="停止"><i class="fa fa-stop fa-fw"></i></span>';
                 } else {
-                    html += '<span id="pfSvcStart" class="btn btn-sm btn-default" title="{{ lang._('Start') }}"><i class="fa fa-play fa-fw"></i></span>';
+                    html += '<span id="pfSvcStart" class="btn btn-sm btn-default" title="启动"><i class="fa fa-play fa-fw"></i></span>';
                 }
                 $('#service_status_container').html(html);
                 $('#pfSvcStart').click(function() { svcAct('pfaliasdStart'); });
@@ -139,18 +139,20 @@
         <tbody>
             <tr>
                 <td></td>
-                <td><button class="btn btn-primary" id="savePfaliasdAct" type="button"><b>{{ lang._('Save') }}</b></button></td>
+                <td style="padding-top: 10px;"><button class="btn btn-primary" id="savePfaliasdAct" type="button"><b>保存</b></button></td>
                 <td></td>
             </tr>
         </tbody>
     </table>
 </div>
 
-<div class="col-md-12" style="margin-top: 20px;">
-    <div class="content-box">
+<div class="content-box" style="margin-top: 20px; padding: 15px 0;">
+    <div class="col-md-12">
         <button class="btn btn-primary" id="reconfigureAct" type="button">
-            <b>{{ lang._('Apply') }}</b> <i id="reconfigureAct_progress"></i>
+            <b>应用</b> <i id="reconfigureAct_progress"></i>
         </button>
-        <span id="responseMsg" class="hidden alert" style="margin-left: 10px; padding: 6px 12px;"></span>
+    </div>
+    <div class="col-md-12" style="margin-top: 10px;">
+        <div id="responseMsg" class="alert hidden" role="alert"></div>
     </div>
 </div>

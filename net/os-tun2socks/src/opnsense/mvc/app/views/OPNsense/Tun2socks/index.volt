@@ -37,10 +37,10 @@
         function saveSection(formid) {
             saveFormToEndpoint(url="/api/tun2socks/settings/set", formid=formid,
                 callback_ok=function() {
-                    showAlertMsg("#responseMsg", "alert-success", "{{ lang._('Settings saved. Press Apply to activate.') }}", true);
+                    showAlertMsg("#responseMsg", "alert-success", "设置已保存，点底部「应用」生效。", true);
                 },
                 callback_fail=function() {
-                    showAlertMsg("#responseMsg", "alert-danger", "{{ lang._('Failed to save settings.') }}", true);
+                    showAlertMsg("#responseMsg", "alert-danger", "保存失败。", true);
                 }
             );
         }
@@ -55,10 +55,10 @@
                 $("#reconfigureAct_progress").removeClass("fa fa-spinner fa-pulse");
                 var msg, cls;
                 if (data['status'] == 'ok') {
-                    msg = "{{ lang._('Configuration applied.') }}";
+                    msg = "已应用。";
                     cls = "alert-success";
                 } else {
-                    msg = (data['status_msg'] || "{{ lang._('Apply failed.') }}");
+                    msg = (data['status_msg'] || "应用失败。");
                     cls = "alert-danger";
                 }
                 showAlertMsg("#responseMsg", cls, msg, true);
@@ -75,7 +75,7 @@
     <li><a data-toggle="tab" href="#socks5">{{ lang._('SOCKS5') }}</a></li>
     <li><a data-toggle="tab" href="#misc">其他</a></li>
 </ul>
-<div class="tab-content content-box tab-content">
+<div class="tab-content content-box">
     <div id="tunnel" class="tab-pane fade in active">
         {{ partial("layout_partials/base_form",['fields':tunnelForm,'id':'frm_TunnelSettings']) }}
         <table style="table-layout: fixed; width: 100%;">
@@ -87,7 +87,7 @@
             <tbody>
                 <tr>
                     <td></td>
-                    <td style="padding-top: 10px;"><button class="btn btn-primary" id="saveTunnelAct" type="button"><b>{{ lang._('Save') }}</b></button></td>
+                    <td style="padding-top: 10px;"><button class="btn btn-primary" id="saveTunnelAct" type="button"><b>保存</b></button></td>
                     <td></td>
                 </tr>
             </tbody>
@@ -104,7 +104,7 @@
             <tbody>
                 <tr>
                     <td></td>
-                    <td style="padding-top: 10px;"><button class="btn btn-primary" id="saveSocks5Act" type="button"><b>{{ lang._('Save') }}</b></button></td>
+                    <td style="padding-top: 10px;"><button class="btn btn-primary" id="saveSocks5Act" type="button"><b>保存</b></button></td>
                     <td></td>
                 </tr>
             </tbody>
@@ -121,7 +121,7 @@
             <tbody>
                 <tr>
                     <td></td>
-                    <td style="padding-top: 10px;"><button class="btn btn-primary" id="saveMiscAct" type="button"><b>{{ lang._('Save') }}</b></button></td>
+                    <td style="padding-top: 10px;"><button class="btn btn-primary" id="saveMiscAct" type="button"><b>保存</b></button></td>
                     <td></td>
                 </tr>
             </tbody>
@@ -132,7 +132,7 @@
 <div class="content-box" style="margin-top: 20px; padding: 15px 0;">
     <div class="col-md-12">
         <button class="btn btn-primary" id="reconfigureAct" type="button">
-            <b>{{ lang._('Apply') }}</b> <i id="reconfigureAct_progress"></i>
+            <b>应用</b> <i id="reconfigureAct_progress"></i>
         </button>
     </div>
     <div class="col-md-12" style="margin-top: 10px;">

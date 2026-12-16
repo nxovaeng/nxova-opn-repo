@@ -10,14 +10,14 @@
             if (!domain) return;
             ajaxCall(url="/api/mosdns/service/testDomain", sendData={domain: domain}, callback=function(data, status) {
                 if (data['result'] != 'ok') {
-                    $("#testResult").html('<div class="alert alert-danger">' + (data['error'] || 'failed') + '</div>');
+                    $("#testResult").html('<div class="alert alert-danger">' + (data['error'] || '测试失败') + '</div>');
                     return;
                 }
                 var badge = data['action'] == 'proxy' ? 'label-warning' : (data['action'] == 'block' ? 'label-danger' : 'label-success');
                 var html = '<h4><span class="label ' + badge + '">' + data['action'] + '</span> <small>' + data['domain'] + '</small></h4>';
                 html += '<p>' + data['explain'] + '</p>';
-                if (data['matched_rule']) html += '<p class="text-muted">matched: <code>' + data['matched_rule'] + '</code> (' + data['matched_file'] + ')</p>';
-                if (data['sync_pf']) html += '<p class="text-muted">will sync to pf table</p>';
+                if (data['matched_rule']) html += '<p class="text-muted">命中规则：<code>' + data['matched_rule'] + '</code> (' + data['matched_file'] + ')</p>';
+                if (data['sync_pf']) html += '<p class="text-muted">将同步到 pf 表</p>';
                 $("#testResult").html(html);
             });
         });
@@ -28,10 +28,10 @@
 </script>
 
 <div class="content-box">
-    <p class="text-muted">{{ lang._('Simulate the routing decision for a domain by rule analysis (no real DNS queries).') }}</p>
+    <p class="text-muted">按规则分析模拟域名分流走向（不发真实 DNS 查询）。</p>
     <div class="form-inline">
-        <input type="text" id="testDomain" class="form-control" placeholder="example.com" style="min-width:300px;"/>
-        <button class="btn btn-primary btn-sm" id="testDomainAct" type="button">{{ lang._('Test') }}</button>
+        <input type="text" id="testDomain" class="form-control" placeholder="example.com" style="min-width: 300px;"/>
+        <button class="btn btn-primary btn-sm" id="testDomainAct" type="button">测试</button>
     </div>
-    <div id="testResult" style="margin-top:15px;"></div>
+    <div id="testResult" style="margin-top: 15px;"></div>
 </div>

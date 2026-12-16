@@ -8,6 +8,25 @@
         return $('<div>').text(s == null ? '' : String(s)).html();
     }
 
+    // Result banners: success/info auto-hide after 3s (delayMs
+    // overrides; 0 = stay), danger/warning stay until the next
+    // message. Same convention as the other plugin pages.
+    function showAlertMsg(el, cls, content, isHtml, delayMs) {
+        var $el = $(el);
+        clearTimeout($el.data('alertTimer'));
+        $el.removeClass('hidden alert-success alert-danger alert-info alert-warning')
+           .addClass(cls);
+        if (isHtml) { $el.html(content); } else { $el.text(content); }
+        var delay = (delayMs === undefined)
+            ? ((cls === 'alert-success' || cls === 'alert-info') ? 3000 : 0)
+            : delayMs;
+        if (delay > 0) {
+            $el.data('alertTimer', setTimeout(function() {
+                $el.addClass('hidden');
+            }, delay));
+        }
+    }
+
     function cap(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
 
     /* Preset online lists (Loyalsoldier/v2ray-rules-dat, release branch),
@@ -44,8 +63,7 @@
     $(document).ready(function() {
         function urlFmt(column, row) {
             if (!row.url) return '<span class="text-muted">—</span>';
-            var u = escHtml(row.url);
-            return '<span title="' + u + '">' + (row.url.length > 42 ? u.substring(0, 42) + '…' : u) + '</span>';
+            return escHtml(row.url);
         }
         function countText(row) {
             return (row.content_count === null || row.content_count === undefined)
@@ -126,23 +144,21 @@
         }
 
         $("#applyRulesAct").click(function() {
-            var $m = $("#applyMsg");
-            clearTimeout($m.data('alertTimer'));
-            $m.removeClass("text-danger text-success").addClass("text-muted").text("应用中…");
+            $("#applyRulesAct_progress").addClass("fa fa-spinner fa-pulse");
+            showAlertMsg("#applyMsg", "alert-info", "应用中…", false, 0);
             ajaxCall("/api/mosdns/service/applyRules", {}, function(data, status) {
+                $("#applyRulesAct_progress").removeClass("fa fa-spinner fa-pulse");
                 if (data && data['result'] === 'ok') {
                     var txt = '已应用，mosdns 已重启。';
                     if (data['warnings'] && data['warnings'].length) {
-                        txt += ' 警告：' + data['warnings'].join('；');
-                        $m.removeClass("text-muted").addClass("text-danger").text(txt);
+                        showAlertMsg("#applyMsg", "alert-warning",
+                            txt + ' 警告：' + data['warnings'].join('；'), false, 0);
                     } else {
-                        $m.removeClass("text-muted text-danger").addClass("text-success").text(txt);
-                        // success ack auto-clears; warnings/errors stay
-                        $m.data('alertTimer', setTimeout(function() { $m.text(''); }, 3000));
+                        showAlertMsg("#applyMsg", "alert-success", txt, false);
                     }
                 } else {
-                    $m.removeClass("text-muted").addClass("text-danger")
-                      .text("应用失败：" + ((data && (data['output'] || data['error'])) || '未知错误'));
+                    showAlertMsg("#applyMsg", "alert-danger",
+                        "应用失败：" + ((data && (data['output'] || data['error'])) || '未知错误'), false);
                 }
             });
         });
@@ -216,10 +232,10 @@
             $('.grp-fetch').prop('disabled', true);
             var btnHtml = $btn.html();
             $btn.html('<i class="fa fa-spinner fa-pulse"></i> 拉取中');
-            $m.removeClass("text-danger text-success").addClass("text-muted").text("拉取中…");
+            showAlertMsg("#remoteMsg", "alert-info", "拉取中…", false, 0);
             var timer = setInterval(function() {
                 var sec = Math.round((Date.now() - started) / 1000);
-                $m.text('拉取中… 已 ' + sec + ' 秒（大列表较慢；预设里选 jsdelivr 源通常更快）');
+                showAlertMsg("#remoteMsg", "alert-info", '拉取中… 已 ' + sec + ' 秒（大列表较慢；预设里选 jsdelivr 源通常更快）', false, 0);
             }, 1000);
             ajaxCall("/api/mosdns/service/fetchGroup/" + uuid, {}, function(data, status) {
                 clearInterval(timer);
@@ -231,12 +247,12 @@
                     if ((data['dropped'] || 0) > 0) cleanNotes.push('已移除 ' + data['dropped'] + ' 条不支持的行');
                     if ((data['converted'] || 0) > 0) cleanNotes.push('转换 ' + data['converted'] + ' 条通配符为 domain:');
                     var droppedTxt = cleanNotes.length ? '（' + cleanNotes.join('，') + '）' : '';
-                    $m.removeClass("text-muted text-danger").addClass("text-success")
-                      .text('已拉取 ' + (data['count'] || 0) + ' 条，缓存已更新' + droppedTxt + '，耗时 ' + cost + ' 秒。点页面下方「应用」后生效。');
+                    showAlertMsg("#remoteMsg", "alert-success",
+                        '已拉取 ' + (data['count'] || 0) + ' 条，缓存已更新' + droppedTxt + '，耗时 ' + cost + ' 秒。点页面下方「应用」后生效。', false, 0);
                 } else if (data['errors'] && data['errors'].length) {
-                    $m.removeClass("text-muted").addClass("text-danger").text('拉取内容校验失败（保留旧缓存）：' + data['errors'].join('；'));
+                    showAlertMsg("#remoteMsg", "alert-danger", '拉取内容校验失败（保留旧缓存）：' + data['errors'].join('；'), false);
                 } else {
-                    $m.removeClass("text-muted").addClass("text-danger").text('拉取失败（保留旧缓存）：' + (data['error'] || '未知错误'));
+                    showAlertMsg("#remoteMsg", "alert-danger", '拉取失败（保留旧缓存）：' + (data['error'] || '未知错误'), false);
                 }
                 reloadAllGrids();
             });
@@ -245,6 +261,13 @@
     });
 </script>
 
+<style>
+    /* UIBootgrid/Tabulator defaults cells to nowrap+ellipsis; wrap so
+       long values stay fully visible. Fixed columns use em widths only
+       (percentages collapse in hidden tabs); long-text columns flex. */
+    .tabulator-row .tabulator-cell { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+</style>
+
 <p class="text-muted" style="margin-bottom: 10px;">
     规则组只做 mosdns 的粗粒度分流：哪些域名<b>直连</b>、哪些走<b>代理</b>、哪些<b>阻止</b>，按类别分开管理。
     每类里<b>在线组</b>在上（填一个纯 txt 地址，或从预设清单里选；拉取后缓存到本地）、<b>自定义组</b>在下（内容在本页弹窗里维护）。
@@ -252,12 +275,12 @@
     编辑内容、拉取、改组信息（名称/标签/开关）都只存文件，点页面下方「应用」才重写配置并重启 mosdns 生效；关掉的组不参与。
 </p>
 
-<ul class="nav nav-tabs" data-tabs="tabs" id="ruletabs">
+<ul class="nav nav-tabs" data-tabs="tabs" id="maintabs">
     <li class="active"><a data-toggle="tab" href="#tab-direct">直连</a></li>
     <li><a data-toggle="tab" href="#tab-proxy">代理</a></li>
     <li><a data-toggle="tab" href="#tab-block">阻止</a></li>
 </ul>
-<div class="tab-content content-box tab-content" style="padding-top: 12px;">
+<div class="tab-content content-box">
     <div id="tab-direct" class="tab-pane fade in active">
         <h4 style="margin-top: 0;">在线组（直连）</h4>
         <table id="grid-remote-direct" class="table table-condensed table-hover table-striped" data-editDialog="DialogRemoteDirect">
@@ -266,7 +289,7 @@
                     <th data-column-id="uuid" data-type="string" data-identifier="true" data-visible="false">ID</th>
                     <th data-column-id="enabled" data-width="6em" data-type="string" data-formatter="rowtoggle">启用</th>
                     <th data-column-id="name" data-type="string">名称</th>
-                    <th data-column-id="tags" data-type="string">标签</th>
+                    <th data-column-id="tags" data-width="10em" data-type="string">标签</th>
                     <th data-column-id="url" data-type="string" data-formatter="urlFmt">在线地址</th>
                     <th data-column-id="ops" data-width="17em" data-type="string" data-formatter="opsFmt" data-sortable="false">内容</th>
                     <th data-column-id="commands" data-width="7em" data-formatter="commands" data-sortable="false">操作</th>
@@ -292,7 +315,7 @@
                     <th data-column-id="uuid" data-type="string" data-identifier="true" data-visible="false">ID</th>
                     <th data-column-id="enabled" data-width="6em" data-type="string" data-formatter="rowtoggle">启用</th>
                     <th data-column-id="name" data-type="string">名称</th>
-                    <th data-column-id="tags" data-type="string">标签</th>
+                    <th data-column-id="tags" data-width="10em" data-type="string">标签</th>
                     <th data-column-id="content" data-width="12em" data-type="string" data-formatter="contentFmt" data-sortable="false">内容</th>
                     <th data-column-id="commands" data-width="7em" data-formatter="commands" data-sortable="false">操作</th>
                 </tr>
@@ -318,7 +341,7 @@
                     <th data-column-id="uuid" data-type="string" data-identifier="true" data-visible="false">ID</th>
                     <th data-column-id="enabled" data-width="6em" data-type="string" data-formatter="rowtoggle">启用</th>
                     <th data-column-id="name" data-type="string">名称</th>
-                    <th data-column-id="tags" data-type="string">标签</th>
+                    <th data-column-id="tags" data-width="10em" data-type="string">标签</th>
                     <th data-column-id="url" data-type="string" data-formatter="urlFmt">在线地址</th>
                     <th data-column-id="ops" data-width="17em" data-type="string" data-formatter="opsFmt" data-sortable="false">内容</th>
                     <th data-column-id="commands" data-width="7em" data-formatter="commands" data-sortable="false">操作</th>
@@ -344,7 +367,7 @@
                     <th data-column-id="uuid" data-type="string" data-identifier="true" data-visible="false">ID</th>
                     <th data-column-id="enabled" data-width="6em" data-type="string" data-formatter="rowtoggle">启用</th>
                     <th data-column-id="name" data-type="string">名称</th>
-                    <th data-column-id="tags" data-type="string">标签</th>
+                    <th data-column-id="tags" data-width="10em" data-type="string">标签</th>
                     <th data-column-id="content" data-width="12em" data-type="string" data-formatter="contentFmt" data-sortable="false">内容</th>
                     <th data-column-id="commands" data-width="7em" data-formatter="commands" data-sortable="false">操作</th>
                 </tr>
@@ -370,7 +393,7 @@
                     <th data-column-id="uuid" data-type="string" data-identifier="true" data-visible="false">ID</th>
                     <th data-column-id="enabled" data-width="6em" data-type="string" data-formatter="rowtoggle">启用</th>
                     <th data-column-id="name" data-type="string">名称</th>
-                    <th data-column-id="tags" data-type="string">标签</th>
+                    <th data-column-id="tags" data-width="10em" data-type="string">标签</th>
                     <th data-column-id="url" data-type="string" data-formatter="urlFmt">在线地址</th>
                     <th data-column-id="ops" data-width="17em" data-type="string" data-formatter="opsFmt" data-sortable="false">内容</th>
                     <th data-column-id="commands" data-width="7em" data-formatter="commands" data-sortable="false">操作</th>
@@ -396,7 +419,7 @@
                     <th data-column-id="uuid" data-type="string" data-identifier="true" data-visible="false">ID</th>
                     <th data-column-id="enabled" data-width="6em" data-type="string" data-formatter="rowtoggle">启用</th>
                     <th data-column-id="name" data-type="string">名称</th>
-                    <th data-column-id="tags" data-type="string">标签</th>
+                    <th data-column-id="tags" data-width="10em" data-type="string">标签</th>
                     <th data-column-id="content" data-width="12em" data-type="string" data-formatter="contentFmt" data-sortable="false">内容</th>
                     <th data-column-id="commands" data-width="7em" data-formatter="commands" data-sortable="false">操作</th>
                 </tr>
@@ -415,15 +438,18 @@
         <p class="text-muted">新建组后点行内「编辑内容」填写域名规则（弹窗编辑；保存只写文件，点页底「应用」才生效）。</p>
     </div>
 </div>
-<div id="remoteMsg" style="margin-top: 6px;"></div>
+<div id="remoteMsg" class="alert hidden" role="alert" style="margin-top: 10px;"></div>
 
-<div class="content-box" style="margin-top: 15px;">
-    <h4 style="margin-top: 0;">应用</h4>
-    <div>
-        <button class="btn btn-primary btn-sm" id="applyRulesAct" type="button">应用</button>
+<div class="content-box" style="margin-top: 20px; padding: 15px 0;">
+    <div class="col-md-12">
+        <button class="btn btn-primary" id="applyRulesAct" type="button">
+            <b>应用</b> <i id="applyRulesAct_progress"></i>
+        </button>
         <span class="text-muted" style="margin-left: 10px;">按当前启用的组重写 mosdns 配置并重启生效：没有合并步骤，各组文件直接列进配置由 mosdns 加载，改哪组都只需点这一次。</span>
     </div>
-    <div id="applyMsg" style="margin-top: 6px;"></div>
+    <div class="col-md-12" style="margin-top: 10px;">
+        <div id="applyMsg" class="alert hidden" role="alert"></div>
+    </div>
 </div>
 
 <div class="modal fade" id="groupContentModal" tabindex="-1" role="dialog" aria-hidden="true">

@@ -46,7 +46,7 @@ function bindSave(btnId, formId) {
 $(btnId).click(function() {
 saveFormToEndpoint(url="/api/cfst/settings/set", formid=formId,
 callback_ok=function() {
-showAlertMsg("#responseMsg", "alert-success", "设置已保存，点右上角「应用」生效。", true);
+showAlertMsg("#responseMsg", "alert-success", "设置已保存，点底部「应用」生效。", true);
 });
 });
 }
@@ -323,40 +323,45 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 });
 </script>
 
-<div class="content-box">
-<div class="col-md-12">
-<div class="panel panel-default">
-<div class="panel-heading"><b>Cloudflare 优选 IP</b> <span class="text-muted">— 纯 Python 探测，定时跑 + 手动跑，无守护进程；先影子模式跑几天，稳定再开「实际更新 DNS」</span>
-<span class="pull-right"><button class="btn btn-primary btn-xs" id="applyAct" type="button"><b>应用</b> <i id="applyAct_progress"></i></button></span>
-</div>
-<div class="panel-body">
-<div id="responseMsg" class="alert hidden" role="alert"></div>
-<ul class="nav nav-tabs" role="tablist">
+<style>
+    /* UIBootgrid/Tabulator defaults cells to nowrap+ellipsis; wrap so
+       long values stay fully visible. Fixed columns use em widths only
+       (percentages collapse in hidden tabs); long-text columns flex. */
+    .tabulator-row .tabulator-cell { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+</style>
+
+<p class="text-muted" style="margin-bottom: 10px;">Cloudflare 优选 IP：纯 Python 探测，定时跑 + 手动跑，无守护进程；先影子模式跑几天，稳定再开「实际更新 DNS」。各页保存后点底部「应用」再生配置与定时任务。</p>
+<ul class="nav nav-tabs" data-tabs="tabs" id="maintabs">
 <li class="active"><a href="#tab-general" data-toggle="tab">通用</a></li>
 <li><a href="#tab-groups" data-toggle="tab">分组</a></li>
 <li><a href="#tab-probe" data-toggle="tab">探测</a></li>
-<li><a href="#tab-poolsrc" data-toggle="tab">IP源配置</a></li>
-<li><a href="#tab-pool" data-toggle="tab">ip源</a></li>
+<li><a href="#tab-poolsrc" data-toggle="tab">IP 源配置</a></li>
+<li><a href="#tab-pool" data-toggle="tab">IP 池</a></li>
 <li><a href="#tab-schedule" data-toggle="tab">定时</a></li>
-<li><a href="#tab-history" data-toggle="tab">历史记录</a></li>
+<li><a href="#tab-history" data-toggle="tab">历史</a></li>
 </ul>
-<div class="tab-content" style="margin-top: 15px;">
+<div class="tab-content content-box">
 <div class="tab-pane fade in active" id="tab-general">
 {{ partial("layout_partials/base_form",['fields':generalForm,'id':'frm_GeneralSettings'])}}
-<button class="btn btn-primary" id="saveGeneralAct" type="button"><b>保存</b></button>
+<table style="table-layout: fixed; width: 100%;">
+<colgroup><col style="width: 25%;"/><col style="width: 40%;"/><col style="width: 35%;"/></colgroup>
+<tbody><tr><td></td>
+<td style="padding-top: 10px;"><button class="btn btn-primary" id="saveGeneralAct" type="button"><b>保存</b></button></td>
+<td></td></tr></tbody>
+</table>
 </div>
 <div class="tab-pane fade" id="tab-groups">
-<p class="text-muted">每行一个分组（地区）：各组共享前期扫出来的候选 IP 池，分别测速、分别更新自己的灰云 A 记录。未配置任何分组时，本轮用「通用」页里的默认测速 URL / 记录名 / 运营商跑单组（老行为）。分组改动后点右上角「应用」再生配置。</p>
+<p class="text-muted">每行一个分组（地区）：各组共享前期扫出来的候选 IP 池，分别测速、分别更新自己的灰云 A 记录。未配置任何分组时，本轮用「通用」页里的默认测速 URL / 记录名 / 运营商跑单组（老行为）。分组改动后点底部「应用」再生配置。</p>
 <table id="grid-groups" class="table table-condensed table-hover table-striped" data-editDialog="DialogGroup">
 <thead>
 <tr>
 <th data-column-id="uuid" data-type="string" data-identifier="true" data-visible="false">ID</th>
-<th data-column-id="name" data-type="string">分组名</th>
+<th data-column-id="name" data-width="10em" data-type="string">分组名</th>
 <th data-column-id="test_url" data-type="string" data-formatter="testUrlFmt">测速文件 URL</th>
 <th data-column-id="record_names" data-type="string">记录名</th>
-<th data-column-id="zone_name" data-type="string" data-formatter="zoneFmt">Zone</th>
-<th data-column-id="isp" data-type="string" data-formatter="ispFmt">运营商</th>
-<th data-column-id="colo_filter" data-type="string">COLO 白名单</th>
+<th data-column-id="zone_name" data-width="10em" data-type="string" data-formatter="zoneFmt">Zone</th>
+<th data-column-id="isp" data-width="7em" data-type="string" data-formatter="ispFmt">运营商</th>
+<th data-column-id="colo_filter" data-width="10em" data-type="string">COLO 白名单</th>
 <th data-column-id="commands" data-width="7em" data-formatter="commands" data-sortable="false">操作</th>
 </tr>
 </thead>
@@ -384,11 +389,21 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 </div>
 <div class="tab-pane fade" id="tab-probe">
 {{ partial("layout_partials/base_form",['fields':probeForm,'id':'frm_ProbeSettings'])}}
-<button class="btn btn-primary" id="saveProbeAct" type="button"><b>保存</b></button>
+<table style="table-layout: fixed; width: 100%;">
+<colgroup><col style="width: 25%;"/><col style="width: 40%;"/><col style="width: 35%;"/></colgroup>
+<tbody><tr><td></td>
+<td style="padding-top: 10px;"><button class="btn btn-primary" id="saveProbeAct" type="button"><b>保存</b></button></td>
+<td></td></tr></tbody>
+</table>
 </div>
 <div class="tab-pane fade" id="tab-poolsrc">
 {{ partial("layout_partials/base_form",['fields':poolForm,'id':'frm_PoolSettings'])}}
-<button class="btn btn-primary" id="savePoolAct" type="button"><b>保存</b></button>
+<table style="table-layout: fixed; width: 100%;">
+<colgroup><col style="width: 25%;"/><col style="width: 40%;"/><col style="width: 35%;"/></colgroup>
+<tbody><tr><td></td>
+<td style="padding-top: 10px;"><button class="btn btn-primary" id="savePoolAct" type="button"><b>保存</b></button></td>
+<td></td></tr></tbody>
+</table>
 </div>
 <div class="tab-pane fade" id="tab-pool">
 <div class="form-inline" style="margin-bottom: 10px;">
@@ -417,14 +432,19 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 </div>
 <div class="tab-pane fade" id="tab-schedule">
 {{ partial("layout_partials/base_form",['fields':scheduleForm,'id':'frm_ScheduleSettings'])}}
-<button class="btn btn-primary" id="saveScheduleAct" type="button"><b>保存</b></button>
-<p class="text-muted" style="margin-top: 15px;">每天运行时间列表，可添加多条、逐条启停；总开关关闭时全部不生效。增删后点右上角「应用」再生 cron。</p>
+<table style="table-layout: fixed; width: 100%;">
+<colgroup><col style="width: 25%;"/><col style="width: 40%;"/><col style="width: 35%;"/></colgroup>
+<tbody><tr><td></td>
+<td style="padding-top: 10px;"><button class="btn btn-primary" id="saveScheduleAct" type="button"><b>保存</b></button></td>
+<td></td></tr></tbody>
+</table>
+<p class="text-muted" style="margin-top: 15px;">每天运行时间列表，可添加多条、逐条启停；总开关关闭时全部不生效。增删后点底部「应用」再生 cron。</p>
 <table id="grid-schedule" class="table table-condensed table-hover table-striped" data-editDialog="DialogScheduleEntry">
 <thead>
 <tr>
 <th data-column-id="uuid" data-type="string" data-identifier="true" data-visible="false">ID</th>
 <th data-column-id="enabled" data-width="6em" data-type="string" data-formatter="rowtoggle">启用</th>
-<th data-column-id="run_time" data-type="string">每天运行时间</th>
+<th data-column-id="run_time" data-width="12em" data-type="string">每天运行时间</th>
 <th data-column-id="commands" data-width="7em" data-formatter="commands" data-sortable="false">操作</th>
 </tr>
 </thead>
@@ -445,24 +465,31 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 <table id="grid-history" class="table table-condensed table-hover table-striped">
 <thead>
 <tr>
-<th data-column-id="ts" data-type="numeric" data-formatter="tsFmt">时间</th>
-<th data-column-id="group" data-type="string" data-formatter="groupFmt">分组</th>
-<th data-column-id="trigger" data-type="string" data-formatter="eventFmt">事件</th>
-<th data-column-id="best_ip" data-type="string">最优 IP</th>
-<th data-column-id="speed_single" data-type="numeric" data-formatter="speedFmt">速度</th>
-<th data-column-id="changed" data-type="string" data-formatter="changedFmt">DNS</th>
-<th data-column-id="best_colo" data-type="string" data-formatter="coloFmt">COLO</th>
+<th data-column-id="ts" data-width="11em" data-type="numeric" data-formatter="tsFmt">时间</th>
+<th data-column-id="group" data-width="8em" data-type="string" data-formatter="groupFmt">分组</th>
+<th data-column-id="trigger" data-width="6em" data-type="string" data-formatter="eventFmt">事件</th>
+<th data-column-id="best_ip" data-width="10em" data-type="string">最优 IP</th>
+<th data-column-id="speed_single" data-width="8em" data-type="numeric" data-formatter="speedFmt">速度</th>
+<th data-column-id="changed" data-width="7em" data-type="string" data-formatter="changedFmt">DNS</th>
+<th data-column-id="best_colo" data-width="9em" data-type="string" data-formatter="coloFmt">COLO</th>
 <th data-column-id="error" data-type="string" data-formatter="errorFmt">备注</th>
-<th data-column-id="run_id" data-type="string" data-formatter="logFmt" data-sortable="false">日志</th>
+<th data-column-id="run_id" data-width="6em" data-type="string" data-formatter="logFmt" data-sortable="false">日志</th>
 </tr>
 </thead>
 <tbody></tbody>
 </table>
 </div>
 </div>
-</div>
-</div>
-</div>
+
+<div class="content-box" style="margin-top: 20px; padding: 15px 0;">
+    <div class="col-md-12">
+        <button class="btn btn-primary" id="applyAct" type="button">
+            <b>应用</b> <i id="applyAct_progress"></i>
+        </button>
+    </div>
+    <div class="col-md-12" style="margin-top: 10px;">
+        <div id="responseMsg" class="alert hidden" role="alert"></div>
+    </div>
 </div>
 
 <div class="modal fade" id="cfstLogModal" tabindex="-1" role="dialog">
