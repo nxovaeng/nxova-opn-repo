@@ -378,6 +378,7 @@
 </script>
 
 <style>
+    .help-block { overflow-wrap: anywhere; word-break: break-word; }
     /* UIBootgrid/Tabulator defaults cells to nowrap+ellipsis; wrap so
        long values stay fully visible. Fixed columns use em widths only
        (percentages collapse in hidden tabs); long-text columns flex. */

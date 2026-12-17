@@ -4,6 +4,7 @@
  #}
 
 <style>
+    .help-block { overflow-wrap: anywhere; word-break: break-word; }
     /* UIBootgrid replaces the <table> with a Tabulator div; theme CSS
        (.tabulator-row .tabulator-cell) defaults cells to
        nowrap+ellipsis. Wrap instead so long tag/address/member text

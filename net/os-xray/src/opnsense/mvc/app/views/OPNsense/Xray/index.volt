@@ -4,6 +4,7 @@
  #}
 
 <style>
+    .help-block { overflow-wrap: anywhere; word-break: break-word; }
     .upstream-editor .upstream-row { display: flex; gap: 6px; margin-bottom: 6px; align-items: center; }
     .upstream-editor .upstream-preset { width: 128px; flex: none; }
     .upstream-editor .upstream-val { flex: 1; }
