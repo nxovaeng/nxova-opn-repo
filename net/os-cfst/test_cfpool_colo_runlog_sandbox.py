@@ -40,7 +40,7 @@ print("1 URL validation OK")
 
 # ---------- 2. cfpool primary/fallback order ----------
 attempts = []
-def fake_fetch(url, timeout=4.0):
+def fake_fetch(url, timeout=4.0, proxy_url=None):
     attempts.append(url)
     if "primary" in url:
         return None
@@ -56,14 +56,14 @@ try:
                         "https://fallback.example/p.txt"], attempts
     # primary success: fallback never touched
     attempts.clear()
-    rc._fetch_list_text = lambda url, timeout=4.0: (
+    rc._fetch_list_text = lambda url, timeout=4.0, proxy_url=None: (
         attempts.append(url), "104.16.0.20\n")[1]
     ips, _ = rc.fetch_cfpool_ips(
         primary="https://primary.example/p.txt",
         fallback="https://fallback.example/p.txt")
     assert ips == ["104.16.0.20"] and len(attempts) == 1, attempts
     # both down: empty, no crash
-    rc._fetch_list_text = lambda url, timeout=4.0: None
+    rc._fetch_list_text = lambda url, timeout=4.0, proxy_url=None: None
     ips, _ = rc.fetch_cfpool_ips(
         primary="https://primary.example/p.txt",
         fallback="https://fallback.example/p.txt")
@@ -293,7 +293,8 @@ try:
     hist = [json.loads(l) for l in open(run_cfst.HISTORY_PATH) if l.strip()]
     assert [r["event"] for r in hist] == ["colo_empty", "colo_empty"], hist
 
-    # No whitelist anywhere: no COLO probe, no filtering.
+    # No whitelist anywhere: local clean (default on) still probes
+    # once for colo annotation + 1034 prescreen, no filtering.
     _probe_calls.clear()
     run_cfst.HISTORY_PATH = os.path.join(TMP, "history6.jsonl")
     cfg = {"preferred_cnames": "", "colo_filter": "",
@@ -303,7 +304,7 @@ try:
     hist = [json.loads(l) for l in open(run_cfst.HISTORY_PATH) if l.strip()]
     assert all(r["colo_filter"] == "" and r["colo_kept"] is None
                for r in hist), hist
-    assert _probe_calls == [], "no whitelist = no COLO probe"
+    assert len(_probe_calls) == 1, "local clean annotation probe once"
 
     # Multi-code region set: any hit keeps the IP (NRT,SIN -> 1+2),
     # full list recorded in history.
@@ -339,7 +340,7 @@ def _read(rel):
     with open(os.path.join(HERE, rel), encoding="utf-8") as f:
         return f.read()
 _model = _read("src/opnsense/mvc/app/models/OPNsense/Cfst/Cfst.xml")
-assert "<version>1.8.0</version>" in _model
+assert "<version>1.9.0</version>" in _model
 assert "<speed_test_urls type=" in _model
 assert "cfst.probe.speed_test_urls" in _read(
     "src/opnsense/mvc/app/controllers/OPNsense/Cfst/forms/probe.xml")

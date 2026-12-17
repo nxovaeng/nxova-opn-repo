@@ -75,12 +75,12 @@ print("5 full ranges back + commercial still excluded OK")
 # 6. model XML: version, default, help carries full list for copy-paste
 xml = open(os.path.join(
     HERE, "src/opnsense/mvc/app/models/OPNsense/Cfst/Cfst.xml")).read()
-assert "<version>1.8.0</version>" in xml
+assert "<version>1.9.0</version>" in xml
 assert "<default>%s</default>" % ",".join(NEW) in xml
-assert ",".join(OLD15) in xml, "help must carry the full 15 for copy-paste"
+assert ", ".join(OLD15) in xml, "help must carry the full 15 for copy-paste"
 pool = open(os.path.join(
     HERE, "src/opnsense/mvc/app/controllers/OPNsense/Cfst/forms/pool.xml")).read()
-assert ",".join(OLD15) in pool
+assert ", ".join(OLD15) in pool
 print("6 model/form help OK")
 
 # 7. migration file: old-default list + new default + normalize compare

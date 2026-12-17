@@ -105,6 +105,36 @@ def load_cnames(cfg):
     return domains
 
 
+def cfg_bool(cfg, key, default):
+    """JSON boolean / legacy string toggle with a default for
+    configs rendered before the field existed."""
+    return cfg.get(key, default) not in (
+        False, "0", 0, "false", "False", "")
+
+
+def effective_tcping_params(cfg, local_clean):
+    """(concurrency, count) for the latency round. Local-clean
+    mode raises concurrency to 20-30 and cuts attempts 4 -> 2
+    (2026-12-17 home round: 660 targets x 4 at concurrency 6
+    took ~9 min, UI reported no-response). Legacy mode keeps the
+    configured concurrency and 4 attempts."""
+    concurrency = cfg_int(cfg, "tcping_concurrency", 6)
+    if local_clean:
+        return min(30, max(concurrency, 20)), 2
+    return max(1, concurrency), 4
+
+
+def drop_1034_rows(rows, results):
+    """Local-clean 1034 prescreen: drop latency rows the trace
+    probe rejected with error_1034 (this zone cannot use them).
+    Other failures (timeout etc.) stay: only 1034 is a definite
+    per-zone refusal. Returns (kept_rows, dropped_count)."""
+    kept = [r for r in rows
+            if (results.get(r["ip"], {}) or {}).get("reason")
+            != "error_1034"]
+    return kept, len(rows) - len(kept)
+
+
 def load_latency_cache(candidates, max_age_s, latency_max, loss_max,
                        dead_cooldown_s=86400):
     """Per-IP latency cache: return (cached, to_probe, dead).
@@ -683,6 +713,23 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
     # to the default primary inside fetch_cfpool_ips.
     use_cfpool = cfg.get("use_cfpool", True) not in (
         False, "0", 0, "false", "False", "")
+    # Local clean (1.9.0, default ON for old configs): source
+    # lists fetched via proxy (direct fallback), domain sources
+    # resolved locally only, domain-passthrough list ingested,
+    # TCPing concurrency/attempts raised, 1034 prescreened.
+    local_clean = cfg_bool(cfg, "local_clean_enabled", True)
+    fetch_proxy = (cfg.get("fetch_proxy_url") or "").strip() \
+        if local_clean else ""
+    if fetch_proxy and resolve_candidates.proxy_url_error(fetch_proxy):
+        log(f"本地清洗代理地址无效，来源改直连拉取: {fetch_proxy}")
+        fetch_proxy = ""
+    use_domain_list = local_clean and cfg_bool(
+        cfg, "use_domain_list", True)
+    if local_clean:
+        log(f"本地清洗: 来源经代理拉取"
+            f"{' (' + fetch_proxy + ')' if fetch_proxy else ' (无代理直连)'}"
+            f"，域名本地解析"
+            f"{'，域名列表源开' if use_domain_list else ''}")
     candidates, stats = resolve_candidates.build_candidates(
         cnames=cnames, isp="all",
         cf_ranges=cfg.get("official_ranges", ""),
@@ -694,12 +741,18 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
         third_party_urls=split_lines(cfg.get("third_party_urls", "")),
         use_cfpool=use_cfpool,
         cfpool_url_primary=cfg.get("cfpool_url_primary"),
-        cfpool_url_fallback=cfg.get("cfpool_url_fallback"))
+        cfpool_url_fallback=cfg.get("cfpool_url_fallback"),
+        proxy_url=fetch_proxy or None,
+        local_resolve=local_clean,
+        use_domain_list=use_domain_list,
+        domain_list_url=cfg.get("domain_list_url"))
     isp_tags = stats.get("isp_tags", {}) or {}
     hist_base["candidates_total"] = len(candidates)
     _skip_tail = stats.get('skipped_dot1', 0) + stats.get('skipped_dot0', 0)
     _wl_tail = stats.get('rejected_non_cf', 0)
-    log(f"候选池: {len(candidates)} 个 (CNAME {stats['cname']} / VPS789 {stats['vps789']} / "
+    log(f"候选池: {len(candidates)} 个 (CNAME {stats['cname']} / 域名列表 {stats.get('domainlist', 0)}"
+        f"（域名 {stats.get('domainlist_domains', 0)} 解析成 {stats.get('domainlist_resolved', 0)}）"
+        f" / VPS789 {stats['vps789']} / "
         f"cfpool {stats.get('cfpool', 0)} / 第三方 {stats.get('thirdparty', 0)} / 种子 {stats['seed']}，白名单外粗筛 {_wl_tail} 个，商用段排除 {stats['excluded']} 个"
         f"{'，.1/.0 跳过 ' + str(_skip_tail) + ' 个' if _skip_tail else ''})")
     if not candidates:
@@ -707,7 +760,7 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
         return finish("no_candidates", "候选池为空 (CNAME 解析与 VPS789 API 均无结果)")
 
     # --- 2. latency round (cached when fresh) ---
-    concurrency = cfg_int(cfg, "tcping_concurrency", 6)
+    concurrency, tcping_count = effective_tcping_params(cfg, local_clean)
     connect_timeout = cfg_float(cfg, "connect_timeout", 3)
     latency_max = cfg_int(cfg, "latency_max", 300)
     loss_max = cfg_float(cfg, "loss_max", 0.2)
@@ -719,7 +772,7 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
         log(f"跳过冷却期内死 IP {len(dead)} 个")
     if to_probe:
         fresh = asyncio.run(tcping.run_probes(
-            to_probe, 443, 4, concurrency, connect_timeout,
+            to_probe, 443, tcping_count, concurrency, connect_timeout,
             latency_max, loss_max, 0.05))
         # Only IPs actually probed this round can be marked dead:
         # probed but not qualified (timeout or over threshold).
@@ -794,9 +847,25 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
     colo_by_url = {}
     colo_dist_by_url = {}
     colo_fail_by_url = {}
+    # Local-clean colo annotation + 1034 prescreen runs even when
+    # no group set a COLO whitelist: derive the global trace and
+    # probe once. Groups with whitelists already probe their own
+    # trace above; prescreen below only applies with a single
+    # effective trace (1034 is per-zone: one zone's refusal must
+    # not drop IPs another zone's group could use).
+    prescreen_url = ""
+    if local_clean and latency_results and not any(
+            t["url"] for t in group_traces):
+        _url, _err = colo_probe.derive_trace_url(cfg, groups)
+        if _url and not _err:
+            prescreen_url = _url
+        else:
+            log(f"本地清洗 COLO 标注跳过: 追踪 URL 无法派生 ({_err})")
     if latency_results:
-        for url in dict.fromkeys(
-                t["url"] for t in group_traces if t["url"]):
+        _probe_urls = list(dict.fromkeys(
+            [t["url"] for t in group_traces if t["url"]]
+            + ([prescreen_url] if prescreen_url else [])))
+        for url in _probe_urls:
             results = colo_probe.probe_colos(
                 [r["ip"] for r in latency_results], url,
                 concurrency=10, timeout=5.0,
@@ -816,7 +885,7 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
                     reasons.items(), key=lambda kv: -kv[1]))
             users = ", ".join(
                 groups[i]["name"] for i, t in enumerate(group_traces)
-                if t["url"] == url)
+                if t["url"] == url) or "本地清洗标注"
             log(f"COLO 探测[{users}]: 延时合格 "
                 f"{len(latency_results)} 个, 分布 {dist_txt}"
                 f"{'; 探测失败 ' + reason_txt if reason_txt else ''}; "
@@ -829,6 +898,21 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
             colo_probe.apply_colo_filter(
                 latency_results, colo_by_url[t["url"]], [])
             break
+    else:
+        if prescreen_url in colo_by_url:
+            colo_probe.apply_colo_filter(
+                latency_results, colo_by_url[prescreen_url], [])
+    # 1034 prescreen (local clean, single effective trace only):
+    # IPs this zone refuses never reach speed probes. All-failed
+    # probe = no prescreen (annotation only, fail-open).
+    if local_clean and len(colo_by_url) == 1 and latency_results:
+        _url = next(iter(colo_by_url))
+        if _url not in colo_fail_by_url:
+            latency_results, _dropped = drop_1034_rows(
+                latency_results, colo_by_url[_url])
+            if _dropped:
+                log(f"本地清洗 1034 预筛: 剔除 {_dropped} 个本 zone "
+                    f"不可用 IP，剩 {len(latency_results)} 个进测速")
     if len(colo_dist_by_url) == 1:
         hist_base["colo_dist"] = next(iter(colo_dist_by_url.values()))
 

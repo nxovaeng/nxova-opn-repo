@@ -585,7 +585,7 @@ import resolve_candidates as _rc
 _orig_resolve2 = _rc.resolve_domain
 _orig_fetch_pool = _rc.fetch_cfpool_ips
 _rc.resolve_domain = lambda d: {"104.16.0.55"} if d == "x.example.com" else set()
-_rc.fetch_cfpool_ips = lambda primary=None, fallback=None: (
+_rc.fetch_cfpool_ips = lambda primary=None, fallback=None, timeout=4.0, proxy_url=None: (
     ["104.16.0.66", "104.16.0.55", "104.16.0.1", "104.16.0.0"], {})
 try:
     ips, st = _rc.build_candidates(
@@ -655,7 +655,7 @@ pj = json.load(open(run_cfst.POOL_PATH))
 print("14 pool.json:", [(r["ip"], r["latency"], r["isp"], r["source"]) for r in pj["ips"]])
 assert pj["total"] == 2
 assert pj["ips"][0] == {"ip": "104.16.0.10", "latency": 10, "loss": 0.0,
-                        "isp": ["all"], "source": "cfpool", "colo": ""}
+                        "isp": ["all"], "source": "cfpool", "colo": "NRT"}
 assert pj["ips"][1]["ip"] == "104.16.0.11" and pj["ips"][1]["latency"] == 20.0
 print("14 OK")
 
@@ -1243,7 +1243,7 @@ def _read21(rel):
     with open(os.path.join(HERE, rel), encoding="utf-8") as f:
         return f.read()
 _model21 = _read21("src/opnsense/mvc/app/models/OPNsense/Cfst/Cfst.xml")
-assert "<version>1.8.0</version>" in _model21
+assert "<version>1.9.0</version>" in _model21
 assert "speed_streams" not in _model21 and "run_time_1" not in _model21
 assert '<entry type="ArrayField">' in _model21
 assert "probe_multi" not in _read21(

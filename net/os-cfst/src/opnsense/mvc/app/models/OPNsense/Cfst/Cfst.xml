@@ -1,6 +1,6 @@
 <model>
     <mount>//OPNsense/cfst</mount>
-    <version>1.8.0</version>
+    <version>1.9.0</version>
     <description>Cloudflare preferred-IP prober (cron-driven, no daemon)</description>
     <items>
         <general>
@@ -114,6 +114,24 @@
             <extra_ips type="TextField">
                 <help>手填的种子 IP，逗号分隔。想指定测的 IP 直接填进来进池（仍过官方段白名单与商用排除，但不过 .1 过滤——手填的算明确要的；.0 仍滤）。白名单默认只留免费段，想测白名单外 IP 需先在官方网段里把对应段加回。</help>
             </extra_ips>
+            <local_clean_enabled type="BooleanField">
+                <default>1</default>
+                <help>本地清洗（默认开）：来源列表经下面代理拉取（代理不可用自动回落直连）、优选 CNAME 与域名列表只用系统解析器本地解析（拿分线路结果，不查公共 DNS）、TCPing 并发提到 20–30 且次数 2、COLO 标注并预筛本 zone 报 1034 的 IP。关掉则回到旧行为：来源直连拉取、CNAME 公共 DNS 交叉查询、TCPing 按配置并发测 4 次、无域名列表源。</help>
+            </local_clean_enabled>
+            <fetch_proxy_url type="TextField">
+                <default>socks5://127.0.0.1:10808</default>
+                <Mask>/^((socks5h?|http):\/\/[A-Za-z0-9._-]+:[0-9]{1,5})?$/</Mask>
+                <help>来源拉取代理（本地清洗开时生效）：预设网关 os-xray 的 socks 入站。只拉来源列表 URL，域名解析仍走本地直连；代理连不上自动回落直连拉取不整轮失败。留空 = 来源直连拉取。不带账号密码。</help>
+            </fetch_proxy_url>
+            <use_domain_list type="BooleanField">
+                <default>1</default>
+                <help>启用域名列表源（本地清洗开时生效）：拉取一行一个域名的透传列表，在网关本地解析进候选池。大多优选域名分线路解析，服务端解析拿到的是服务端线路的 IP，必须本地解析。</help>
+            </use_domain_list>
+            <domain_list_url type="TextField">
+                <default>https://cfpool.nxova.de5.net/pool/vps789.txt</default>
+                <Mask>/^(https?:\/\/[A-Za-z0-9._~:\/?#\[\]@!&amp;()*+,;=%-]+)?$/</Mask>
+                <help>域名列表地址：一行一个域名（默认 cfpool 的 VPS789 域名透传池）。拉取失败当轮跳过这一来源；留空用默认地址。</help>
+            </domain_list_url>
             <use_cfpool type="BooleanField">
                 <default>1</default>
                 <help>启用 cfpool 自部署 IP 池：每轮从主地址拉取一行一个的 IPv4 优选列表进池（仍过官方段白名单与商用排除）。主地址失败才切备地址，都失败当轮跳过这一来源、其余来源照常。</help>

@@ -1,5 +1,29 @@
 <form>
     <field>
+        <id>cfst.probe.local_clean_enabled</id>
+        <label>本地清洗</label>
+        <type>checkbox</type>
+        <help>默认开：来源经代理拉取（不可用回落直连）、域名本地解析拿分线路结果、TCPing 并发 20–30 测 2 次、COLO 标注+1034 预筛。关掉回到旧行为。</help>
+    </field>
+    <field>
+        <id>cfst.probe.fetch_proxy_url</id>
+        <label>来源拉取代理</label>
+        <type>text</type>
+        <help>预设 socks5://127.0.0.1:10808（网关 os-xray socks 入站），本地清洗开时生效；留空直连拉取。只拉来源列表，域名解析走本地直连。</help>
+    </field>
+    <field>
+        <id>cfst.probe.use_domain_list</id>
+        <label>启用域名列表源</label>
+        <type>checkbox</type>
+        <help>拉取域名透传列表并在网关本地解析进池（分线路域名必须本地解析）。本地清洗开时生效。</help>
+    </field>
+    <field>
+        <id>cfst.probe.domain_list_url</id>
+        <label>域名列表地址</label>
+        <type>text</type>
+        <help>一行一个域名，默认 cfpool VPS789 域名透传池；留空用默认地址，拉取失败当轮跳过。</help>
+    </field>
+    <field>
         <id>cfst.probe.official_ranges</id>
         <label>官方网段（白名单）</label>
         <type>textbox</type>

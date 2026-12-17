@@ -114,12 +114,21 @@ class SettingsController extends ApiMutableModelControllerBase
                 ? $data['probe'] : [];
             $validations = [];
             foreach (['cfpool_url_primary' => false,
-                      'cfpool_url_fallback' => true] as $field => $allowEmpty) {
+                      'cfpool_url_fallback' => true,
+                      'domain_list_url' => true] as $field => $allowEmpty) {
                 if (isset($probe[$field])) {
                     $err = $this->poolUrlError((string)$probe[$field], $allowEmpty);
                     if ($err !== null) {
                         $validations['cfst.probe.' . $field] = $err;
                     }
+                }
+            }
+            if (isset($probe['fetch_proxy_url'])) {
+                $proxy = trim((string)$probe['fetch_proxy_url']);
+                if ($proxy !== ''
+                    && !preg_match('#^(socks5h?|http)://[A-Za-z0-9._-]+:[0-9]{1,5}$#', $proxy)) {
+                    $validations['cfst.probe.fetch_proxy_url'] =
+                        '须为 socks5://主机:端口（如 socks5://127.0.0.1:10808），留空直连拉取';
                 }
             }
             if (isset($probe['speed_test_urls'])) {
