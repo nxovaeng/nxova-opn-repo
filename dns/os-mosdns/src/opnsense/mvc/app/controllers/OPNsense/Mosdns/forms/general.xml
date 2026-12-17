@@ -35,4 +35,10 @@
         <type>checkbox</type>
         <help>优先拒绝命中阻止名单的查询。</help>
     </field>
+    <field>
+        <id>mosdns.general.block_https_rr</id>
+        <label>屏蔽 HTTPS 记录（恢复 SNI 嗅探）</label>
+        <type>checkbox</type>
+        <help>对 HTTPS 记录（qtype 65）查询直接回空应答。浏览器拿不到其中的 ECH 配置就退回明文 SNI，xray 域名规则恢复命中（开 ECH 的站点否则嗅探只看到 cloudflare-ech.com，域名细粒度规则静默失效）。代价：全网关失去 ECH 与 HTTPS 记录的 h3/ipv4hint 提示（h3 仍可经 Alt-Svc 发现；走代理的流量 SNI 本就在隧道里）。注意浏览器若开了安全 DNS 会绕过网关、本开关无效；开启后需清 Unbound 与浏览器 DNS 缓存才生效。默认关，不改变存量行为。</help>
+    </field>
 </form>

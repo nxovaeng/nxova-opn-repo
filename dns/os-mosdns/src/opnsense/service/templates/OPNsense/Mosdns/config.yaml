@@ -89,11 +89,22 @@ plugins:
 {% endif %}
 {% set mode = general.mode|default('whitelist') %}
 {% set block_enabled = general.block_enabled|default('1') == '1' %}
+{% set block_https_rr = general.block_https_rr|default('0') == '1' %}
     - tag: main_sequence
       type: sequence
       args:
         # priority: custom block > custom direct > custom proxy (pf sync) >
         #           sync block > mode over sync sets > mode default
+{% if block_https_rr %}
+        # block HTTPS RR (qtype 65): empty answer strips the ECH config,
+        # browsers fall back to plaintext SNI so xray domain rules match
+        - exec: reject 0
+          matches:
+            - qtype 65
+        - exec: return
+          matches:
+            - has_resp
+{% endif %}
 {% if block_enabled %}
         - exec: reject 3
           matches:

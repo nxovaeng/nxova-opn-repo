@@ -1,6 +1,6 @@
 <model>
     <mount>//OPNsense/mosdns</mount>
-    <version>1.3.0</version>
+    <version>1.4.0</version>
     <description>MosDNS dynamic DNS forwarder with pf table sync</description>
     <items>
         <general>
@@ -38,6 +38,10 @@
                 <default>1</default>
                 <Required>Y</Required>
             </block_enabled>
+            <block_https_rr type="BooleanField">
+                <default>0</default>
+                <Required>Y</Required>
+            </block_https_rr>
         </general>
         <forward>
             <remote_upstreams type="TextField">
