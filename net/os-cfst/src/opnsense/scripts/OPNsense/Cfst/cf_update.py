@@ -644,7 +644,18 @@ def decide(rows, dry_run=None, rollback=False, state_dir=None,
     # 主 IP 未变、只是第二名轮换时不套延时优势阈值 (集合语义);
     # 冷却仍适用, 劣化逃生仍优先。
     primary_unchanged = best["ip"] in cur_ips
-    if not degraded and not primary_unchanged and cur_row and cur_row["latency"] > 0:
+    # 现记录集合条数少于目标 (目标 2 条现 1 条) 时放行对账补齐:
+    # 防抖只拦第一名切换, 不该拦补第二条 -- 否则单条记录会因
+    # 每轮第一名延迟优势不足 20% 永远补不进第二条 (2026-12-18
+    # bestjp 实测: 现 .88 96ms, 新最优 .129 94ms 整轮不写)。
+    # 补齐同样不受下方冷却拦: 集合不完整本身就是待修复状态,
+    # 写满后条数相等, 不会反复触发。第一名切换防抖本身保留
+    # (现 2 条目标 2 条换第一名仍走防抖)。
+    need_fill = bool(cur_ips) and len(cur_ips) < len(target_ips)
+    if need_fill:
+        entry["fill_second"] = True
+    if not degraded and not primary_unchanged and not need_fill \
+            and cur_row and cur_row["latency"] > 0:
         if best["latency"] >= cur_row["latency"] * (1.0 - ratio):
             entry["event"] = "improve_below_threshold"
             entry["current_latency"] = cur_row["latency"]
@@ -656,7 +667,8 @@ def decide(rows, dry_run=None, rollback=False, state_dir=None,
     # 5. 冷却保护: 离上次更新时间太短且当前在用 IP 未劣化, 拒绝更新
     cooldown = int(env("UPDATE_COOLDOWN_SECONDS", "3600"))
     last_update = state.get("updated_at", 0)
-    if not degraded and last_update and (time.time() - last_update < cooldown):
+    if not degraded and not need_fill and last_update \
+            and (time.time() - last_update < cooldown):
         entry["event"] = "cooldown"
         _audit(entry)
         remaining = int(cooldown - (time.time() - last_update))
@@ -665,6 +677,9 @@ def decide(rows, dry_run=None, rollback=False, state_dir=None,
 
     if degraded:
         log(f"触发应急逃生: {degrade_reason}, 立即放行更新!")
+    elif need_fill:
+        log(f"现记录集合 {len(cur_ips)} 条少于目标 {len(target_ips)} 条, "
+            f"放行对账补齐 (防抖/冷却不拦补齐)")
 
     # 6. 执行更新 (或 dry-run 模拟)
     if dry:

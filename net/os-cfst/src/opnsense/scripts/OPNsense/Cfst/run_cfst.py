@@ -215,22 +215,77 @@ def load_latency_cache(candidates, max_age_s, latency_max, loss_max,
     return cached, to_probe, dead
 
 
+def _read_cache_file():
+    try:
+        with open(CACHE_PATH, "r", encoding="utf-8") as f:
+            cache = json.load(f)
+        return cache if isinstance(cache, dict) else {}
+    except Exception:
+        return {}
+
+
 def save_latency_cache(results, dead=None):
     """Store per-IP results (only IPs in the current candidate set;
     IPs that dropped out of the set are forgotten and re-probed if
     they come back). `results` is the merged qualified list; `dead`
     is the merged dead dict {ip: fail_epoch}, already pruned to the
-    current candidate set by the caller."""
+    current candidate set by the caller. The speed_dead negative
+    cache (below) lives in the same file and is carried over
+    untouched -- this rewrite must not wipe it."""
     try:
         by_ip = {}
         for r in results:
             if isinstance(r, dict) and r.get("ip"):
                 by_ip[r["ip"]] = r
+        speed_dead = _read_cache_file().get("speed_dead", {})
         with open(CACHE_PATH, "w", encoding="utf-8") as f:
             json.dump({"ts": time.time(), "results": by_ip,
-                       "dead": dead or {}}, f)
+                       "dead": dead or {},
+                       "speed_dead": speed_dead
+                       if isinstance(speed_dead, dict) else {}}, f)
     except Exception as e:
         log(f"延迟缓存写入失败 (忽略): {e}")
+
+
+# 测速负缓存: 全站失败 (每站都试过且速度=0, 典型全站 403 --
+# IP x zone 对各测速站均不可用) 的 IP 记冷却, 冷却内抽样跳过
+# 不占测速名额。单站 403/429 换站成功不记; 全站 429 是测速站
+# 限流不是 IP 的问题, 不记。存 latency_cache.json 的 speed_dead
+# 键 {ip: fail_epoch}: 清延迟缓存删整文件, 负缓存一并清; 冷却
+# 时长复用 dead_cooldown (默认 24h), 与死 IP 标记同口径。
+def load_speed_dead(candidates, cooldown_s=86400):
+    """Return {ip: fail_epoch} still inside cooldown, pruned to
+    the candidate set (expired / dropped-out marks forgotten)."""
+    raw = _read_cache_file().get("speed_dead", {})
+    if not isinstance(raw, dict):
+        return {}
+    now = time.time()
+    cand_set = set(candidates)
+    out = {}
+    for ip, fail_ts in raw.items():
+        try:
+            fail_ts = float(fail_ts)
+        except (TypeError, ValueError):
+            continue
+        if ip in cand_set and now - fail_ts <= cooldown_s:
+            out[ip] = fail_ts
+    return out
+
+
+def save_speed_dead(speed_dead):
+    """Persist the merged speed_dead dict into latency_cache.json,
+    preserving ts/results/dead. A missing file (cache cleared
+    mid-round) is recreated with ts=0 so no stale results revive."""
+    try:
+        cache = _read_cache_file()
+        cache.setdefault("ts", 0)
+        cache.setdefault("results", {})
+        cache.setdefault("dead", {})
+        cache["speed_dead"] = speed_dead or {}
+        with open(CACHE_PATH, "w", encoding="utf-8") as f:
+            json.dump(cache, f)
+    except Exception as e:
+        log(f"测速负缓存写入失败 (忽略): {e}")
 
 
 def check_test_url(url, timeout=10):
@@ -349,6 +404,7 @@ def probe_candidates_rotating(selected, sites, probe_fn, max_time,
         used = None
         tried = []
         codes = []
+        cooled_before = set(cooled)
         for step in range(n):
             site = sites[(idx + step) % n]
             if site["url"] in cooled or site["url"] in tried:
@@ -387,7 +443,21 @@ def probe_candidates_rotating(selected, sites, probe_fn, max_time,
                 and all(c == "403" for c in codes)):
             result = dict(result, err="HTTP 403 (全部测速站均 403, "
                                       "该 IP 对各站 zone 均不可用)")
-        out.append({"candidate": cand, "result": result, "site": used})
+        # 全站失败判定 (测速负缓存依据): 速度=0, 至少真试过一站,
+        # 不是全站 429 (站限流非 IP 问题), 且没有未试的可用站
+        # (未试的只剩本候选开始前已冷却的站 -- 那些站本轮对谁
+        # 都不可用, 不算漏试)。单站失败后还有可用站没试 (如首站
+        # 超时不重试) 不算全站失败, 不记负缓存。
+        untried_available = [s for s in sites
+                             if s["url"] not in tried
+                             and s["url"] not in cooled_before]
+        all_sites_failed = bool(
+            (result.get("speed") or 0.0) <= 0 and codes
+            and not all(c == "429" for c in codes)
+            and not untried_available)
+        out.append({"candidate": cand, "result": result, "site": used,
+                    "codes": codes,
+                    "all_sites_failed": all_sites_failed})
     return out
 
 
@@ -770,6 +840,12 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
         candidates, cache_min * 60, latency_max, loss_max, dead_cooldown_s)
     if dead:
         log(f"跳过冷却期内死 IP {len(dead)} 个")
+    # 测速负缓存 (全站失败冷却): 抽样时跳过, 不占测速名额;
+    # 当前在用 IP 不跳过 (须实测判劣化逃生)。
+    speed_dead = load_speed_dead(candidates, dead_cooldown_s)
+    if speed_dead:
+        log(f"测速负缓存冷却中 {len(speed_dead)} 个 "
+            f"(全站测速失败, 抽样跳过)")
     if to_probe:
         fresh = asyncio.run(tcping.run_probes(
             to_probe, 443, tcping_count, concurrency, connect_timeout,
@@ -1109,8 +1185,17 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
 
         cache = load_qualified_cache(gdir)
         cache_ips = [e["ip"] for e in cache]
+        cur_ips = current_ips(gdir)
+        # 负缓存冷却中的 IP 不进抽样池 (不占名额, 分档名额由
+        # 后面的 IP 补); 当前在用 IP 例外, 仍须实测。
+        selectable = [r for r in rows_f
+                      if r["ip"] not in speed_dead
+                      or r["ip"] in cur_ips]
+        skipped_dead = len(rows_f) - len(selectable)
+        if skipped_dead:
+            log(f"  [{group['name']}] 测速负缓存跳过 {skipped_dead} 个")
         selected = cf_update.select_bands(
-            rows_f, priority_ips=cache_ips,
+            selectable, priority_ips=cache_ips,
             priority_max=QUALIFIED_PRIORITY_MAX)
         # 优先名额只算缓存顺序前 QUALIFIED_PRIORITY_MAX 个命中;
         # 分档补入的缓存成员不占优先名额, 名单里也不标记
@@ -1118,14 +1203,13 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
         prio_hit = [ip for ip in cache_ips
                     if ip in rows_ip_set][:QUALIFIED_PRIORITY_MAX]
         prio_set = set(prio_hit)
-        how = "全测" if len(rows_f) <= cf_update.SPEED_SAMPLE_MAX \
+        how = "全测" if len(selectable) <= cf_update.SPEED_SAMPLE_MAX \
             else f"抽样 {len(selected)} 个"
         log(f"  [{group['name']}] 筛后 {len(rows_f)} 个, {how}"
             f" (缓存优先纳入 {len(prio_hit)} 个): " +
             ", ".join(f"{c['ip']}({c['latency']:.0f}ms)"
                       f"{'[缓存]' if c['ip'] in prio_set else ''}"
                       for c in selected))
-        cur_ips = current_ips(gdir)
         cur = cur_ips[0] if cur_ips else ""
         for cur_one in cur_ips:
             if any(c["ip"] == cur_one for c in selected):
@@ -1141,6 +1225,18 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
             else:
                 selected.append({"ip": cur_one, "loss": 0.0,
                                  "latency": 0.0, "sent": 0, "recv": 0})
+        if not selected:
+            # 筛后 IP 全在测速负缓存冷却中 (且无当前 IP 可测):
+            # 本组无可测候选, 不写 DNS, 等冷却过期。
+            gsum["result"] = "error"
+            gsum["event"] = "speed_dead_all"
+            gsum["error"] = (f"分组 {group['name']} 筛后 IP 全在测速"
+                             f"负缓存冷却中, 本轮无可测候选, 不更新 DNS")
+            hist["event"] = gsum["event"]
+            hist["error"] = gsum["error"]
+            log(f"  [{group['name']}] {gsum['error']}")
+            write_hist(hist)
+            continue
         rows = []
         site_by_ip = {}
         probed = probe_candidates_rotating(
@@ -1159,6 +1255,23 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
                 log(f"  [{group['name']}] {c['ip']}: 测速失败 ({r['err'] or 'code=' + str(r['code'])}){via}{tag}")
             rows.append({"ip": c["ip"], "loss": c["loss"], "latency": c["latency"],
                          "speed": r["speed"], "colo": c.get("colo", "")})
+        # 测速负缓存记标记: 全站失败记冷却 (后续组本轮也跳过);
+        # 测出速度的摘掉旧标记 (当前 IP 例外实测成功时)。
+        _dead_changed = False
+        for entry in probed:
+            ip = entry["candidate"]["ip"]
+            if entry.get("all_sites_failed"):
+                speed_dead[ip] = time.time()
+                _dead_changed = True
+                log(f"  [{group['name']}] {ip} 全站测速失败, "
+                    f"记负缓存冷却 {dead_cooldown_s // 3600}h "
+                    f"(抽样跳过, 清延迟缓存可清)")
+            elif (entry["result"].get("speed") or 0.0) > 0 \
+                    and ip in speed_dead:
+                del speed_dead[ip]
+                _dead_changed = True
+        if _dead_changed:
+            save_speed_dead(speed_dead)
         # 选优与 decide() 同规则: 速度达标的里面按延时+速度加权分
         # 排序取最高, 无人达标时最快者为回落候选 (历史以这个 best
         # 为准; 是否真写入由 decide() 决定, 现记录可用时保留不写)。

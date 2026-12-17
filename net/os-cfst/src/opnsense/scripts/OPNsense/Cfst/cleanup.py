@@ -6,9 +6,10 @@ by the frontend (no path ever crosses the API):
 
   cleanup.py latency-cache
       Delete /var/db/cfst/latency_cache.json (per-IP latency
-      results plus the dead-IP cooldown marks inside it), so the
-      next round TCPings the full candidate pool again, dead IPs
-      included.
+      results plus the dead-IP and speed-failure negative-cache
+      cooldown marks inside it), so the next round TCPings the
+      full candidate pool again, dead IPs included, and speed
+      sampling no longer skips negative-cached IPs.
   cleanup.py logs
       Delete every *.log file in /var/db/cfst/logs/ and
       /var/db/cfst/history.jsonl (the history tab rows go with

@@ -563,13 +563,28 @@ code, entry = cf_update.decide(rows7, dry_run=True,
 print("13c decide:", entry.get("event"), entry.get("best_ip"), entry.get("pick_rule"))
 assert entry["event"] == "dry_run_would_update" and entry["best_ip"] == "2.2.2.2"
 assert entry["pick_rule"] == "weighted_score" and entry["best_score"] == 0.6588
-# weighted best only 5% lower latency -> below threshold, no switch
+# weighted best only 5% lower latency, but current set has 1 record
+# vs target top-2 -> fill-second bypasses debounce (2026-12-18)
 rows8 = [{"ip": "9.9.9.9", "loss": 0.0, "latency": 100.0, "speed": 3.0},
          {"ip": "3.3.3.3", "loss": 0.0, "latency": 95.0, "speed": 6.0}]
 code, entry = cf_update.decide(rows8, dry_run=True,
                                state_dir=gdir, audit=False)
 print("13d decide:", entry.get("event"), entry.get("best_ip"))
+assert entry["event"] == "dry_run_would_update" and entry["best_ip"] == "3.3.3.3"
+assert entry.get("fill_second") is True
+# same shape with a full 2-record current set -> debounce still blocks
+cf_update.save_json(os.path.join(gdir, "current.json"),
+                    {"ips": ["9.9.9.9", "8.8.8.8"], "ip": "9.9.9.9",
+                     "updated_at": int(time.time()) - 7200})
+rows8b = rows8 + [{"ip": "8.8.8.8", "loss": 0.0, "latency": 100.0,
+                   "speed": 2.5}]
+code, entry = cf_update.decide(rows8b, dry_run=True,
+                               state_dir=gdir, audit=False)
+print("13d2 decide:", entry.get("event"), entry.get("best_ip"))
 assert entry["event"] == "improve_below_threshold" and entry["best_ip"] == "3.3.3.3"
+cf_update.save_json(os.path.join(gdir, "current.json"),
+                    {"ip": "9.9.9.9", "speed": 5.0, "latency": 100.0,
+                     "updated_at": int(time.time()) - 7200})
 # current IP collapsed below floor -> degrade escape to the qualified best
 rows9 = [{"ip": "9.9.9.9", "loss": 0.0, "latency": 100.0, "speed": 1.0},
          {"ip": "2.2.2.2", "loss": 0.0, "latency": 70.0, "speed": 5.0}]
