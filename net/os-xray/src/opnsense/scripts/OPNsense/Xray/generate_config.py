@@ -2,9 +2,19 @@
 """
 generate_config.py - build /usr/local/etc/xray-os/config.json from the model.
 
-Usage: generate_config.py [--preview]
+Usage: generate_config.py [--preview|--check]
   Reads /usr/local/etc/xray-os/model.json (dumped by the OPNsense template).
   --preview: print config JSON to stdout instead of writing + testing.
+  --check: print one JSON object {"status": "ok"|"unapplied"|"error", ...}
+    comparing the config the CURRENT saved model would generate against
+    the live config.json, semantically (key order / comments ignored).
+    The model is read straight from /conf/config.xml, NOT model.json:
+    model.json is only re-dumped by the template reload inside Apply,
+    so after a save it still holds the previous model and a check
+    against it could never see the unapplied change. A build failure
+    reports status "error" (the page shows it on the validation
+    banner), never "unapplied". Read-only: writes nothing but a
+    result cache in /var/run keyed by the input files' hashes.
   Otherwise: write config.json, run `xray -test -c`, exit 0 on success.
 
 Write discipline (P0-1/P0-2):
@@ -53,17 +63,21 @@ Fixed infrastructure inbounds (always present):
 import sys
 import os
 import copy
+import hashlib
 import json
 import ipaddress
 import secrets
 import subprocess
 import fcntl
+import xml.etree.ElementTree as ET
 
 CONF_DIR = '/usr/local/etc/xray-os'
 MODEL_JSON = os.path.join(CONF_DIR, 'model.json')
 CONFIG_JSON = os.path.join(CONF_DIR, 'config.json')
+CONFIG_XML = '/conf/config.xml'
 VALIDATION_ERROR = os.path.join(CONF_DIR, 'last_validation_error')
 LOCK_FILE = '/var/run/xray-os-gen.lock'
+CHECK_CACHE = '/var/run/xray-os-check-cache.json'
 XRAY_BIN = '/usr/local/bin/xray-os'
 XRAY_ASSET_DIR = '/usr/local/share/xray-os'
 API_PORT = 10085
@@ -1237,6 +1251,148 @@ def clear_validation_error():
         pass
 
 
+def _xml_to_dict(el):
+    """config.xml element -> the dict shape the template dump produces.
+
+    Mirrors the OPNsense template conversion the generator already
+    consumes from model.json: attributes become '@name', a repeated
+    child tag becomes a list, a leaf becomes its text, and an empty
+    leaf is OMITTED (the template drops it; verified on cloudopn:
+    the only xml-vs-model.json differences were empty fields, and
+    build_config output was identical either way).
+    """
+    kids = list(el)
+    if not kids:
+        attrs = {('@' + k): v for k, v in el.attrib.items()}
+        text = el.text or ''
+        if attrs:
+            if text.strip():
+                attrs['#text'] = text
+            return attrs
+        return text if text.strip() else None
+    out = {('@' + k): v for k, v in el.attrib.items()}
+    for child in kids:
+        value = _xml_to_dict(child)
+        if value is None:
+            continue
+        if child.tag in out:
+            if not isinstance(out[child.tag], list):
+                out[child.tag] = [out[child.tag]]
+            out[child.tag].append(value)
+        else:
+            out[child.tag] = value
+    return out
+
+
+def load_model_from_config_xml(raw):
+    """Saved model dict from config.xml bytes ({} when no xray section)."""
+    root = ET.fromstring(raw)
+    section = root.find('./OPNsense/xray')
+    if section is None:
+        return {}
+    return _xml_to_dict(section) or {}
+
+
+def _strip_json_comments(text):
+    """Drop // and /* */ comments outside strings (hand-edited live
+    config tolerance for the semantic compare; generated config has
+    none)."""
+    out = []
+    i, n = 0, len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == '\\' and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif text.startswith('//', i):
+            j = text.find('\n', i)
+            i = n if j < 0 else j
+        elif text.startswith('/*', i):
+            j = text.find('*/', i + 2)
+            i = n if j < 0 else j + 2
+        else:
+            out.append(ch)
+            i += 1
+    return ''.join(out)
+
+
+def check_unapplied(config_xml=CONFIG_XML, live_config=CONFIG_JSON,
+                    cache_file=CHECK_CACHE):
+    """{"status": "ok"|"unapplied"|"error", ...} for the saved model
+    vs the live config.json.
+
+    Semantic compare: both sides parsed to objects, so key order,
+    whitespace and comments never count as a change; list order
+    does (routing/outbound order is meaning). Build failure is
+    "error", never "unapplied" -- the page routes it to the
+    validation banner. A missing/unparseable live config counts as
+    unapplied (nothing generated is running). Result is cached by
+    input-content hash so repeated page loads are near-free; any
+    save or Apply changes a hash and re-checks for real, which is
+    also what makes the banner clear itself after Apply and after
+    a subscription auto-reload.
+    """
+    try:
+        with open(config_xml, 'rb') as f:
+            xml_raw = f.read()
+    except OSError as e:
+        return {'status': 'error', 'error': f'cannot read {config_xml}: {e}'}
+    try:
+        with open(live_config, 'rb') as f:
+            live_raw = f.read()
+    except OSError:
+        live_raw = None
+    digest = hashlib.sha256(
+        xml_raw + b'\0' + (live_raw if live_raw is not None else b'\x00missing')
+    ).hexdigest()
+    if cache_file:
+        try:
+            with open(cache_file) as f:
+                cached = json.load(f)
+            if cached.get('digest') == digest and 'result' in cached:
+                return cached['result']
+        except Exception:
+            pass
+    try:
+        model = load_model_from_config_xml(xml_raw)
+        cfg = build_config(model)
+    except Exception as e:
+        result = {'status': 'error', 'error': f'cannot build config: {e}'}
+    else:
+        if live_raw is None:
+            result = {'status': 'unapplied', 'reason': 'live config missing'}
+        else:
+            try:
+                live = json.loads(_strip_json_comments(
+                    live_raw.decode('utf-8', 'replace')))
+            except Exception:
+                result = {'status': 'unapplied',
+                          'reason': 'live config unparseable'}
+            else:
+                result = {'status': 'ok' if live == cfg else 'unapplied'}
+    if cache_file:
+        try:
+            tmp = cache_file + f'.tmp{os.getpid()}'
+            with open(tmp, 'w') as f:
+                json.dump({'digest': digest, 'result': result}, f)
+            os.replace(tmp, cache_file)
+        except OSError:
+            pass
+    return result
+
+
 def acquire_gen_lock():
     fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o644)
     fcntl.flock(fd, fcntl.LOCK_EX)
@@ -1244,6 +1400,15 @@ def acquire_gen_lock():
 
 
 def main():
+    if '--check' in sys.argv:
+        # Always exit 0 with one JSON object: the caller is a page
+        # banner refresh, which must never fail the page.
+        try:
+            result = check_unapplied()
+        except Exception as e:
+            result = {'status': 'error', 'error': str(e)}
+        print(json.dumps(result, ensure_ascii=False))
+        return
     preview = '--preview' in sys.argv
     try:
         model = load_model()

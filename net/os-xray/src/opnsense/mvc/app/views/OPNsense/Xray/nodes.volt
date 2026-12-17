@@ -59,18 +59,73 @@
         window.__subCountsLoaded = false;
         window.__activeUuid = '';
 
-        // ---- validation error banner (P0-2) ----
+        // ---- validation error + unapplied-changes banners ----
+        // The runtime config is a generated copy: saving a node/rule/
+        // setting does not change what xray runs until Apply. The
+        // check compares the saved model (read from config.xml by
+        // the backend) against the live config.json, so the banner
+        // survives page refresh, appears right after any save, and
+        // clears itself after Apply or a subscription auto-reload.
+        // A build failure is NOT "unapplied": it goes to the
+        // validation banner with the generator's error.
+        var validationErr = "";
+        var checkErr = "";
+        function renderValidationBanner() {
+            var msgs = [];
+            if (validationErr) {
+                msgs.push("上次配置生成失败（旧配置仍在运行）：" + validationErr);
+            }
+            if (checkErr && checkErr !== validationErr) {
+                msgs.push("当前配置生成失败（旧配置仍在运行）：" + checkErr);
+            }
+            if (msgs.length) {
+                $("#validationBanner").removeClass("hidden").text(msgs.join("\n"));
+            } else {
+                $("#validationBanner").addClass("hidden").text("");
+            }
+        }
         function refreshValidationBanner() {
             ajaxCall(url="/api/xray/service/getValidationError", sendData={}, callback=function(data, status) {
-                var err = (data['error'] || '').trim();
-                if (err) {
-                    $("#validationBanner").removeClass("hidden").text("上次配置生成失败（旧配置仍在运行）：" + err);
-                } else {
-                    $("#validationBanner").addClass("hidden").text("");
-                }
+                validationErr = ((data && data['error']) || '').trim();
+                renderValidationBanner();
             });
         }
-        refreshValidationBanner();
+        function refreshUnappliedBanner() {
+            ajaxCall(url="/api/xray/service/checkConfig", sendData={}, callback=function(data, status) {
+                var st = data && data['status'];
+                if (st === 'unapplied') {
+                    checkErr = "";
+                    $("#unappliedBanner").removeClass("hidden")
+                        .text("有未应用更改，运行时仍是旧配置。点底部「应用」生效。");
+                } else if (st === 'error') {
+                    $("#unappliedBanner").addClass("hidden").text("");
+                    checkErr = ((data && data['error']) || '未知错误').trim();
+                } else {
+                    // ok, or unknown (check itself failed): never
+                    // block the page on the banner refresh.
+                    checkErr = "";
+                    $("#unappliedBanner").addClass("hidden").text("");
+                }
+                renderValidationBanner();
+            });
+        }
+        function refreshBanners() {
+            refreshValidationBanner();
+            refreshUnappliedBanner();
+        }
+        refreshBanners();
+        // Any settings mutation (dialog save/delete, import,
+        // subscription update, set-active) re-checks shortly after,
+        // so the banner appears without a page refresh. Debounced;
+        // the check/validation calls themselves are excluded.
+        var bannerTimer = null;
+        $(document).ajaxComplete(function(event, xhr, settings) {
+            var url = (settings && settings.url) || '';
+            if (url.indexOf('/api/xray/settings/') < 0) return;
+            if (/\/(search|get)/.test(url)) return;  // read-only loads
+            clearTimeout(bannerTimer);
+            bannerTimer = setTimeout(refreshBanners, 400);
+        });
 
         // ---- formatters ----
         var protoColors = {vless: 'label-primary', vmess: 'label-info', trojan: 'label-warning', shadowsocks: 'label-success'};
@@ -801,7 +856,7 @@
                 var cls = data['status'] == 'ok' ? "alert-success" : "alert-danger";
                 showAlertMsg("#responseMsg", cls, escHtml(msg), true);
                 updateServiceControlUI('xray');
-                refreshValidationBanner();
+                refreshBanners();
             });
         });
 
@@ -971,6 +1026,7 @@
 </script>
 
 <div id="validationBanner" class="alert alert-danger hidden" role="alert" style="white-space: pre-wrap;"></div>
+<div id="unappliedBanner" class="alert alert-warning hidden" role="alert"></div>
 <ul class="nav nav-tabs" data-tabs="tabs" id="maintabs">
     <li class="active"><a data-toggle="tab" href="#nodes">节点</a></li>
     <li><a data-toggle="tab" href="#nodegroups">节点组</a></li>

@@ -153,6 +153,26 @@ class ServiceController extends ApiMutableServiceControllerBase
     }
 
     /**
+     * Unapplied-changes check for the page banner: does the saved
+     * model generate the same config as the live config.json?
+     * generate_config.py --check reads the model straight from
+     * config.xml (model.json only refreshes inside Apply, so it
+     * cannot see a just-saved change) and answers one JSON object:
+     * status ok|unapplied|error. Any failure here is "unknown" --
+     * the banner refresh must never break the page.
+     */
+    public function checkConfigAction()
+    {
+        $backend = new Backend();
+        $raw = trim($backend->configdRun('xray check_config'));
+        $data = json_decode($raw, true);
+        if (!is_array($data) || !isset($data['status'])) {
+            return ['result' => 'ok', 'status' => 'unknown'];
+        }
+        return ['result' => 'ok'] + $data;
+    }
+
+    /**
      * Tail the xray log.
      */
     public function logAction()
