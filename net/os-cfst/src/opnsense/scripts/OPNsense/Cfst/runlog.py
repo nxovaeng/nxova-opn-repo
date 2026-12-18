@@ -2,7 +2,8 @@
 """Per-round run logs + history retention for os-cfst.
 
 One round = one log file under /var/db/cfst/logs/, named
-<YYYYMMDD-HHMMSS>-<full|latency>-<manual|cron>.log; the filename
+<YYYYMMDD-HHMMSS>-<full|latency|precheck>-<manual|cron>.log
+(precheck = a COLO-precheck-only round, own log file); the filename
 prefix is the run_id stamped into every history row of that round,
 so the history tab can open the exact log. Only the newest
 KEEP_ROUNDS log files and history rounds are retained (pruned at
@@ -19,9 +20,9 @@ import time
 
 KEEP_ROUNDS = 10
 RUN_ID_RE = re.compile(
-    r"^\d{8}-\d{6}-(full|latency)-(manual|cron)(-\d+)?$")
+    r"^\d{8}-\d{6}-(full|latency|precheck)-(manual|cron)(-\d+)?$")
 LOG_NAME_RE = re.compile(
-    r"^(\d{8}-\d{6}-(?:full|latency)-(?:manual|cron)(?:-\d+)?)\.log$")
+    r"^(\d{8}-\d{6}-(?:full|latency|precheck)-(?:manual|cron)(?:-\d+)?)\.log$")
 
 
 def valid_run_id(run_id):

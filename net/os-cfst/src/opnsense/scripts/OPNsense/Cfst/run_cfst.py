@@ -637,12 +637,17 @@ def filter_by_isp(rows, isp_tags, group_isp):
     return out
 
 
-def write_pool(candidates, latency_results, isp_tags, sources):
+def write_pool(candidates, latency_results, isp_tags, sources,
+               precheck_results=None):
     """Write pool.json: the current round's candidate pool with the
     latest latency/loss (null when unqualified), ISP tags and source,
     for the IP池 tab and the pool API. Untagged IPs are stored as
-    ["all"] (usable by every group), matching filter_by_isp."""
+    ["all"] (usable by every group), matching filter_by_isp.
+    precheck_colo is the official-trace precheck grouping per IP
+    ("" when unknown), shown/filterable in the IP池 tab; colo stays
+    the own-zone trace annotation."""
     by_ip = {r["ip"]: r for r in latency_results}
+    pre = precheck_results or {}
     ips = []
     for ip in candidates:
         r = by_ip.get(ip)
@@ -654,6 +659,7 @@ def write_pool(candidates, latency_results, isp_tags, sources):
             "isp": sorted(tags) if tags else ["all"],
             "source": (sources or {}).get(ip, "seed"),
             "colo": (r.get("colo", "") if r else ""),
+            "precheck_colo": (pre.get(ip, {}) or {}).get("colo", ""),
         })
     try:
         with open(POOL_PATH, "w", encoding="utf-8") as f:
@@ -777,7 +783,7 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
         "ts": started,
         "run_id": run_id,
         "trigger": trigger,
-        "mode": "full",
+        "mode": "precheck" if precheck_only else "full",
         "group": "",
         "isp": summary["isp"],
         "candidates_tested": 0,
@@ -785,6 +791,9 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
         "colo_filter": "",
         "zone": "",
         "colo_kept": None,
+        "precheck_hit": None,
+        "precheck_unknown": None,
+        "precheck_subset": None,
         "colo_dist": {},
         "best_colo": "",
         "best_ip": "",
@@ -1107,9 +1116,26 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
     precheck_hours = min(168, max(1, cfg_int(
         cfg, "colo_precheck_hours", 24)))
     precheck_results = {}
+    precheck_auto = False
     if latency_results and (precheck_only or (
             precheck_enabled and any(group_codes))):
-        _ttl = 0 if precheck_only else precheck_hours * 3600
+        # No recent precheck (cache missing or every entry past
+        # TTL): a formal round auto-runs one precheck refresh
+        # first (force re-probe), then groups reuse it instead of
+        # each probing the full pool with their own trace. A
+        # fresh cache is reused as-is (misses still probed).
+        # Precheck failure falls back to the old fail-open full
+        # own-trace probing below, never blocks the round.
+        _fresh = colo_probe.load_colo_cache(
+            PRECHECK_CACHE_PATH, OFFICIAL_TRACE_HOST,
+            precheck_hours * 3600)
+        precheck_auto = bool(not precheck_only and not _fresh)
+        if precheck_auto:
+            log(f"无最近 COLO 预检结果（缓存缺失/超 "
+                f"{precheck_hours}h），自动预检更新一次，"
+                f"后续组复用")
+        _ttl = 0 if (precheck_only or precheck_auto) \
+            else precheck_hours * 3600
         precheck_results = colo_probe.probe_colos(
             [r["ip"] for r in latency_results], OFFICIAL_TRACE_URL,
             concurrency=20, timeout=5.0,
@@ -1124,7 +1150,8 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
         _reason_txt = " / ".join(
             f"{r} {n}" for r, n in sorted(
                 _reasons.items(), key=lambda kv: -kv[1]))
-        log(f"COLO 预检[官方 {OFFICIAL_TRACE_HOST}]: 延时合格 "
+        log(f"COLO 预检[{'自动·' if precheck_auto else ''}官方 "
+            f"{OFFICIAL_TRACE_HOST}]: 延时合格 "
             f"{len(latency_results)} 个, 缓存命中 {_cached}, "
             f"实测 {len(latency_results) - _cached}, "
             f"分布 {_dist_txt}"
@@ -1137,7 +1164,8 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
             colo_probe.apply_colo_filter(
                 latency_results, precheck_results, [])
             write_pool(candidates, latency_results, isp_tags,
-                       stats.get("sources", {}) or {})
+                       stats.get("sources", {}) or {},
+                       precheck_results)
             hist = dict(hist_base)
             hist["event"] = "colo_precheck"
             hist["colo_dist"] = _dist
@@ -1330,6 +1358,28 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
         src_txt = {"group": "本组覆盖", "global": "继承全局",
                    "derived": "派生"}.get(trace["source"], trace["source"])
         log(f"  [{group['name']}] COLO 追踪 {trace['url']} ({src_txt})")
+        # Precheck usage for this group: how many of its rows the
+        # official precheck already grouped (hit), how many were
+        # unknown (fail-open into the own-trace subset), and the
+        # subset size the own-zone trace had to judge.
+        _hit = sum(1 for r in isp_rows
+                   if precheck_results.get(r["ip"], {}).get("colo"))
+        _unknown = len(isp_rows) - _hit
+        _subset_n = sum(
+            1 for r in isp_rows
+            if not precheck_results.get(r["ip"], {}).get("colo")
+            or precheck_results[r["ip"]]["colo"] in codes) \
+            if codes else len(isp_rows)
+        hist["precheck_hit"] = _hit
+        hist["precheck_unknown"] = _unknown
+        hist["precheck_subset"] = _subset_n
+        if precheck_results:
+            log(f"  [{group['name']}] COLO 预检: 命中 {_hit} / "
+                f"未知 {_unknown} / 筛后子集 {_subset_n}"
+                f"（自有 trace 只判子集 1034）")
+        else:
+            log(f"  [{group['name']}] COLO 预检: 无可用预检结果，"
+                f"自有 trace 全量探测 {len(isp_rows)} 个")
         hist["colo_dist"] = colo_dist_by_url.get(trace["url"], {})
         kept, _dist, _reasons = colo_probe.apply_colo_filter(
             [dict(r) for r in isp_rows], results, codes)
@@ -1347,8 +1397,14 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
     # empty-pool early return so a round with zero qualified IPs
     # still refreshes the pool (all latencies null) instead of
     # leaving a stale one behind.
+    _pool_pre = precheck_results
+    if not _pool_pre:
+        _pool_pre = {ip: {"ip": ip, "colo": colo}
+                     for ip, colo in colo_probe.load_colo_cache(
+                         PRECHECK_CACHE_PATH, OFFICIAL_TRACE_HOST,
+                         precheck_hours * 3600).items()}
     write_pool(candidates, latency_results, isp_tags,
-               stats.get("sources", {}) or {})
+               stats.get("sources", {}) or {}, _pool_pre)
     if not latency_results:
         summary["result"] = "error"
         return finish("no_candidates", "延迟轮无合格 IP (全部超时或超阈值)")
@@ -1758,7 +1814,9 @@ def main():
     summary = None
     try:
         os.makedirs(LOGS_DIR, exist_ok=True)
-        run_id = runlog.make_run_id("full", trigger, LOGS_DIR)
+        run_id = runlog.make_run_id(
+            "precheck" if args.precheck else "full",
+            trigger, LOGS_DIR)
         logf = open(os.path.join(LOGS_DIR, run_id + ".log"), "a",
                     encoding="utf-8")
         sys.stderr = runlog.Tee(

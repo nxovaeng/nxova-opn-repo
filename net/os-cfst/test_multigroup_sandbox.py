@@ -672,7 +672,8 @@ pj = json.load(open(run_cfst.POOL_PATH))
 print("14 pool.json:", [(r["ip"], r["latency"], r["isp"], r["source"]) for r in pj["ips"]])
 assert pj["total"] == 2
 assert pj["ips"][0] == {"ip": "104.16.0.10", "latency": 10, "loss": 0.0,
-                        "isp": ["all"], "source": "cfpool", "colo": "NRT"}
+                        "isp": ["all"], "source": "cfpool", "colo": "NRT",
+                        "precheck_colo": ""}
 assert pj["ips"][1]["ip"] == "104.16.0.11" and pj["ips"][1]["latency"] == 20.0
 print("14 OK")
 

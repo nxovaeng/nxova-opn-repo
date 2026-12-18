@@ -413,19 +413,28 @@ return m[s] || s || '—';
 // 25 rows per page: the tab stays glanceable (no 200-row scroll),
 // the config above it stays visible.
 var poolRows = [], poolPage = 0, POOL_PAGE_SIZE = 25;
+function poolVisibleRows() {
+var q = ($("#poolColo").val() || '').trim().toUpperCase();
+if (!q) { return poolRows; }
+return poolRows.filter(function(r) {
+return (r.precheck_colo || '').toUpperCase().indexOf(q) >= 0
+|| (r.colo || '').toUpperCase().indexOf(q) >= 0;
+});
+}
 function renderPoolPage() {
-var total = poolRows.length;
+var rows = poolVisibleRows();
+var total = rows.length;
 var pages = Math.max(1, Math.ceil(total / POOL_PAGE_SIZE));
 if (poolPage >= pages) { poolPage = pages - 1; }
 if (poolPage < 0) { poolPage = 0; }
 var start = poolPage * POOL_PAGE_SIZE;
 var html = '';
 for (var i = start; i < Math.min(start + POOL_PAGE_SIZE, total); i++) {
-var r = poolRows[i];
+var r = rows[i];
 html += '<tr><td>' + escHtml(r.ip) + '</td><td>'
 + (r.latency == null? '<span class="text-muted">—</span>': escHtml(String(r.latency)))
 + '</td><td>' + (r.loss == null? '<span class="text-muted">—</span>': escHtml(String(Math.round(r.loss * 100))) + '%')
-+ '</td><td>' + escHtml(srcLabel(r.source)) + '</td><td>' + escHtml(r.colo || '—') + '</td><td>' + escHtml(ispLabel(r.isp)) + '</td></tr>';
++ '</td><td>' + escHtml(srcLabel(r.source)) + '</td><td>' + escHtml(r.precheck_colo || '—') + '</td><td>' + escHtml(r.colo || '—') + '</td><td>' + escHtml(ispLabel(r.isp)) + '</td></tr>';
 }
 $("#poolBody").html(html);
 $("#poolPager").text('第 ' + (poolPage + 1) + ' / ' + pages + ' 页，共 ' + total + ' 个');
@@ -442,6 +451,7 @@ $("#poolCount").text(data && data.ts? new Date(data.ts * 1000).toLocaleString() 
 });
 }
 $("#poolIsp").change(loadPool);
+$("#poolColo").on('input', function() { poolPage = 0; renderPoolPage(); });
 $("#poolRefreshAct").click(loadPool);
 $("#poolPrevAct").click(function() { if (poolPage > 0) { poolPage--; renderPoolPage(); } });
 $("#poolNextAct").click(function() { poolPage++; renderPoolPage(); });
@@ -591,6 +601,8 @@ showAlertMsg("#historyResult", "alert-danger",
 <option value="cu">联通</option>
 <option value="cm">移动</option>
 </select>
+<label for="poolColo" style="margin-left: 8px;">按 COLO 筛选：</label>
+<input type="text" id="poolColo" class="form-control" style="width: 7em;" placeholder="如 NRT">
 <button class="btn btn-default" id="poolRefreshAct" type="button">刷新</button>
 <button class="btn btn-default" id="clearCacheAct" type="button" title="删 latency_cache.json（含死 IP 冷却标记）+ COLO 预检缓存，下轮全量 TCPing">清延迟缓存</button>
 <span class="text-muted" id="poolCount" style="margin-left: 8px;"></span>
@@ -600,11 +612,11 @@ showAlertMsg("#historyResult", "alert-danger",
 <span class="text-muted" id="poolPager" style="margin-left: 6px;"></span>
 </span>
 </div>
-<p class="text-muted">上轮扫出来的候选 IP 池（存在 /var/db/cfst/pool.json，每轮刷新；未跑过一轮时为空）。延迟为空表示该 IP 本轮未合格。同一接口也可直接调：GET /api/cfst/run/pool?isp=ct。</p>
+<p class="text-muted">上轮扫出来的候选 IP 池（存在 /var/db/cfst/pool.json，每轮刷新；未跑过一轮时为空）。延迟为空表示该 IP 本轮未合格；预检 COLO 是官方 trace 预检分组（每轮/预检轮更新），COLO 是自有 zone trace 标注。同一接口也可直接调：GET /api/cfst/run/pool?isp=ct。</p>
 <div class="col-md-12"><div id="poolResult" class="alert hidden" role="alert"></div></div>
 <table class="table table-condensed table-hover table-striped">
 <thead>
-<tr><th>IP</th><th>延迟（ms）</th><th>丢包</th><th>来源</th><th>COLO</th><th>运营商</th></tr>
+<tr><th>IP</th><th>延迟（ms）</th><th>丢包</th><th>来源</th><th>预检 COLO</th><th>COLO</th><th>运营商</th></tr>
 </thead>
 <tbody id="poolBody"></tbody>
 </table>
