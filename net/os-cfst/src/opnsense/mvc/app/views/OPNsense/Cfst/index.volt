@@ -30,6 +30,15 @@ return $('<div>').text(s == null? '': String(s)).html();
 
 $(document).ready(function() {
 // ---- settings (one base_form per tab, each with its own save) ----
+function refreshLogKeepRounds() {
+ajaxCall(url="/api/cfst/settings/get", sendData={}, callback=function(data, status) {
+var v = data && data.cfst && data.cfst.general && data.cfst.general.log_keep_rounds;
+if (v !== undefined && v !== null && String(v) !== '') {
+$('#logKeepRounds').text(String(v));
+}
+});
+}
+refreshLogKeepRounds();
 mapDataToFormUI({'frm_GeneralSettings': "/api/cfst/settings/get"}).done(function() {
 $('.selectpicker').selectpicker('refresh');
 });
@@ -47,6 +56,7 @@ $(btnId).click(function() {
 saveFormToEndpoint(url="/api/cfst/settings/set", formid=formId,
 callback_ok=function() {
 showAlertMsg("#responseMsg", "alert-success", "设置已保存，点底部「应用」生效。", true);
+refreshLogKeepRounds();
 });
 });
 }
@@ -113,7 +123,13 @@ return row.mode === 'precheck'
 },
 entryGroupsFmt: function(column, row) {
 if (row.mode === 'precheck') {
-return '<span class="text-muted">—（预检忽略选组）</span>';
+var srcLabels = {cfpool: 'cfpool', domainlist: '域名列表', vps789: 'VPS789',
+thirdparty: '第三方', cname: '优选CNAME', seed: '种子IP'};
+var srcs = (row.sources || '').split(',').map(function(s) { return s.trim(); })
+.filter(function(s) { return s !== ''; });
+return srcs.length
+? escHtml('来源: ' + srcs.map(function(s) { return srcLabels[s] || s; }).join('、'))
+: '<span class="text-muted">来源: 全部启用</span>';
 }
 var names = (row.groups || '').split(',').map(function(s) { return s.trim(); })
 .filter(function(s) { return s !== ''; });
@@ -136,7 +152,63 @@ return $('#DialogScheduleEntry').find('input,select,textarea').filter(function()
 return this.id && (this.id === name || this.id.endsWith('.' + name));
 });
 }
+var ENTRY_SOURCES = [
+['cfpool', 'cfpool IP 池'], ['domainlist', '域名列表（本地解析）'],
+['vps789', 'VPS789 API'], ['thirdparty', '第三方列表'],
+['cname', '优选 CNAME'], ['seed', '手填种子 IP']];
+function buildEntrySources() {
+var $sources = entryField('sources');
+if (!$sources.length) { return; }
+var cur = ($sources.val() || '').split(',').map(function(s) { return s.trim(); })
+.filter(function(s) { return s !== ''; });
+var $list = $('#entrySourcesSelect');
+if (!$list.length) {
+$list = $('<div id="entrySourcesSelect" style="border:1px solid #ccc;border-radius:4px;padding:6px 10px;max-height:220px;overflow-y:auto;"></div>');
+$sources.hide().after($list);
+}
+$list.empty();
+var $count = $('<div class="text-muted" style="margin-bottom:4px;"></div>');
+$list.append($count);
+$.each(ENTRY_SOURCES, function(i, pair) {
+var $label = $('<label style="display:block;font-weight:normal;margin:2px 0;cursor:pointer;"></label>');
+var $cb = $('<input type="checkbox" class="entry-source-cb">').val(pair[0]);
+if ($.inArray(pair[0], cur) !== -1) { $cb.prop('checked', true); }
+$label.append($cb).append(document.createTextNode(' ' + pair[1]));
+$list.append($label);
+});
+function selectedSources() {
+return $list.find('.entry-source-cb:checked').map(function() {
+return $(this).val();
+}).get();
+}
+function refreshSrcCount() {
+var n = selectedSources().length;
+$count.text(n === 0? '一个都不勾 = 全部启用来源'
+: '只拉所选 ' + n + ' 个来源（未在 IP源配置启用的跳过）');
+}
+refreshSrcCount();
+$list.off('change.entrydlg').on('change.entrydlg', '.entry-source-cb', function() {
+$sources.val(selectedSources().join(','));
+refreshSrcCount();
+});
+$sources.val(cur.join(','));
+}
+// Precheck entries do not select groups (precheck is pool-wide);
+// they select sources instead. Formal entries keep group
+// selection. Toggle the two rows by the mode dropdown.
+function refreshEntryModeRows() {
+var $mode = entryField('mode');
+var isPrecheck = $mode.length && $mode.val() === 'precheck';
+var $groups = entryField('groups');
+var $sources = entryField('sources');
+if ($groups.length) { $groups.closest('tr').toggle(!isPrecheck); }
+if ($sources.length) { $sources.closest('tr').toggle(!!isPrecheck); }
+}
 function buildEntryDialog() {
+buildEntrySources();
+var $mode = entryField('mode');
+$mode.off('change.entrymode').on('change.entrymode', refreshEntryModeRows);
+refreshEntryModeRows();
 var $groups = entryField('groups');
 if (!$groups.length) { return; }
 var cur = ($groups.val() || '').split(',').map(function(s) { return s.trim(); })
@@ -637,7 +709,7 @@ showAlertMsg("#historyResult", "alert-danger",
 <th data-column-id="enabled" data-width="6em" data-type="string" data-formatter="rowtoggle">启用</th>
 <th data-column-id="run_time" data-width="12em" data-type="string">每天运行时间</th>
 <th data-column-id="mode" data-width="9em" data-type="string" data-formatter="entryModeFmt">类型</th>
-<th data-column-id="groups" data-type="string" data-formatter="entryGroupsFmt">运行分组</th>
+<th data-column-id="groups" data-type="string" data-formatter="entryGroupsFmt">运行分组/预检来源</th>
 <th data-column-id="commands" data-width="7em" data-formatter="commands" data-sortable="false">操作</th>
 </tr>
 </thead>
@@ -654,7 +726,7 @@ showAlertMsg("#historyResult", "alert-danger",
 </table>
 </div>
 <div class="tab-pane fade" id="tab-history">
-<p class="text-muted">每轮每组一行，存在 /var/db/cfst/history.jsonl；只保留最近 10 轮，每轮日志单独存 /var/db/cfst/logs/，点「日志」看当轮全文。</p>
+<p class="text-muted">每轮每组一行，存在 /var/db/cfst/history.jsonl；只保留最近 <span id="logKeepRounds">50</span> 轮（通用页「日志保留轮数」可改），每轮日志单独存 /var/db/cfst/logs/，点「日志」看当轮全文。</p>
 <div class="form-inline" style="margin-bottom: 10px;">
 <button class="btn btn-default" id="clearLogsAct" type="button" title="删 logs/ 全部轮次日志 + history.jsonl">清日志</button>
 <span class="text-muted" style="margin-left: 8px;">清掉全部轮次日志，历史记录一并清空；运行中拒绝清理。</span>

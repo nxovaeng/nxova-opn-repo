@@ -6,19 +6,20 @@ One round = one log file under /var/db/cfst/logs/, named
 (precheck = a COLO-precheck-only round, own log file); the filename
 prefix is the run_id stamped into every history row of that round,
 so the history tab can open the exact log. Only the newest
-KEEP_ROUNDS log files and history rounds are retained (pruned at
-the end of each round, under the run lock).
+The newest log_keep_rounds log files and history rounds are
+retained (configurable, default KEEP_ROUNDS=50, pruned at the
+end of each round, under the run lock).
 
 History rows written before run_ids existed have no run_id: they
 count as ONE "legacy" round for retention and are dropped as a
-whole once pushed out of the newest KEEP_ROUNDS rounds.
+whole once pushed out of the newest retained rounds.
 """
 import json
 import os
 import re
 import time
 
-KEEP_ROUNDS = 10
+KEEP_ROUNDS = 50
 RUN_ID_RE = re.compile(
     r"^\d{8}-\d{6}-(full|latency|precheck)-(manual|cron)(-\d+)?$")
 LOG_NAME_RE = re.compile(

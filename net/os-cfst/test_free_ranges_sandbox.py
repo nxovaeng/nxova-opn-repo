@@ -75,7 +75,7 @@ print("5 full ranges back + commercial still excluded OK")
 # 6. model XML: version, default, help carries full list for copy-paste
 xml = open(os.path.join(
     HERE, "src/opnsense/mvc/app/models/OPNsense/Cfst/Cfst.xml")).read()
-assert "<version>1.10.0</version>" in xml
+assert "<version>1.11.0</version>" in xml
 assert "<default>%s</default>" % ",".join(NEW) in xml
 assert ", ".join(OLD15) in xml, "help must carry the full 15 for copy-paste"
 pool = open(os.path.join(

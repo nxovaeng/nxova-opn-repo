@@ -52,6 +52,7 @@
   "test_url": {{ _g.test_url|default('')|tojson }},
   "record_name": {{ _g.record_name|default('')|tojson }},
   "isp": {{ _g.isp|default('all')|tojson }},
+  "log_keep_rounds": {{ (_g.get('log_keep_rounds', '50') or '50')|int }},
   "tcping_concurrency": {{ (_p.tcping_concurrency|default('6') or '6')|int }},
   "connect_timeout": {{ (_p.connect_timeout|default('3') or '3')|float }},
   "file_size_mb": {{ (_p.file_size_mb|default('50') or '50')|int }},
@@ -87,7 +88,7 @@
   "sched_enabled": {{ 'true' if _s.sched_enabled|default('0') == '1' else 'false' }},
   "schedule_times": [
 {% for _e in _ens.items %}
-    {"enabled": {{ 'true' if _e.enabled|default('1') == '1' else 'false' }}, "run_time": {{ _e.run_time|default('')|tojson }}, "groups": {{ _e.get('groups', '')|tojson }}, "mode": {{ _e.get('mode', 'round')|tojson }}}{{ "," if not loop.last }}
+    {"enabled": {{ 'true' if _e.enabled|default('1') == '1' else 'false' }}, "run_time": {{ _e.run_time|default('')|tojson }}, "groups": {{ _e.get('groups', '')|tojson }}, "mode": {{ _e.get('mode', 'round')|tojson }}, "sources": {{ _e.get('sources', '')|tojson }}}{{ "," if not loop.last }}
 {% endfor %}
   ],
   "groups": [

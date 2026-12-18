@@ -71,6 +71,17 @@ def load_config(path):
     return cfg
 
 
+def log_keep_rounds(cfg):
+    """Retention rounds from config, clamped to the model range
+    (10-500, default 50) so a hand-edited/old config.json can
+    never prune everything or keep unbounded logs."""
+    try:
+        keep = int(cfg.get("log_keep_rounds", 50))
+    except (TypeError, ValueError):
+        keep = 50
+    return max(10, min(500, keep))
+
+
 def cfg_float(cfg, key, default):
     try:
         return float(cfg.get(key, default))
@@ -694,8 +705,20 @@ def resolve_group_dirs(groups):
     return dirs
 
 
+# Precheck source keys (schedule entry sources selection).
+# Empty selection = all enabled sources; a selection is
+# intersected with the probe source toggles, so selecting a
+# source that is disabled in IP源配置 never enables it.
+PRECHECK_SOURCES = ("cfpool", "domainlist", "vps789",
+                    "thirdparty", "cname", "seed")
+SOURCE_LABELS = {"cfpool": "cfpool", "domainlist": "域名列表",
+                 "vps789": "VPS789", "thirdparty": "第三方",
+                 "cname": "优选CNAME", "seed": "种子IP"}
+
+
 def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
-              only_group="", only_groups=None, precheck_only=False):
+              only_group="", only_groups=None, precheck_only=False,
+              precheck_sources=None):
     """One round. Returns the summary dict (also appended to history).
 
     The candidate pool and the latency round are shared by all
@@ -733,8 +756,13 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
         # Precheck refreshes the colo cache for the whole pool;
         # group selection/enabled state do not apply, no speed
         # probe, no DNS write (returns after the COLO stage).
+        # Source selection (schedule entry) DOES apply: only the
+        # selected enabled sources build the pool.
         selection = []
         manual_single = False
+    src_selection = [str(s).strip() for s in (precheck_sources or [])
+                     if str(s).strip() in PRECHECK_SOURCES] \
+        if precheck_only else []
     all_groups = load_groups(cfg)
     all_dirs = resolve_group_dirs(all_groups)
     unknown_names = []
@@ -770,6 +798,7 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
         "trigger": trigger,
         "only_group": only_group,
         "only_groups": selection,
+        "sources": src_selection,
         "run_id": run_id,
         "ts": started,
         "isp": groups[0]["isp"] if len(groups) == 1 else "all",
@@ -794,6 +823,7 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
         "candidates_total": 0,
         "colo_filter": "",
         "zone": "",
+        "sources": src_selection,
         "colo_kept": None,
         "precheck_hit": None,
         "precheck_unknown": None,
@@ -965,6 +995,26 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
         fetch_proxy = ""
     use_domain_list = local_clean and cfg_bool(
         cfg, "use_domain_list", True)
+    if src_selection:
+        # Precheck entry source selection: intersect with the
+        # enabled toggles above; selected-but-disabled sources
+        # are skipped and logged, never silently enabled.
+        _enabled = {"cfpool": use_cfpool, "domainlist": use_domain_list,
+                    "vps789": use_vps789, "thirdparty": use_third_party,
+                    "cname": bool(cnames),
+                    "seed": bool(str(cfg.get("extra_ips", "")).strip())}
+        _skipped = [s for s in src_selection if not _enabled.get(s)]
+        use_cfpool = use_cfpool and "cfpool" in src_selection
+        use_domain_list = use_domain_list and "domainlist" in src_selection
+        use_vps789 = use_vps789 and "vps789" in src_selection
+        use_third_party = use_third_party and "thirdparty" in src_selection
+        if "cname" not in src_selection:
+            cnames = []
+        log("COLO 预检来源选择: 只拉 "
+            + "、".join(SOURCE_LABELS[s] for s in src_selection)
+            + (f"（所选未启用跳过: "
+               + "、".join(SOURCE_LABELS[s] for s in _skipped) + "）"
+               if _skipped else ""))
     if local_clean:
         log(f"本地清洗: 来源经代理拉取"
             f"{' (' + fetch_proxy + ')' if fetch_proxy else ' (无代理直连)'}"
@@ -973,7 +1023,9 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
     candidates, stats = resolve_candidates.build_candidates(
         cnames=cnames, isp="all",
         cf_ranges=cfg.get("official_ranges", ""),
-        extra_ips=cfg.get("extra_ips", ""),
+        extra_ips=(cfg.get("extra_ips", "")
+                   if not src_selection or "seed" in src_selection
+                   else ""),
         exclude_cidrs=cfg.get("exclude_cidrs", ""),
         use_vps789=use_vps789, skip_commercial=True,
         vps789_urls=split_list(cfg.get("vps789_api_url", "")),
@@ -1786,6 +1838,11 @@ def main():
     ap.add_argument("--groups", default="",
                     help="定时选组: 逗号分隔的分组名, 只跑所选启用组 "
                          "(cron 按条目生成); 留空跑全部启用组")
+    ap.add_argument("--sources", default="",
+                    help="预检选来源: 逗号分隔来源键 "
+                         "(cfpool/domainlist/vps789/thirdparty/cname/seed), "
+                         "只拉所选启用来源建池 (cron 按预检条目生成); "
+                         "留空全部启用来源, 正式轮忽略")
     ap.add_argument("--precheck", action="store_true",
                     help="只跑 COLO 预检: 建池+TCPing+官方 trace "
                          "强制刷新预检缓存, 不测速不写 DNS")
@@ -1844,14 +1901,17 @@ def main():
         log(f"本轮开始 run_id={run_id} trigger={trigger}"
             f"{' group=' + args.group if args.group else ''}"
             f"{' groups=' + args.groups if args.groups else ''}"
-            f"{' precheck' if args.precheck else ''}")
+            f"{' precheck' if args.precheck else ''}"
+            f"{' sources=' + args.sources if args.sources else ''}")
         try:
             with contextlib.redirect_stdout(sys.stderr):
                 summary = run_round(cfg, args.dry_run,
                                     run_id=run_id, trigger=trigger,
                                     only_group=args.group,
                                     only_groups=split_list(args.groups),
-                                    precheck_only=args.precheck)
+                                    precheck_only=args.precheck,
+                                    precheck_sources=split_list(
+                                        args.sources))
         except Exception as e:
             # Last-resort guard: never crash, never leave configd
             # hanging. Record the failure in history so the UI
@@ -1880,11 +1940,13 @@ def main():
                        "previous_ip": current_ip(STATE_DIR)}
         summary.setdefault("run_id", run_id)
         log("本轮汇总: " + json.dumps(summary, ensure_ascii=False))
-        # Retention, still under the run lock: newest 10 log files
-        # and newest 10 history rounds (legacy rows = one round).
+        # Retention, still under the run lock: newest
+        # log_keep_rounds log files and history rounds
+        # (legacy rows = one round).
         try:
-            runlog.prune_logs(LOGS_DIR)
-            runlog.prune_history(HISTORY_PATH)
+            keep = log_keep_rounds(cfg)
+            runlog.prune_logs(LOGS_DIR, keep=keep)
+            runlog.prune_history(HISTORY_PATH, keep=keep)
         except Exception as e:
             log(f"日志/历史清理失败 (忽略): {e}")
     finally:

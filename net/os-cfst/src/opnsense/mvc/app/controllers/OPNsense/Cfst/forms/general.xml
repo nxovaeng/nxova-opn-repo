@@ -42,6 +42,12 @@
         <help>未配置分组时要更新的灰云 A 记录名，如 best-jp.example.com。内容会被换成最优的 CF 边缘 IP，proxied=false。配置了分组后各组用自己的记录名。</help>
     </field>
     <field>
+        <id>cfst.general.log_keep_rounds</id>
+        <label>日志保留轮数</label>
+        <type>text</type>
+        <help>每轮结束自动清理，只保留最近这么多轮日志与历史（10–500，默认 50）。改动后点底部「应用」生效。</help>
+    </field>
+    <field>
         <id>cfst.general.isp</id>
         <label>默认运营商（无分组时用）</label>
         <type>dropdown</type>

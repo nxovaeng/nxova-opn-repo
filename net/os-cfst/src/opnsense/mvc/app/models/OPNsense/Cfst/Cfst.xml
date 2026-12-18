@@ -1,6 +1,6 @@
 <model>
     <mount>//OPNsense/cfst</mount>
-    <version>1.10.0</version>
+    <version>1.11.0</version>
     <description>Cloudflare preferred-IP prober (cron-driven, no daemon)</description>
     <items>
         <general>
@@ -29,6 +29,13 @@
             <record_name type="TextField">
                 <help>要更新的灰云 A 记录名，如 best-jp.example.com。内容会被换成最优的 CF 边缘 IP，proxied=false。</help>
             </record_name>
+            <log_keep_rounds type="IntegerField">
+                <default>50</default>
+                <Required>Y</Required>
+                <MinimumValue>10</MinimumValue>
+                <MaximumValue>500</MaximumValue>
+                <help>日志与历史保留轮数（10–500，默认 50）：每轮结束自动清理，只保留最近这么多轮的日志文件与历史记录。双组错开加预检后轮次变多，10 轮一天就滚没，默认提到 50。</help>
+            </log_keep_rounds>
             <isp type="OptionField">
                 <default>all</default>
                 <Required>Y</Required>
@@ -209,6 +216,10 @@ https://cdn.jsdelivr.net/gh/DustinWin/BestCF@bestcf/bestcf-ip.txt</default>
                     <groups type="TextField">
                         <help>这条定时跑哪些分组（逗号分隔的分组名，对话框里是复选框）。留空 = 所有启用组（存量条目默认留空，行为不变）；勾选后只跑所选的启用组，所选组已停用则跳过记历史。双组错开运行就建两条定时各选一组。改动后点底部「应用」再生 cron。</help>
                     </groups>
+                    <sources type="TextField">
+                        <Mask>/^((cfpool|domainlist|vps789|thirdparty|cname|seed)(,(cfpool|domainlist|vps789|thirdparty|cname|seed))*)?$/</Mask>
+                        <help>预检条目专用：这条预检只拉哪些来源建池（逗号分隔的来源键，对话框里是复选框）。留空 = 全部启用来源（存量条目默认留空，行为不变）；勾选后只拉所选且在 IP源配置里已启用的来源，未启用的所选来源跳过并记日志。正式轮条目忽略本项（正式轮按选组跑，来源用 IP源配置的开关）。</help>
+                    </sources>
                     <mode type="OptionField">
                         <default>round</default>
                         <Required>Y</Required>
@@ -216,7 +227,7 @@ https://cdn.jsdelivr.net/gh/DustinWin/BestCF@bestcf/bestcf-ip.txt</default>
                             <round>正式轮次（测速+更新 DNS）</round>
                             <precheck>COLO 预检（只刷新预检缓存）</precheck>
                         </OptionValues>
-                        <help>正式轮次按上面选组测速更新；COLO 预检只建池+TCPing+官方 trace 刷新预检缓存分组，不测速不写 DNS，适合闲时（如凌晨）跑一条，正式轮次直接用缓存分组。预检条目忽略选组。</help>
+                        <help>正式轮次按上面选组测速更新；COLO 预检不分組，只建池+TCPing+官方 trace 刷新预检缓存分组，不测速不写 DNS，适合闲时（如凌晨）跑一条，正式轮次直接用缓存分组。预检条目不显示选组，改选来源（只拉所选来源建池）。</help>
                     </mode>
                 </entry>
             </entries>

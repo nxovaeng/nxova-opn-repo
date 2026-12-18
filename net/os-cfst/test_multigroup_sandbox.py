@@ -1261,7 +1261,7 @@ def _read21(rel):
     with open(os.path.join(HERE, rel), encoding="utf-8") as f:
         return f.read()
 _model21 = _read21("src/opnsense/mvc/app/models/OPNsense/Cfst/Cfst.xml")
-assert "<version>1.10.0</version>" in _model21
+assert "<version>1.11.0</version>" in _model21
 assert "speed_streams" not in _model21 and "run_time_1" not in _model21
 assert '<entry type="ArrayField">' in _model21
 assert "probe_multi" not in _read21(

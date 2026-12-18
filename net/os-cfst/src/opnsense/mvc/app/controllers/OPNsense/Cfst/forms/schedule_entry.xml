@@ -15,12 +15,18 @@
         <id>entry.mode</id>
         <label>条目类型</label>
         <type>dropdown</type>
-        <help>正式轮次测速更新 DNS；COLO 预检只刷新预检缓存分组（不测速不写 DNS），适合闲时跑，忽略下面选组。</help>
+        <help>正式轮次测速更新 DNS，按下面选组跑；COLO 预检不分組，只刷新预检缓存分组（不测速不写 DNS），适合闲时跑，改选下面来源。</help>
     </field>
     <field>
         <id>entry.groups</id>
         <label>运行分组</label>
         <type>textbox</type>
         <help>勾选这条定时跑哪些组；一个都不勾 = 所有启用组。所选组已停用时该组跳过记历史。双组错开：建两条定时各勾一组。改动后点底部「应用」再生 cron。</help>
+    </field>
+    <field>
+        <id>entry.sources</id>
+        <label>预检来源</label>
+        <type>textbox</type>
+        <help>仅 COLO 预检条目显示：勾选这条预检只拉哪些来源建池；一个都不勾 = 全部启用来源。所选来源须在 IP源配置里已启用，未启用的跳过记日志。改动后点底部「应用」再生 cron。</help>
     </field>
 </form>

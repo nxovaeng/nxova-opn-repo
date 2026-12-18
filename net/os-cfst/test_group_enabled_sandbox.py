@@ -268,7 +268,7 @@ def read(rel):
 
 
 model = read("src/opnsense/mvc/app/models/OPNsense/Cfst/Cfst.xml")
-assert "<version>1.10.0</version>" in model
+assert "<version>1.11.0</version>" in model
 assert model.count("<enabled type=\"BooleanField\">") >= 3
 assert "<groups type=\"TextField\">" in model
 assert os.path.exists(os.path.join(

@@ -162,6 +162,23 @@ class SettingsController extends ApiMutableModelControllerBase
                     }
                 }
             }
+            if (isset($data['sources'])) {
+                // Precheck source selection: empty = all enabled
+                // sources; every key must be a known source.
+                $knownSources = ['cfpool', 'domainlist', 'vps789',
+                                 'thirdparty', 'cname', 'seed'];
+                foreach (explode(',', (string)$data['sources']) as $key) {
+                    $key = trim($key);
+                    if ($key === '') {
+                        continue;
+                    }
+                    if (!in_array($key, $knownSources, true)) {
+                        $validations['entry.sources'] =
+                            '未知来源 ' . $key . '（可选 cfpool/domainlist/vps789/thirdparty/cname/seed）';
+                        break;
+                    }
+                }
+            }
             if (!empty($validations)) {
                 return ['result' => 'failed', 'validations' => $validations];
             }

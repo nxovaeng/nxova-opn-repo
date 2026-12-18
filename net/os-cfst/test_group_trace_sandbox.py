@@ -179,7 +179,7 @@ def _read(rel):
 
 
 _model = _read("src/opnsense/mvc/app/models/OPNsense/Cfst/Cfst.xml")
-assert "<version>1.10.0</version>" in _model
+assert "<version>1.11.0</version>" in _model
 assert _model.count("<colo_trace_url type=") == 2, "global + group field"
 assert "group.colo_trace_url" in _read(
     "src/opnsense/mvc/app/controllers/OPNsense/Cfst/forms/groups.xml")

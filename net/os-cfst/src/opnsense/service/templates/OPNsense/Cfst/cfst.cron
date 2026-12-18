@@ -33,7 +33,8 @@ PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
 {% set _t = (_e.run_time|default('')|string).strip() %}
 {% set _eg = (_e.get('groups', '')|string).strip() %}
 {% set _em = (_e.get('mode', 'round')|string).strip() %}
-{% if _e.enabled|default('1') == '1' and ':' in _t %}{{ _t.split(':')[1].strip() }} {{ _t.split(':')[0].strip() }} * * * root /usr/local/bin/python3 /usr/local/opnsense/scripts/OPNsense/Cfst/run_cfst.py --scheduled --trigger cron{% if _em == 'precheck' %} --precheck{% elif _eg %} --groups '{{ _eg|replace("'", "'\"'\"'") }}'{% endif %}
+{% set _es = (_e.get('sources', '')|string).strip() %}
+{% if _e.enabled|default('1') == '1' and ':' in _t %}{{ _t.split(':')[1].strip() }} {{ _t.split(':')[0].strip() }} * * * root /usr/local/bin/python3 /usr/local/opnsense/scripts/OPNsense/Cfst/run_cfst.py --scheduled --trigger cron{% if _em == 'precheck' %} --precheck{% if _es %} --sources '{{ _es|replace("'", "'\"'\"'") }}'{% endif %}{% elif _eg %} --groups '{{ _eg|replace("'", "'\"'\"'") }}'{% endif %}
 {% endif %}
 {% endfor %}
 {% elif _s.run_time_1 is defined or _s.run_time_2 is defined %}
