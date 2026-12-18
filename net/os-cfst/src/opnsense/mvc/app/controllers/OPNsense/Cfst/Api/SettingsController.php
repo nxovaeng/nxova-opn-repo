@@ -326,6 +326,17 @@ class SettingsController extends ApiMutableModelControllerBase
     }
 
     /**
+     * Per-group enabled switch (grid rowtoggle, same pattern as
+     * schedule entries). Takes effect on the next Apply, which
+     * re-renders config.json; scheduled/global rounds then skip
+     * disabled groups, the per-group run button still runs one.
+     */
+    public function toggleGroupAction($uuid, $enabled = null)
+    {
+        return $this->toggleBase('groups.group', $uuid, $enabled);
+    }
+
+    /**
      * Schedule entry grid endpoints: search/get/add/set/del/toggle
      * on schedule.entries.entry (addable daily run times, each with
      * its own enabled switch; sched_enabled stays the master).
@@ -346,13 +357,42 @@ class SettingsController extends ApiMutableModelControllerBase
     {
         if ($this->request->isPost() && $this->request->hasPost('entry')) {
             $data = $this->request->getPost('entry');
-            if (is_array($data) && isset($data['run_time'])) {
+            if (!is_array($data)) {
+                return null;
+            }
+            $validations = [];
+            if (isset($data['run_time'])) {
                 $time = trim((string)$data['run_time']);
                 if (!preg_match('/^([01][0-9]|2[0-3]):[0-5][0-9]$/', $time)) {
-                    return ['result' => 'failed',
-                            'validations' => ['entry.run_time' =>
-                                '时间格式须为 HH:MM（00-23:00-59），如 04:00']];
+                    $validations['entry.run_time'] =
+                        '时间格式须为 HH:MM（00-23:00-59），如 04:00';
                 }
+            }
+            if (isset($data['groups'])) {
+                // Group selection: empty = all enabled groups.
+                // Every selected name must be an existing group --
+                // a stale name (renamed/deleted group) would make
+                // the cron round skip it silently, so reject here
+                // and let the dialog's stale checkbox be unchecked.
+                $known = [];
+                foreach ($this->getModel()->groups->group->iterateItems() as $group) {
+                    $known[] = trim((string)$group->name);
+                }
+                foreach (explode(',', (string)$data['groups']) as $name) {
+                    $name = trim($name);
+                    if ($name === '') {
+                        continue;
+                    }
+                    if (!in_array($name, $known, true)) {
+                        $validations['entry.groups'] =
+                            '分组 ' . $name . ' 不存在（已改名/删除？取消勾选或先建组）';
+                        break;
+                    }
+                }
+            }
+            if (!empty($validations)) {
+                return ['result' => 'failed',
+                        'validations' => $validations];
             }
         }
         return null;

@@ -62,7 +62,12 @@ def main():
     ap = argparse.ArgumentParser(description="os-cfst: start one round in background")
     ap.add_argument("--status", action="store_true",
                     help="只报本轮是否在跑 (探 run.lock), 不起新进程")
+    ap.add_argument("--precheck", action="store_true",
+                    help="只起 COLO 预检轮 (刷新预检缓存, 不测速不写 DNS)")
+    ap.add_argument("group", nargs="?", default="",
+                    help="只跑指定分组 (configd 参数透传, 空 = 全部启用组)")
     args = ap.parse_args()
+    only_group = (args.group or "").strip()
 
     if args.status:
         return out({"running": is_running()})
@@ -85,6 +90,21 @@ def main():
     if not _cfg.get("enabled"):
         return out({"result": "failed", "event": "disabled",
                     "error": "插件未启用: 先在通用页勾选启用并点应用"})
+    if only_group:
+        # Same pre-flight idea: a stale group name (renamed/deleted
+        # without Apply, so the rendered config still has the old
+        # set) must fail at click time, not after an 8-minute poll.
+        # The runner re-checks and records group_not_found itself
+        # for direct CLI runs.
+        _names = [str(g.get("name") or "").strip()
+                  for g in (_cfg.get("groups") or [])
+                  if isinstance(g, dict)]
+        _names = [n for n in _names if n] or ["default"]
+        if only_group not in _names:
+            return out({"result": "failed", "event": "group_not_found",
+                        "error": f"分组 {only_group} 不在已应用配置里"
+                                 f"（现有: {', '.join(_names)}）；"
+                                 f"改过分组先点「应用」"})
 
     os.makedirs(STATE_DIR, exist_ok=True)
     lock_fd = os.open(LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
@@ -104,15 +124,22 @@ def main():
         # The runner opens its own per-round log file; the starter
         # only passes the trigger. stdout/stderr go to DEVNULL so
         # nothing leaks back into configd.
+        _cmd = [sys.executable, os.path.join(BASE, "run_cfst.py"),
+                "--trigger", "manual"]
+        if args.precheck:
+            _cmd += ["--precheck"]
+        elif only_group:
+            _cmd += ["--group", only_group]
         subprocess.Popen(
-            [sys.executable, os.path.join(BASE, "run_cfst.py"),
-             "--trigger", "manual"],
+            _cmd,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True, close_fds=True)
     except Exception as e:
         return out({"result": "error", "event": "start_failed",
                     "error": f"启动本轮失败: {e}"})
-    return out({"result": "started", "event": "started"})
+    return out({"result": "started", "event": "started",
+                "group": only_group,
+                "precheck": bool(args.precheck)})
 
 
 if __name__ == "__main__":

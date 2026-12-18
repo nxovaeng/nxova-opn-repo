@@ -7,9 +7,11 @@ by the frontend (no path ever crosses the API):
   cleanup.py latency-cache
       Delete /var/db/cfst/latency_cache.json (per-IP latency
       results plus the dead-IP and speed-failure negative-cache
-      cooldown marks inside it), so the next round TCPings the
-      full candidate pool again, dead IPs included, and speed
-      sampling no longer skips negative-cached IPs.
+      cooldown marks inside it) and colo_precheck_cache.json
+      (long-lived official-trace colo grouping), so the next
+      round TCPings the full candidate pool again, dead IPs
+      included, speed sampling no longer skips negative-cached
+      IPs, and COLO grouping is re-probed from scratch.
   cleanup.py logs
       Delete every *.log file in /var/db/cfst/logs/ and
       /var/db/cfst/history.jsonl (the history tab rows go with
@@ -56,8 +58,14 @@ def _unlink(path):
 
 
 def clear_latency_cache(state_dir):
-    removed, err = _unlink(os.path.join(state_dir, "latency_cache.json"))
-    return removed, [err] if err else []
+    removed = 0
+    errors = []
+    for name in ("latency_cache.json", "colo_precheck_cache.json"):
+        n, err = _unlink(os.path.join(state_dir, name))
+        removed += n
+        if err:
+            errors.append(err)
+    return removed, errors
 
 
 def clear_logs(state_dir):

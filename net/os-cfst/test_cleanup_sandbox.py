@@ -24,7 +24,7 @@ KEEP = ["qualified_cache.json", "current.json", "previous.json",
 
 def seed(state):
     os.makedirs(os.path.join(state, "logs", "subdir"), exist_ok=True)
-    for name in KEEP + ["latency_cache.json", "history.jsonl"]:
+    for name in KEEP + ["latency_cache.json", "colo_precheck_cache.json", "history.jsonl"]:
         with open(os.path.join(state, name), "w") as f:
             f.write("{}")
     for name in ["20261216-120000-full-manual.log",
@@ -42,12 +42,13 @@ def exists(state, *parts):
     return os.path.lexists(os.path.join(state, *parts))
 
 
-# ---------- 1. clear latency cache: only that file goes ----------
+# ---------- 1. clear latency cache: latency + precheck cache go ----------
 s1 = os.path.join(TMP, "s1")
 seed(s1)
 r = cleanup.cleanup("latency-cache", s1)
-assert r == {"result": "ok", "event": "cleaned", "removed": 1}, r
+assert r == {"result": "ok", "event": "cleaned", "removed": 2}, r
 assert not exists(s1, "latency_cache.json")
+assert not exists(s1, "colo_precheck_cache.json")
 for name in KEEP + ["history.jsonl"]:
     assert exists(s1, name), name
 assert exists(s1, "logs", "20261216-120000-full-manual.log")
@@ -87,7 +88,7 @@ assert exists(s2, "logs", "20261216-120000-full-manual.log")
 fcntl.flock(lock_fd, fcntl.LOCK_UN)
 os.close(lock_fd)
 # lock released: cleanup works again
-assert cleanup.cleanup("latency-cache", s2)["removed"] == 1
+assert cleanup.cleanup("latency-cache", s2)["removed"] == 2
 print("3 already-running refusal OK")
 
 # ---------- 4. paths are hardcoded: no frontend path accepted ----
@@ -115,7 +116,7 @@ assert exists(s3, "latency_cache.json") and exists(s3, "history.jsonl")
 buf = io.StringIO()
 with redirect_stdout(buf):
     rc = cleanup.main(["cleanup.py", "latency-cache"])
-assert rc == 0 and json.loads(buf.getvalue())["removed"] == 1
+assert rc == 0 and json.loads(buf.getvalue())["removed"] == 2
 assert not exists(s3, "latency_cache.json")
 print("4 hardcoded paths / bad target OK")
 

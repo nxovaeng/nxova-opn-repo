@@ -1,5 +1,11 @@
 <form>
     <field>
+        <id>group.enabled</id>
+        <label>启用本组</label>
+        <type>checkbox</type>
+        <help>停用后定时与「顺手测一轮」跳过本组、不更新 DNS；手动点本组后面的「运行本组」仍可单独跑。改动后点底部「应用」生效。</help>
+    </field>
+    <field>
         <id>group.name</id>
         <label>分组名（地区）</label>
         <type>text</type>

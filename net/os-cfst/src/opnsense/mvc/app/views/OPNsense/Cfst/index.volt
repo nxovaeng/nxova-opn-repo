@@ -72,8 +72,14 @@ get: '/api/cfst/settings/getGroup/',
 set: '/api/cfst/settings/setGroup/',
 add: '/api/cfst/settings/addGroup/',
 del: '/api/cfst/settings/delGroup/',
+toggle: '/api/cfst/settings/toggleGroup/',
 options: {
 formatters: {
+runGroupFmt: function(column, row) {
+return '<button class="btn btn-default btn-xs cfst-run-group-btn" type="button"'
++ ' data-group="' + encodeURIComponent(row.name || '') + '"'
++ ' title="只跑本组（停用组也照常跑），按已应用配置">运行本组</button>';
+},
 ispFmt: function(column, row) {
 var m = {'all': '全部', 'ct': '电信', 'cu': '联通', 'cm': '移动'};
 return escHtml(m[row.isp] || row.isp || '');
@@ -97,7 +103,97 @@ get: '/api/cfst/settings/getScheduleEntry/',
 set: '/api/cfst/settings/setScheduleEntry/',
 add: '/api/cfst/settings/addScheduleEntry/',
 del: '/api/cfst/settings/delScheduleEntry/',
-toggle: '/api/cfst/settings/toggleScheduleEntry/'
+toggle: '/api/cfst/settings/toggleScheduleEntry/',
+options: {
+formatters: {
+entryModeFmt: function(column, row) {
+return row.mode === 'precheck'
+? '<span class="label label-info">COLO 预检</span>'
+: '<span class="text-muted">正式轮次</span>';
+},
+entryGroupsFmt: function(column, row) {
+if (row.mode === 'precheck') {
+return '<span class="text-muted">—（预检忽略选组）</span>';
+}
+var names = (row.groups || '').split(',').map(function(s) { return s.trim(); })
+.filter(function(s) { return s !== ''; });
+return names.length? escHtml(names.join('、')):
+'<span class="text-muted">所有启用组</span>';
+}
+}
+}
+});
+
+// ---- schedule entry dialog: group selection checkboxes ----
+// entry.groups stays a comma-separated TextField (empty = all
+// enabled groups); the original input stays hidden and is what
+// gets submitted, the checkbox list next to it is the editor
+// (same pattern as os-xray node-group members). Stale selected
+// names stay visible/checkable so editing never silently drops
+// them; backend validation rejects saving with one still checked.
+function entryField(name) {
+return $('#DialogScheduleEntry').find('input,select,textarea').filter(function() {
+return this.id && (this.id === name || this.id.endsWith('.' + name));
+});
+}
+function buildEntryDialog() {
+var $groups = entryField('groups');
+if (!$groups.length) { return; }
+var cur = ($groups.val() || '').split(',').map(function(s) { return s.trim(); })
+.filter(function(s) { return s !== ''; });
+ajaxCall(url="/api/cfst/settings/searchGroups?current=1&rowCount=-1", sendData={},
+callback=function(data, status) {
+var rows = (data && data.rows) || [];
+var known = {};
+$.each(rows, function(i, r) { known[r.name] = true; });
+var $list = $('#entryGroupsSelect');
+if (!$list.length) {
+$list = $('<div id="entryGroupsSelect" style="border:1px solid #ccc;border-radius:4px;padding:6px 10px;max-height:220px;overflow-y:auto;"></div>');
+$groups.hide().after($list);
+}
+$list.empty();
+var $count = $('<div class="text-muted" style="margin-bottom:4px;"></div>');
+$list.append($count);
+function groupCheckbox(name, text) {
+var $label = $('<label style="display:block;font-weight:normal;margin:2px 0;cursor:pointer;"></label>');
+var $cb = $('<input type="checkbox" class="entry-group-cb">').val(name);
+if ($.inArray(name, cur) !== -1) { $cb.prop('checked', true); }
+$label.append($cb).append(document.createTextNode(' ' + text));
+return $label;
+}
+$.each(rows, function(i, r) {
+$list.append(groupCheckbox(r.name,
+r.name + (r.enabled !== '1'? '（已停用，定时跳过）': '')));
+});
+$.each(cur, function(i, n) {
+if (!known[n]) { $list.append(groupCheckbox(n, n + '（分组已不存在，请取消勾选）')); }
+});
+if (rows.length === 0 && cur.length === 0) {
+$list.append($('<div class="text-muted"></div>').text('未配置分组：本条定时跑默认单组。'));
+}
+function selectedGroups() {
+return $list.find('.entry-group-cb:checked').map(function() {
+return $(this).val();
+}).get();
+}
+function refreshCount() {
+var n = selectedGroups().length;
+$count.text(n === 0? '一个都不勾 = 所有启用组'
+: '只跑所选 ' + n + ' 组（其中停用组跳过）');
+}
+refreshCount();
+$list.off('change.entrydlg').on('change.entrydlg', '.entry-group-cb', function() {
+$groups.val(selectedGroups().join(','));
+refreshCount();
+});
+$groups.val(cur.join(','));
+});
+}
+$(document).on('shown.bs.modal', '#DialogScheduleEntry', function() {
+setTimeout(buildEntryDialog, 60);
+});
+$(document).on('hidden.bs.modal', '#DialogScheduleEntry', function() {
+$("#grid-schedule").bootgrid("reload");
 });
 
 // ---- run now ("顺手测") ----
@@ -108,7 +204,19 @@ toggle: '/api/cfst/settings/toggleScheduleEntry/'
 // running, then show one line per group. If the user leaves the
 // page, the round still finishes on the box and lands in history.
 function showRunRow(row) {
-var txt = "本轮完成：最优 " + escHtml(row['best_ip'] || '—')
+var prefix = row['group']? "[" + escHtml(row['group']) + "] ": "";
+if (row['event'] === 'group_disabled') {
+return prefix + "分组已停用，整轮跳过未更新 DNS。";
+}
+if (row['event'] === 'colo_precheck') {
+var dist = row['colo_dist'] || {};
+var parts = Object.keys(dist).sort(function(a, b) { return dist[b] - dist[a]; })
+.map(function(c) { return c + ' ' + dist[c]; });
+return "COLO 预检完成：分布 " + escHtml(parts.join(' / ') || '无')
++ "，缓存已刷新（不测速、未更新 DNS）。"
++ (row['error']? " 备注：" + escHtml(row['error']): "");
+}
+var txt = prefix + "本轮完成：最优 " + escHtml(row['best_ip'] || '—')
 + "（速度 " + escHtml(String(row['speed_single'] == null? '—': row['speed_single'])) + " MB/s）"
 + "，DNS " + (row['changed']? "已更新": "未变") + "。";
 if (row['error']) {
@@ -125,7 +233,13 @@ lines.push(showRunRow(sorted[i]));
 }
 return lines.join("<br>");
 }
-function pollRunResult(startTs, $btn, $prog) {
+var runInFlight = false;
+function setRunButtonsDisabled(dis) {
+$("#runNowAct").prop('disabled', dis);
+$("#precheckAct").prop('disabled', dis);
+$(".cfst-run-group-btn").prop('disabled', dis);
+}
+function pollRunResult(startTs) {
 var tries = 0, maxTries = 32; // 32 x 15s = 8 min
 // Live log: same 15s tick, last 80 lines of the newest per-round
 // log (/var/db/cfst/logs/<run_id>.log).
@@ -140,8 +254,9 @@ $log.scrollTop($log[0].scrollHeight);
 }
 function finishPoll(html, ok) {
 showAlertMsg("#runResult", ok? "alert-success": "alert-danger", html, true, ok? 10000: 0);
-$btn.prop('disabled', false);
-$prog.removeClass("fa fa-spinner fa-pulse");
+runInFlight = false;
+setRunButtonsDisabled(false);
+$("#runNowAct_progress").removeClass("fa fa-spinner fa-pulse");
 $("#grid-history").bootgrid("reload");
 }
 function tick() {
@@ -180,23 +295,34 @@ finishPoll(showRunRows(newRows), ok);
 }
 tick();
 }
-$("#runNowAct").click(function() {
-var $btn = $(this);
+function startRun(groupName, mode) {
+if (runInFlight) { return; }
+runInFlight = true;
 var startTs = Math.floor(Date.now() / 1000);
-$btn.prop('disabled', true);
+setRunButtonsDisabled(true);
 $("#runNowAct_progress").addClass("fa fa-spinner fa-pulse");
-showAlertMsg("#runResult", "alert-info", "本轮已启动，后台运行中（分组越多越久），页面正在等结果……", true, 0);
+showAlertMsg("#runResult", "alert-info",
+(mode === 'precheck'? "COLO 预检已启动：官方 trace 刷新预检缓存分组，后台运行中……"
+: groupName? "单组运行已启动：[" + escHtml(groupName) + "] 后台运行中，页面正在等结果……"
+: "本轮已启动（全部启用组），后台运行中，页面正在等结果……"), true, 0);
 $("#runLog").removeClass("hidden").text("等日志……");
-ajaxCall(url="/api/cfst/run/run", sendData={}, callback=function(data, status) {
+ajaxCall(url=(mode === 'precheck'? "/api/cfst/run/precheck": "/api/cfst/run/run"),
+sendData={group: groupName || ''}, callback=function(data, status) {
 if (data['result'] === 'started') {
-pollRunResult(startTs, $btn, $("#runNowAct_progress"));
+pollRunResult(startTs);
 } else {
-$btn.prop('disabled', false);
+runInFlight = false;
+setRunButtonsDisabled(false);
 $("#runNowAct_progress").removeClass("fa fa-spinner fa-pulse");
 showAlertMsg("#runResult", "alert-danger", "启动失败：" + escHtml(data['error'] || '无输出'), true);
 $("#grid-history").bootgrid("reload");
 }
 });
+}
+$("#runNowAct").click(function() { startRun(''); });
+$("#precheckAct").click(function() { startRun('', 'precheck'); });
+$(document).on('click', '.cfst-run-group-btn', function() {
+startRun(decodeURIComponent($(this).attr('data-group') || ''));
 });
 // ---- history grid ----
 // The grid is built while its tab is hidden; reload it when the
@@ -324,7 +450,7 @@ $('a[href="#tab-pool"]').on('shown.bs.tab', loadPool);
 // ---- manual cleanup (paths fixed server-side; refused mid-round) ----
 $("#clearCacheAct").click(function() {
 stdDialogConfirm('清延迟缓存',
-'删除延迟缓存（latency_cache.json，含死 IP 冷却标记）？下轮将全量 TCPing 重新探测，之前判死的 IP 也会重测，耗时更长。',
+'删除延迟缓存（latency_cache.json，含死 IP 冷却标记）与 COLO 预检缓存？下轮将全量 TCPing 重新探测、COLO 重新预检，之前判死的 IP 也会重测，耗时更长。',
 '清理', '取消', function() {
 ajaxCall(url="/api/cfst/run/clearCache", sendData={}, callback=function(data, status) {
 if (data && data['result'] === 'ok') {
@@ -399,17 +525,19 @@ showAlertMsg("#historyResult", "alert-danger",
 </table>
 </div>
 <div class="tab-pane fade" id="tab-groups">
-<p class="text-muted">每行一个分组（地区）：各组共享前期扫出来的候选 IP 池，分别测速、分别更新自己的灰云 A 记录。未配置任何分组时，本轮用「通用」页里的默认测速 URL / 记录名 / 运营商跑单组（老行为）。分组改动后点底部「应用」再生配置。</p>
+<p class="text-muted">每行一个分组（地区）：各组共享前期扫出来的候选 IP 池，分别测速、分别更新自己的灰云 A 记录。停用的组定时与整轮运行跳过（不更新 DNS），点行尾「运行本组」可单独跑它（停用也照常跑）。未配置任何分组时，本轮用「通用」页里的默认测速 URL / 记录名 / 运营商跑单组（老行为）。分组与启停改动后点底部「应用」再生配置，运行按已应用配置跑。</p>
 <table id="grid-groups" class="table table-condensed table-hover table-striped" data-editDialog="DialogGroup">
 <thead>
 <tr>
 <th data-column-id="uuid" data-type="string" data-identifier="true" data-visible="false">ID</th>
 <th data-column-id="name" data-width="10em" data-type="string">分组名</th>
+<th data-column-id="enabled" data-width="6em" data-type="string" data-formatter="rowtoggle">启用</th>
 <th data-column-id="test_url" data-type="string" data-formatter="testUrlFmt">测速文件 URL</th>
 <th data-column-id="record_names" data-type="string">记录名</th>
 <th data-column-id="zone_name" data-width="10em" data-type="string" data-formatter="zoneFmt">Zone</th>
 <th data-column-id="isp" data-width="7em" data-type="string" data-formatter="ispFmt">运营商</th>
 <th data-column-id="colo_filter" data-width="10em" data-type="string">COLO 白名单</th>
+<th data-column-id="run_group" data-width="8em" data-type="string" data-formatter="runGroupFmt" data-sortable="false">单组运行</th>
 <th data-column-id="commands" data-width="7em" data-formatter="commands" data-sortable="false">操作</th>
 </tr>
 </thead>
@@ -428,7 +556,8 @@ showAlertMsg("#historyResult", "alert-danger",
 <tr>
 <td>
 <button class="btn btn-default" id="runNowAct" type="button"><b>顺手测一轮</b> <i id="runNowAct_progress"></i></button>
-<span class="text-muted" style="margin-left: 8px;">点完在后台跑几分钟（分组越多越久），页面会等结果出来；不等也没关系，结果会写进「历史记录」页。</span>
+<button class="btn btn-default" id="precheckAct" type="button" title="官方 trace 只读 colo 刷新预检缓存分组，不测速不写 DNS">COLO 预检</button>
+<span class="text-muted" style="margin-left: 8px;">跑全部启用组，点完在后台跑几分钟，页面会等结果出来；不等也没关系，结果会写进「历史记录」页。只跑一组点该行「运行本组」。</span>
 </td>
 </tr>
 <tr><td><div id="runResult" class="alert hidden" role="alert"></div></td></tr>
@@ -463,7 +592,7 @@ showAlertMsg("#historyResult", "alert-danger",
 <option value="cm">移动</option>
 </select>
 <button class="btn btn-default" id="poolRefreshAct" type="button">刷新</button>
-<button class="btn btn-default" id="clearCacheAct" type="button" title="删 latency_cache.json（含死 IP 冷却标记），下轮全量 TCPing">清延迟缓存</button>
+<button class="btn btn-default" id="clearCacheAct" type="button" title="删 latency_cache.json（含死 IP 冷却标记）+ COLO 预检缓存，下轮全量 TCPing">清延迟缓存</button>
 <span class="text-muted" id="poolCount" style="margin-left: 8px;"></span>
 <span style="margin-left: 16px;">
 <button class="btn btn-default btn-xs" id="poolPrevAct" type="button">上一页</button>
@@ -488,13 +617,15 @@ showAlertMsg("#historyResult", "alert-danger",
 <td style="padding-top: 10px;"><button class="btn btn-primary" id="saveScheduleAct" type="button"><b>保存</b></button></td>
 <td></td></tr></tbody>
 </table>
-<p class="text-muted" style="margin-top: 15px;">每天运行时间列表，可添加多条、逐条启停；总开关关闭时全部不生效。增删后点底部「应用」再生 cron。</p>
+<p class="text-muted" style="margin-top: 15px;">每天运行时间列表，可添加多条、逐条启停；总开关关闭时全部不生效。每条可选跑哪些组（空 = 所有启用组），双组错开就建两条各选一组；COLO 预检建议每天闲时一条（类型选预检），改来源后手动点分组页「COLO 预检」。增删改后点底部「应用」再生 cron。</p>
 <table id="grid-schedule" class="table table-condensed table-hover table-striped" data-editDialog="DialogScheduleEntry">
 <thead>
 <tr>
 <th data-column-id="uuid" data-type="string" data-identifier="true" data-visible="false">ID</th>
 <th data-column-id="enabled" data-width="6em" data-type="string" data-formatter="rowtoggle">启用</th>
 <th data-column-id="run_time" data-width="12em" data-type="string">每天运行时间</th>
+<th data-column-id="mode" data-width="9em" data-type="string" data-formatter="entryModeFmt">类型</th>
+<th data-column-id="groups" data-type="string" data-formatter="entryGroupsFmt">运行分组</th>
 <th data-column-id="commands" data-width="7em" data-formatter="commands" data-sortable="false">操作</th>
 </tr>
 </thead>

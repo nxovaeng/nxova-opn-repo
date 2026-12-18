@@ -203,7 +203,7 @@ print("6 tcping params + 1034 prescreen OK")
 # ---------- 7. model/template/form wiring ----------
 model = open(os.path.join(
     HERE, "src/opnsense/mvc/app/models/OPNsense/Cfst/Cfst.xml")).read()
-assert "<version>1.9.0</version>" in model
+assert "<version>1.10.0</version>" in model
 for field in ("local_clean_enabled", "fetch_proxy_url",
               "use_domain_list", "domain_list_url"):
     assert f"<{field} " in model or f"<{field}>" in model, field

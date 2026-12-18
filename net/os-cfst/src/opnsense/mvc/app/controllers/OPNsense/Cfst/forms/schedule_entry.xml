@@ -11,4 +11,16 @@
         <type>text</type>
         <help>24 小时制 HH:MM，如 04:00、20:15。可添加多条。</help>
     </field>
+    <field>
+        <id>entry.mode</id>
+        <label>条目类型</label>
+        <type>dropdown</type>
+        <help>正式轮次测速更新 DNS；COLO 预检只刷新预检缓存分组（不测速不写 DNS），适合闲时跑，忽略下面选组。</help>
+    </field>
+    <field>
+        <id>entry.groups</id>
+        <label>运行分组</label>
+        <type>textbox</type>
+        <help>勾选这条定时跑哪些组；一个都不勾 = 所有启用组。所选组已停用时该组跳过记历史。双组错开：建两条定时各勾一组。改动后点底部「应用」再生 cron。</help>
+    </field>
 </form>

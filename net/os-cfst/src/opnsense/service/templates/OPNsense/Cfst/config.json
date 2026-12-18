@@ -77,6 +77,9 @@
   "cfpool_url_fallback": {{ _p.get('cfpool_url_fallback', 'https://cfst-ip-pool.vercel.app/pool/ipv4.txt')|tojson }},
   "colo_filter": {{ _p.colo_filter|default('')|tojson }},
   "colo_trace_url": {{ _p.colo_trace_url|default('')|tojson }},
+  "colo_precheck_enabled": {{ 'true' if _p.get('colo_precheck_enabled', '1')|string in ['1', 'true', 'True'] else 'false' }},
+  "colo_precheck_hours": {{ (_p.get('colo_precheck_hours', '24') or '24')|int }},
+  "colo_precheck_latency_max": {{ (_p.get('colo_precheck_latency_max', '600') or '600')|int }},
   "use_vps789": {{ 'true' if _p.use_vps789|default('1') == '1' else 'false' }},
   "vps789_api_url": {{ _p.vps789_api_url|default('')|tojson }},
   "use_third_party": {{ 'true' if _p.use_third_party|default('0') == '1' else 'false' }},
@@ -84,12 +87,13 @@
   "sched_enabled": {{ 'true' if _s.sched_enabled|default('0') == '1' else 'false' }},
   "schedule_times": [
 {% for _e in _ens.items %}
-    {"enabled": {{ 'true' if _e.enabled|default('1') == '1' else 'false' }}, "run_time": {{ _e.run_time|default('')|tojson }}}{{ "," if not loop.last }}
+    {"enabled": {{ 'true' if _e.enabled|default('1') == '1' else 'false' }}, "run_time": {{ _e.run_time|default('')|tojson }}, "groups": {{ _e.get('groups', '')|tojson }}, "mode": {{ _e.get('mode', 'round')|tojson }}}{{ "," if not loop.last }}
 {% endfor %}
   ],
   "groups": [
 {% for _g in _ns.items %}
     {
+      "enabled": {{ 'true' if (_g.get('enabled', '1')|string or '1') in ['1', 'true', 'True'] else 'false' }},
       "name": {{ _g.name|default('')|tojson }},
       "test_url": {{ _g.test_url|default('')|tojson }},
       "record_names": {{ _g.record_names|default('')|tojson }},

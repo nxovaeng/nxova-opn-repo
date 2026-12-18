@@ -48,6 +48,15 @@ HISTORY_PATH = os.path.join(STATE_DIR, "history.jsonl")
 POOL_PATH = os.path.join(STATE_DIR, "pool.json")
 LOGS_DIR = os.path.join(STATE_DIR, "logs")
 COLO_CACHE_PATH = os.path.join(STATE_DIR, "colo_cache.json")
+# COLO precheck (model 1.10.0): official-domain trace reads colo
+# only (never judges 1034 -- the official zone refuses nobody),
+# cached per IP long-lived in its OWN file, keyed by source trace
+# host, never mixed with the own-zone colo_cache judgement above.
+# Colo is a path property: the cache is only valid from this
+# gateway's vantage, which is exactly where it is probed.
+OFFICIAL_TRACE_URL = "https://speed.cloudflare.com/cdn-cgi/trace"
+OFFICIAL_TRACE_HOST = "speed.cloudflare.com"
+PRECHECK_CACHE_PATH = os.path.join(STATE_DIR, "colo_precheck_cache.json")
 
 
 def log(msg):
@@ -541,10 +550,22 @@ def normalize_isp(isp):
     return isp if isp in ("all", "ct", "cu", "cm") else "all"
 
 
+def group_enabled(value):
+    """Group enabled switch (model 1.10.0): missing/empty = enabled
+    (pre-1.10.0 configs and unmigrated items stay on), only an
+    explicit false/0/'0'/'false' disables."""
+    if value is None or value == "":
+        return True
+    return value not in (False, 0, "0", "false", "False")
+
+
 def load_groups(cfg):
     """Normalize cfg['groups'] (Jinja-rendered array) to a list of
-    group dicts {name, test_url, record_names[list], isp,
-    colo_filter, zone_name, colo_trace_url}. colo_filter
+    group dicts {enabled, name, test_url, record_names[list], isp,
+    colo_filter, zone_name, colo_trace_url}. enabled missing =
+    True (old configs); a disabled group is skipped by scheduled
+    and global manual rounds but still runs on an explicit
+    per-group manual run. colo_filter
     missing/empty = inherit
     the global probe.colo_filter default; test_url empty = inherit
     the general default test_url (both empty -> the group is
@@ -584,14 +605,15 @@ def load_groups(cfg):
             colo_trace_url = (item.get("colo_trace_url") or "").strip()
             if not name and not records:
                 continue
-            groups.append({"name": name, "test_url": test_url,
+            groups.append({"enabled": group_enabled(item.get("enabled")),
+                           "name": name, "test_url": test_url,
                            "record_names": records, "isp": isp,
                            "colo_filter": colo_filter,
                            "zone_name": zone_name,
                            "colo_trace_url": colo_trace_url})
     if groups:
         return groups
-    return [{"name": "default",
+    return [{"enabled": True, "name": "default",
              "test_url": (cfg.get("test_url") or "").strip(),
              "record_names": split_list(cfg.get("record_name", "")),
              "isp": normalize_isp(cfg.get("isp", "all")),
@@ -662,7 +684,8 @@ def resolve_group_dirs(groups):
     return dirs
 
 
-def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
+def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
+              only_group="", only_groups=None, precheck_only=False):
     """One round. Returns the summary dict (also appended to history).
 
     The candidate pool and the latency round are shared by all
@@ -672,15 +695,71 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
     dir and its own history row (field "group"). A group that
     fails (no candidates, URL down, no speed) writes its own row
     and the round continues with the next group.
+
+    Group selection (model 1.10.0): a global round runs only
+    enabled groups -- disabled ones get a log line and a history
+    row (event group_disabled), no probing, no DNS write, and
+    their trace URL is not probed either. only_group (the
+    per-group manual button) runs just the named group, pool /
+    TCPing / COLO trace included, even when that group is
+    disabled: the explicit click wins over the switch; an unknown
+    name fails the round before any probing. only_groups (a
+    schedule entry's group selection) runs the named groups that
+    are enabled -- selected-but-disabled groups get the
+    group_disabled row, unknown names a group_not_found row, the
+    rest still run; unselected groups are only logged. Empty
+    selection = all enabled groups, exactly as before.
     """
     started = int(time.time())
-    groups = load_groups(cfg)
-    group_dirs = resolve_group_dirs(groups)
+    only_group = (only_group or "").strip()
+    # only_groups: None/empty = no selection (all enabled);
+    # a list = schedule-entry selection. only_group wins if both.
+    selection = [str(n).strip() for n in (only_groups or [])
+                 if str(n).strip()]
+    if only_group:
+        selection = [only_group]
+    manual_single = bool(only_group)
+    if precheck_only:
+        # Precheck refreshes the colo cache for the whole pool;
+        # group selection/enabled state do not apply, no speed
+        # probe, no DNS write (returns after the COLO stage).
+        selection = []
+        manual_single = False
+    all_groups = load_groups(cfg)
+    all_dirs = resolve_group_dirs(all_groups)
+    unknown_names = []
+    if precheck_only:
+        selected_idx = list(range(len(all_groups)))
+        disabled_idx = []
+    elif selection:
+        known = {g["name"] for g in all_groups}
+        unknown_names = [n for n in dict.fromkeys(selection)
+                         if n not in known]
+        if manual_single:
+            selected_idx = [i for i, g in enumerate(all_groups)
+                            if g["name"] in selection]
+            disabled_idx = []
+        else:
+            selected_idx = [i for i, g in enumerate(all_groups)
+                            if g["name"] in selection
+                            and g.get("enabled", True)]
+            disabled_idx = [i for i, g in enumerate(all_groups)
+                            if g["name"] in selection
+                            and not g.get("enabled", True)]
+    else:
+        selected_idx = [i for i, g in enumerate(all_groups)
+                        if g.get("enabled", True)]
+        disabled_idx = [i for i, g in enumerate(all_groups)
+                        if not g.get("enabled", True)]
+    groups = [all_groups[i] for i in selected_idx]
+    group_dirs = [all_dirs[i] for i in selected_idx]
     isp_tags = {}
     summary = {
         "result": "ok",
         "event": "",
         "trigger": trigger,
+        "only_group": only_group,
+        "only_groups": selection,
         "run_id": run_id,
         "ts": started,
         "isp": groups[0]["isp"] if len(groups) == 1 else "all",
@@ -729,6 +808,7 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
         hist["error"] = error
         summary["event"] = event
         summary["error"] = error
+        summary["groups"].sort(key=lambda g: g.pop("_order", 0))
         write_hist(hist)
         return summary
 
@@ -763,6 +843,83 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
             "candidates_tested": 0,
             "error": "",
         }
+
+    # --- group selection outcomes that need no probing ---
+    if manual_single and not groups:
+        names = ", ".join(g["name"] for g in all_groups) or "(无分组)"
+        error = (f"分组 {only_group} 不存在（现有分组: {names}），"
+                 f"本轮未运行；改过分组后先点「应用」再生配置")
+        log(error)
+        hist = dict(hist_base)
+        hist["group"] = only_group
+        hist["event"] = "group_not_found"
+        hist["error"] = error
+        write_hist(hist)
+        summary["result"] = "error"
+        summary["event"] = "group_not_found"
+        summary["error"] = error
+        return summary
+    if manual_single:
+        for group in groups:
+            log(f"单组运行: 只跑分组 {group['name']}"
+                f"{'（该组已停用，手动单组运行照常执行）' if not group.get('enabled', True) else ''}"
+                f"，其余分组本轮不跑")
+    elif selection:
+        log(f"本条定时选组运行: {', '.join(selection)}"
+            f"（只跑所选启用组）")
+        for name in unknown_names:
+            error = (f"定时所选分组 {name} 不存在（分组已改名/删除"
+                     f"或未点「应用」），跳过该组")
+            log(error)
+            hist = dict(hist_base)
+            hist["group"] = name
+            hist["event"] = "group_not_found"
+            hist["error"] = error
+            write_hist(hist)
+            summary["groups"].append({
+                "name": name, "isp": "all", "zone": "",
+                "result": "error", "event": "group_not_found",
+                "best_ip": "", "best_latency": None,
+                "best_score": None, "speed_single": None,
+                "changed": False, "previous_ip": "",
+                "candidates_tested": 0, "error": error,
+                "_order": len(all_groups) + len(summary["groups"])})
+        unselected = [g["name"] for g in all_groups
+                      if g["name"] not in selection]
+        if unselected:
+            log(f"未被本条定时选中的分组本轮不跑: "
+                f"{', '.join(unselected)}")
+    for i in disabled_idx:
+        group, gdir = all_groups[i], all_dirs[i]
+        gsum = group_summary(group, gdir)
+        gsum["result"] = "skipped"
+        gsum["event"] = "group_disabled"
+        gsum["_order"] = i
+        summary["groups"].append(gsum)
+        hist = group_hist(group, gdir)
+        hist["event"] = "group_disabled"
+        write_hist(hist)
+        log(f"  [{group['name']}] 分组已停用，整轮跳过不更新 DNS"
+            f"（手动点「运行本组」可单独跑）")
+    if not groups:
+        # Nothing runnable (all disabled, or the schedule
+        # selection is all disabled/unknown): no pool, no probing,
+        # no DNS. Unknown selection names fail the round; plain
+        # disabled skips do not.
+        if unknown_names and not disabled_idx:
+            log("定时所选分组均不存在，本轮不探测、不更新 DNS")
+            summary["result"] = "error"
+            summary["event"] = "group_not_found"
+            summary["error"] = summary["groups"][0]["error"] \
+                if summary["groups"] else ""
+        elif selection:
+            log("定时所选分组均已停用，本轮不探测、不更新 DNS")
+            summary["event"] = "group_disabled"
+        else:
+            log("全部分组已停用，本轮不探测、不更新 DNS")
+            summary["event"] = "group_disabled"
+        summary["groups"].sort(key=lambda g: g.pop("_order", 0))
+        return summary
 
     # --- 1. candidate pool (allowlist + commercial exclusion) ---
     # Always the full union (isp='all'); each group filters it by
@@ -833,12 +990,29 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
     concurrency, tcping_count = effective_tcping_params(cfg, local_clean)
     connect_timeout = cfg_float(cfg, "connect_timeout", 3)
     latency_max = cfg_int(cfg, "latency_max", 300)
+    if precheck_only:
+        # Precheck is a coarse first screen: wider latency gate
+        # (preset 600ms = 2x the formal 300) so borderline IPs
+        # still get grouped; each group's formal round re-verifies
+        # with the formal gate (TCP + own-zone trace + speed).
+        # Never narrower than the formal gate.
+        latency_max = max(latency_max, cfg_int(
+            cfg, "colo_precheck_latency_max", 600))
+        log(f"COLO 预检轮: 延迟门限放宽到 {latency_max}ms 初筛分组"
+            f"（正式轮按正式门限二验）")
     loss_max = cfg_float(cfg, "loss_max", 0.2)
     cache_min = cfg_int(cfg, "latency_cache_minutes", 60)
     dead_cooldown_s = cfg_int(cfg, "dead_cooldown_hours", 24) * 3600
     cached, to_probe, dead = load_latency_cache(
         candidates, cache_min * 60, latency_max, loss_max, dead_cooldown_s)
-    if dead:
+    if precheck_only and dead:
+        # Daily precheck is the dead-IP recheck opportunity: probe
+        # cooldown IPs too under the wider gate; failures get a
+        # fresh dead mark below, successes clear it.
+        log(f"COLO 预检绕过死 IP 冷却复测 {len(dead)} 个")
+        to_probe = to_probe + [ip for ip in candidates if ip in dead]
+        dead = {}
+    elif dead:
         log(f"跳过冷却期内死 IP {len(dead)} 个")
     # 测速负缓存 (全站失败冷却): 抽样时跳过, 不占测速名额;
     # 当前在用 IP 不跳过 (须实测判劣化逃生)。
@@ -923,6 +1097,60 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
     colo_by_url = {}
     colo_dist_by_url = {}
     colo_fail_by_url = {}
+    # --- COLO precheck (official trace, colo only, long cache) ---
+    # Formal rounds with any whitelist screen by cached precheck
+    # colo first; the own-zone trace below then probes only the
+    # surviving subset (plus precheck-unknown IPs, fail-open) for
+    # the 1034 judgement. A precheck-only round force-refreshes
+    # the whole latency-qualified pool and returns here.
+    precheck_enabled = cfg_bool(cfg, "colo_precheck_enabled", True)
+    precheck_hours = min(168, max(1, cfg_int(
+        cfg, "colo_precheck_hours", 24)))
+    precheck_results = {}
+    if latency_results and (precheck_only or (
+            precheck_enabled and any(group_codes))):
+        _ttl = 0 if precheck_only else precheck_hours * 3600
+        precheck_results = colo_probe.probe_colos(
+            [r["ip"] for r in latency_results], OFFICIAL_TRACE_URL,
+            concurrency=20, timeout=5.0,
+            cache_path=PRECHECK_CACHE_PATH, cache_ttl_s=_ttl)
+        _all, _dist, _reasons = colo_probe.apply_colo_filter(
+            [dict(r) for r in latency_results], precheck_results, [])
+        _cached = sum(1 for r in precheck_results.values()
+                      if r.get("cached"))
+        _dist_txt = " / ".join(
+            f"{c} {n}" for c, n in sorted(
+                _dist.items(), key=lambda kv: -kv[1])) or "无"
+        _reason_txt = " / ".join(
+            f"{r} {n}" for r, n in sorted(
+                _reasons.items(), key=lambda kv: -kv[1]))
+        log(f"COLO 预检[官方 {OFFICIAL_TRACE_HOST}]: 延时合格 "
+            f"{len(latency_results)} 个, 缓存命中 {_cached}, "
+            f"实测 {len(latency_results) - _cached}, "
+            f"分布 {_dist_txt}"
+            f"{'; 探测失败 ' + _reason_txt if _reason_txt else ''}"
+            f"（只读 colo 不判 1034, 缓存 {precheck_hours}h）")
+        if not _dist:
+            log("COLO 预检全失败，回落全量自有 trace 探测")
+            precheck_results = {}
+        if precheck_only:
+            colo_probe.apply_colo_filter(
+                latency_results, precheck_results, [])
+            write_pool(candidates, latency_results, isp_tags,
+                       stats.get("sources", {}) or {})
+            hist = dict(hist_base)
+            hist["event"] = "colo_precheck"
+            hist["colo_dist"] = _dist
+            hist["candidates_tested"] = len(latency_results)
+            if not _dist:
+                hist["error"] = "COLO 预检全失败（官方 trace 无结果）"
+                summary["result"] = "error"
+                summary["error"] = hist["error"]
+            write_hist(hist)
+            summary["event"] = "colo_precheck"
+            summary["groups"] = []
+            log("COLO 预检完成: 缓存已刷新，不测速、不更新 DNS")
+            return summary
     # Local-clean colo annotation + 1034 prescreen runs even when
     # no group set a COLO whitelist: derive the global trace and
     # probe once. Groups with whitelists already probe their own
@@ -942,17 +1170,87 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
             [t["url"] for t in group_traces if t["url"]]
             + ([prescreen_url] if prescreen_url else [])))
         for url in _probe_urls:
-            results = colo_probe.probe_colos(
-                [r["ip"] for r in latency_results], url,
-                concurrency=10, timeout=5.0,
-                cache_path=COLO_CACHE_PATH,
-                cache_ttl_s=cache_min * 60)
-            colo_by_url[url] = results
-            _all, dist, reasons = colo_probe.apply_colo_filter(
-                [dict(r) for r in latency_results], results, [])
-            colo_dist_by_url[url] = dist
-            if not dist:
-                colo_fail_by_url[url] = reasons
+            _host = urllib.parse.urlparse(url).hostname or ""
+            if precheck_results and _host == OFFICIAL_TRACE_HOST:
+                # Own trace IS the official domain: the precheck
+                # probe already read colo from it (1034 was never
+                # judgeable there), reuse instead of re-probing.
+                results = precheck_results
+                colo_by_url[url] = results
+                _all, dist, reasons = colo_probe.apply_colo_filter(
+                    [dict(r) for r in latency_results], results, [])
+                colo_dist_by_url[url] = dist
+                if not dist:
+                    colo_fail_by_url[url] = reasons
+            else:
+                # Subset probing: with a precheck cache, only IPs
+                # whose precheck colo is in the union whitelist of
+                # the groups using this trace (plus precheck-
+                # unknown IPs, fail-open) get the own-zone trace
+                # for the 1034 judgement. Non-subset IPs keep
+                # their precheck colo for distribution/filtering.
+                _ips = [r["ip"] for r in latency_results]
+                _subset = _ips
+                if precheck_results and url != prescreen_url:
+                    _union = set()
+                    for i, t in enumerate(group_traces):
+                        if t["url"] == url:
+                            _union.update(group_codes[i])
+                    if _union:
+                        _subset = [
+                            ip for ip in _ips
+                            if not precheck_results.get(ip, {}).get("colo")
+                            or precheck_results[ip]["colo"] in _union]
+                _probed = colo_probe.probe_colos(
+                    _subset, url,
+                    concurrency=10, timeout=5.0,
+                    cache_path=COLO_CACHE_PATH,
+                    cache_ttl_s=cache_min * 60)
+                if len(_subset) < len(_ips):
+                    log(f"自有 trace 只探预检筛后子集 "
+                        f"{len(_subset)}/{len(_ips)} 个 "
+                        f"(1034 判定, 追踪 {url})")
+                if precheck_results and _host != OFFICIAL_TRACE_HOST:
+                    # Second verification overwrites the precheck
+                    # grouping: own-zone trace colo (confirmed or
+                    # corrected) replaces the official-precheck
+                    # entry, annotated with the verifying host.
+                    _verified = [r for r in _probed.values()
+                                 if r.get("colo")]
+                    if _verified:
+                        colo_probe.save_colo_cache(
+                            PRECHECK_CACHE_PATH, OFFICIAL_TRACE_HOST,
+                            _verified, precheck_hours * 3600,
+                            verified_by=_host)
+                results = {}
+                for ip in _ips:
+                    if ip in _probed:
+                        results[ip] = _probed[ip]
+                    elif precheck_results.get(ip, {}).get("colo"):
+                        results[ip] = {
+                            "ip": ip,
+                            "colo": precheck_results[ip]["colo"],
+                            "code": "200", "reason": "",
+                            "precheck": True}
+                colo_by_url[url] = results
+                _all, dist, reasons = colo_probe.apply_colo_filter(
+                    [dict(r) for r in latency_results], results, [])
+                colo_dist_by_url[url] = dist
+                if not dist:
+                    colo_fail_by_url[url] = reasons
+                elif _subset and all(
+                        not _probed.get(ip, {}).get("colo")
+                        and _probed.get(ip, {}).get("reason")
+                        != "error_1034" for ip in _subset):
+                    # Subset probe produced nothing but transport
+                    # failures (not 1034 refusals): the trace
+                    # itself is broken, skip the group as before
+                    # instead of reporting a plain colo_empty.
+                    _fr = {}
+                    for ip in _subset:
+                        _r = _probed.get(ip, {}).get("reason") or "no_colo"
+                        _fr[_r] = _fr.get(_r, 0) + 1
+                    colo_fail_by_url[url] = _fr
             dist_txt = " / ".join(
                 f"{c} {n}" for c, n in sorted(
                     dist.items(), key=lambda kv: -kv[1])) or "无"
@@ -1063,6 +1361,7 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
     for idx, group in enumerate(groups):
         gdir = group_dirs[idx]
         gsum = group_summary(group, gdir)
+        gsum["_order"] = selected_idx[idx]
         summary["groups"].append(gsum)
         hist = group_hist(group, gdir)
         # --- zone gate (before any probing for this group) ---
@@ -1344,8 +1643,12 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
             log(f"  [{group['name']}] 达标候选缓存写入失败 (忽略): {e}")
         write_hist(hist)
 
-    failed = [g for g in summary["groups"] if g["result"] == "error"]
-    if summary["groups"] and len(failed) == len(summary["groups"]):
+    summary["groups"].sort(key=lambda g: g.pop("_order", 0))
+    # Disabled (skipped) groups never fail the round: only when
+    # every group that actually ran errored is the round an error.
+    active = [g for g in summary["groups"] if g["result"] != "skipped"]
+    failed = [g for g in active if g["result"] == "error"]
+    if active and len(failed) == len(active):
         summary["result"] = "error"
     summary["changed"] = any(g["changed"] for g in summary["groups"])
     first_ok = next((g for g in summary["groups"] if g["best_ip"]), None)
@@ -1355,11 +1658,11 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual"):
         summary["best_score"] = first_ok["best_score"]
         summary["speed_single"] = first_ok["speed_single"]
         summary["event"] = first_ok["event"]
-    elif summary["groups"]:
-        summary["event"] = summary["groups"][0]["event"]
-        summary["error"] = summary["groups"][0]["error"]
-    if summary["groups"]:
-        summary["previous_ip"] = summary["groups"][0]["previous_ip"]
+    elif active:
+        summary["event"] = active[0]["event"]
+        summary["error"] = active[0]["error"]
+    if active:
+        summary["previous_ip"] = active[0]["previous_ip"]
     return summary
 
 
@@ -1401,6 +1704,15 @@ def main():
                     help="触发方式, 进 log 文件名与 run_id")
     ap.add_argument("--dry-run", action="store_true",
                     help="强制影子模式, 不调用 Cloudflare API")
+    ap.add_argument("--group", default="",
+                    help="只跑指定分组 (手动单组运行; 停用组也照常跑), "
+                         "留空跑全部启用组")
+    ap.add_argument("--groups", default="",
+                    help="定时选组: 逗号分隔的分组名, 只跑所选启用组 "
+                         "(cron 按条目生成); 留空跑全部启用组")
+    ap.add_argument("--precheck", action="store_true",
+                    help="只跑 COLO 预检: 建池+TCPing+官方 trace "
+                         "强制刷新预检缓存, 不测速不写 DNS")
     args = ap.parse_args()
 
     real_stdout = sys.stdout
@@ -1451,11 +1763,17 @@ def main():
                     encoding="utf-8")
         sys.stderr = runlog.Tee(
             logf, real_stderr if trigger == "manual" else None)
-        log(f"本轮开始 run_id={run_id} trigger={trigger}")
+        log(f"本轮开始 run_id={run_id} trigger={trigger}"
+            f"{' group=' + args.group if args.group else ''}"
+            f"{' groups=' + args.groups if args.groups else ''}"
+            f"{' precheck' if args.precheck else ''}")
         try:
             with contextlib.redirect_stdout(sys.stderr):
                 summary = run_round(cfg, args.dry_run,
-                                    run_id=run_id, trigger=trigger)
+                                    run_id=run_id, trigger=trigger,
+                                    only_group=args.group,
+                                    only_groups=split_list(args.groups),
+                                    precheck_only=args.precheck)
         except Exception as e:
             # Last-resort guard: never crash, never leave configd
             # hanging. Record the failure in history so the UI

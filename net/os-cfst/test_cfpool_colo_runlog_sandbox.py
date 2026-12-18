@@ -246,14 +246,16 @@ def _grp(name, colo=None):
     return g
 try:
     # global SIN; tokyo overrides NRT, singapore inherits (no field),
-    # uswest overrides LAX. Probe must run once for the round.
+    # uswest overrides LAX. Own trace probes once for the round
+    # (plus the official precheck probe; union whitelist here
+    # covers every colo, so the subset is the full pool).
     cfg = {"preferred_cnames": "", "colo_filter": "SIN",
            "colo_trace_url": "https://orange.example.com/cdn-cgi/trace",
            "groups": [_grp("tokyo", "nrt"), _grp("singapore"),
                       _grp("uswest", "LAX,SJC")]}
     summary = run_cfst.run_round(cfg, True,
                                  run_id="20261215-020000-full-manual")
-    assert len(_probe_calls) == 1 and len(_probe_calls[0]) == 4, _probe_calls
+    assert len(_probe_calls) == 2 and all(len(c) == 4 for c in _probe_calls), _probe_calls
     hist = [json.loads(l) for l in open(run_cfst.HISTORY_PATH) if l.strip()]
     by_group = {r["group"]: r for r in hist}
     assert by_group["tokyo"]["colo_filter"] == "NRT"
@@ -340,7 +342,7 @@ def _read(rel):
     with open(os.path.join(HERE, rel), encoding="utf-8") as f:
         return f.read()
 _model = _read("src/opnsense/mvc/app/models/OPNsense/Cfst/Cfst.xml")
-assert "<version>1.9.0</version>" in _model
+assert "<version>1.10.0</version>" in _model
 assert "<speed_test_urls type=" in _model
 assert "cfst.probe.speed_test_urls" in _read(
     "src/opnsense/mvc/app/controllers/OPNsense/Cfst/forms/probe.xml")

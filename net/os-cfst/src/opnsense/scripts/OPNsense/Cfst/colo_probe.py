@@ -168,9 +168,13 @@ def load_colo_cache(path, host, ttl_s, now=None):
     return out
 
 
-def save_colo_cache(path, host, results, ttl_s, now=None):
+def save_colo_cache(path, host, results, ttl_s, now=None,
+                    verified_by=""):
     """Merge successful results into the cache file (per host),
-    pruning expired entries for that host."""
+    pruning expired entries for that host. verified_by annotates
+    entries overwritten by a later verification probe (own-zone
+    trace confirming/correcting the official precheck colo), so
+    the source of the current value stays explicit."""
     now = time.time() if now is None else now
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -187,7 +191,10 @@ def save_colo_cache(path, host, results, ttl_s, now=None):
                and now - float(e.get("ts", 0)) <= ttl_s}
     for r in results:
         if r.get("colo"):
-            entries[r["ip"]] = {"colo": r["colo"], "ts": now}
+            ent = {"colo": r["colo"], "ts": now}
+            if verified_by:
+                ent["verified_by"] = verified_by
+            entries[r["ip"]] = ent
     data[host] = entries
     try:
         tmp = path + ".tmp"

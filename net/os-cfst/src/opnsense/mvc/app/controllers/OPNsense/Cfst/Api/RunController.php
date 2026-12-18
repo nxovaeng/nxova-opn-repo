@@ -18,14 +18,47 @@ class RunController extends ApiControllerBase
      * timeout, so the configd action only starts it detached and
      * returns {"result": "started"} at once; the UI polls the history
      * API until the new row appears. POST /api/cfst/run/run
+     * Optional POST field group=<name>: run only that group (the
+     * per-row button; a disabled group still runs on this explicit
+     * request). Empty = all enabled groups. The starter pre-flights
+     * the name against the applied config and fails at once when it
+     * is unknown, instead of leaving the UI polling.
      */
     public function runAction()
     {
         if (!$this->request->isPost()) {
             return ['result' => 'failed', 'error' => '需要 POST'];
         }
+        $group = trim((string)$this->request->getPost('group', 'string', ''));
+        if ($group !== ''
+            && (strlen($group) > 64
+                || preg_match('/[\x00-\x1F\x7F]/', $group))) {
+            return ['result' => 'failed', 'error' => '分组名无效'];
+        }
         $backend = new Backend();
-        $raw = trim($backend->configdRun('cfst run'));
+        $raw = trim($backend->configdpRun('cfst run', [$group]));
+        $data = json_decode($raw, true);
+        if (!is_array($data)) {
+            return ['result' => 'failed', 'error' => $raw !== '' ? $raw : '本轮无输出'];
+        }
+        return $data;
+    }
+
+    /**
+     * Start a COLO precheck round in the background: build pool +
+     * TCPing + official-domain trace, force-refreshing the
+     * long-lived precheck cache (colo grouping only, no 1034
+     * judgement, no speed probe, no DNS write). Same async +
+     * history-poll contract as runAction.
+     * POST /api/cfst/run/precheck
+     */
+    public function precheckAction()
+    {
+        if (!$this->request->isPost()) {
+            return ['result' => 'failed', 'error' => '需要 POST'];
+        }
+        $backend = new Backend();
+        $raw = trim($backend->configdRun('cfst precheck'));
         $data = json_decode($raw, true);
         if (!is_array($data)) {
             return ['result' => 'failed', 'error' => $raw !== '' ? $raw : '本轮无输出'];

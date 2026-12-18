@@ -87,6 +87,36 @@ AllAvg/CT/CU/CM，CNAME 与 cfpool、离线种子的 IP 无 tag，全组
   15 秒同时取历史与 `cfst status`（run.lock 探锁），有本轮新行
   **且** status 报 not running 才算完成（最多 8 分钟），结果横
   幅按组逐行展示。
+- **分组启停 + 单组运行 + 定时选组（模型 1.10.0）**：每组有
+  `enabled` 开关（grid 行内开关 + 对话框复选，默认开，存量组
+  迁移默认开）。停用组定时与「顺手测一轮」整轮跳过（log +
+  历史行 `group_disabled`，不探测其 trace、不写 DNS）；每行
+  「运行本组」只跑该组（候选池/TCPing/COLO 只为该组，停用组
+  手动点也照常跑，显式点击优先于开关）。定时条目可勾选跑
+  哪些组（`entry.groups` 逗号组名，空 = 所有启用组，存量条目
+  默认空行为不变），cron 行带 `--groups 'a,b'`，只跑所选启用
+  组——双组错开就建两条定时各选一组。所选组已停用记
+  `group_disabled` 跳过；所选组不存在记 `group_not_found`
+  （保存时先校验组名存在，改名/删组后旧条目运行时点名）。
+  启停与选组改动后点「应用」再生 config/cron 才生效，运行按
+  已应用配置跑。
+- **COLO 预检长效缓存（同 1.10.0）**：官方域名
+  speed.cloudflare.com trace 只读 colo（不判 1034）按 IP 缓存
+  分组，独立文件 `colo_precheck_cache.json`（按来源 host 分
+  键，与自有 zone 的 `colo_cache.json` 判定分开存不混），默认
+  开、TTL 24h（`colo_precheck_enabled/hours`）。正式轮次先用
+  预检 colo 筛候选，只对筛后子集（+预检未知 IP，fail-open）
+  用自有 zone trace 做 1034 判定；预检全失败回落全量自有
+  trace。colo 是路径属性，预检在本网关 vantage 跑才有效。
+  闲时刷新：分组页「COLO 预检」按钮（改来源后手动跑）或定时
+  条目类型选 `precheck` 每天跑一次（建池+TCPing+官方 trace
+  强制刷新，不测速不写 DNS，忽略选组）。预检延迟门限放宽
+  （`colo_precheck_latency_max` 默认 600ms = 正式 2 倍，取
+  max(正式, 本值)）且绕过死 IP 冷却复测，宁多留候选；预检
+  只初筛分组，每组正式轮再按正式门限跑 TCP、自有 zone
+  trace 判 1034、测速二验，二验 colo 覆盖更新预检缓存
+  （条目标注 `verified_by` 自有 trace host）。清延迟缓存一并
+  清预检缓存。
 
 两处与原设计不同的地方（均已核对 core master 源码）：
 

@@ -107,11 +107,13 @@ print("2 OK")
 
 # ---------- 3. load_groups: legacy fallback + parsing ----------
 assert run_cfst.load_groups({}) == [
-    {"name": "default", "test_url": "", "record_names": [], "isp": "all",
+    {"enabled": True, "name": "default", "test_url": "",
+     "record_names": [], "isp": "all",
      "colo_filter": "", "zone_name": "", "colo_trace_url": ""}]
 legacy = run_cfst.load_groups({"test_url": "https://x.example.com/f.bin",
                                "record_name": "best.example.com", "isp": "ct"})
-assert legacy == [{"name": "default", "test_url": "https://x.example.com/f.bin",
+assert legacy == [{"enabled": True, "name": "default",
+                   "test_url": "https://x.example.com/f.bin",
                    "record_names": ["best.example.com"], "isp": "ct",
                    "colo_filter": "", "zone_name": "", "colo_trace_url": ""}], legacy
 two = run_cfst.load_groups({"groups": [
@@ -1258,7 +1260,7 @@ def _read21(rel):
     with open(os.path.join(HERE, rel), encoding="utf-8") as f:
         return f.read()
 _model21 = _read21("src/opnsense/mvc/app/models/OPNsense/Cfst/Cfst.xml")
-assert "<version>1.9.0</version>" in _model21
+assert "<version>1.10.0</version>" in _model21
 assert "speed_streams" not in _model21 and "run_time_1" not in _model21
 assert '<entry type="ArrayField">' in _model21
 assert "probe_multi" not in _read21(

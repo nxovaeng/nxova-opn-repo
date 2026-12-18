@@ -84,6 +84,7 @@ print("3 load_groups OK")
 # ---------- 4. full shadow round: per-trace probing --------------
 probe_calls = []
 RESULTS = {
+    "https://speed.cloudflare.com/cdn-cgi/trace": "NRT",
     "https://trace.zro.de5.net/cdn-cgi/trace": "NRT",
     "https://trace.shared.example.net/cdn-cgi/trace": "NRT",
     "https://trace.sin.example.net/cdn-cgi/trace": "SIN",
@@ -154,8 +155,10 @@ assert by_name["shared2"]["event"] == "dry_run_would_update", by_name
 assert by_name["sinonly"]["event"] == "colo_empty", by_name
 assert by_name["badtrace"]["event"] == "colo_trace_error", by_name
 assert by_name["allfail"]["event"] == "colo_trace_error", by_name
-# one probe per distinct effective URL; invalid trace never probed
+# one probe per distinct effective URL (+ official precheck);
+# invalid trace never probed
 assert sorted(probe_calls) == sorted([
+    "https://speed.cloudflare.com/cdn-cgi/trace",
     "https://trace.zro.de5.net/cdn-cgi/trace",
     "https://trace.shared.example.net/cdn-cgi/trace",
     "https://trace.sin.example.net/cdn-cgi/trace",
@@ -174,7 +177,7 @@ def _read(rel):
 
 
 _model = _read("src/opnsense/mvc/app/models/OPNsense/Cfst/Cfst.xml")
-assert "<version>1.9.0</version>" in _model
+assert "<version>1.10.0</version>" in _model
 assert _model.count("<colo_trace_url type=") == 2, "global + group field"
 assert "group.colo_trace_url" in _read(
     "src/opnsense/mvc/app/controllers/OPNsense/Cfst/forms/groups.xml")
