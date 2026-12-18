@@ -684,7 +684,7 @@ showAlertMsg("#historyResult", "alert-danger",
 <span class="text-muted" id="poolPager" style="margin-left: 6px;"></span>
 </span>
 </div>
-<p class="text-muted">上轮扫出来的候选 IP 池（存在 /var/db/cfst/pool.json，每轮刷新；未跑过一轮时为空）。延迟为空表示该 IP 本轮未合格；预检 COLO 是官方 trace 预检分组（每轮/预检轮更新），COLO 是自有 zone trace 标注。同一接口也可直接调：GET /api/cfst/run/pool?isp=ct。</p>
+<p class="text-muted">上轮扫出来的候选 IP 池（存在 /var/db/cfst/pool.json，每轮刷新；未跑过一轮时为空）。延迟为空表示该 IP 本轮未进组子集 TCPing 或未合格；预检 COLO 是官方 trace 预检分组（每轮/预检轮更新），COLO 是自有 zone trace 标注。同一接口也可直接调：GET /api/cfst/run/pool?isp=ct。</p>
 <div class="col-md-12"><div id="poolResult" class="alert hidden" role="alert"></div></div>
 <table class="table table-condensed table-hover table-striped">
 <thead>

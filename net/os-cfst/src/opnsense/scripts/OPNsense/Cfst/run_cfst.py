@@ -201,14 +201,14 @@ def load_latency_cache(candidates, max_age_s, latency_max, loss_max,
                 continue
             if ip in cand_set and now - fail_ts <= dead_cooldown_s:
                 dead[ip] = fail_ts
-    # Results: reuse only while the file itself is fresh. Dead IPs
-    # never enter cached or to_probe either way.
+    # Results: reuse per entry while fresh. Entries carry their
+    # own ts (subset rounds preserve non-subset results without
+    # extending their life); legacy entries without ts fall back
+    # to the file ts. Dead IPs never enter cached or to_probe.
     try:
         file_ts = float(cache.get("ts", 0))
     except (TypeError, ValueError):
         file_ts = 0
-    if now - file_ts > max_age_s:
-        return [], [ip for ip in candidates if ip not in dead], dead
     raw = cache.get("results", [])
     by_ip = {}
     if isinstance(raw, dict):
@@ -222,13 +222,20 @@ def load_latency_cache(candidates, max_age_s, latency_max, loss_max,
         if ip in dead:
             continue
         r = by_ip.get(ip)
-        if (isinstance(r, dict) and int(r.get("recv", 0)) > 0
+        try:
+            entry_ts = float(r.get("ts", file_ts)) \
+                if isinstance(r, dict) else 0
+        except (TypeError, ValueError):
+            entry_ts = 0
+        if (isinstance(r, dict) and now - entry_ts <= max_age_s
+                and int(r.get("recv", 0)) > 0
                 and float(r.get("latency", 9999.0)) <= latency_max
                 and float(r.get("loss", 1.0)) <= loss_max):
             cached.append({"ip": ip, "sent": int(r.get("sent", 0)),
                            "recv": int(r.get("recv", 0)),
                            "loss": float(r.get("loss", 0.0)),
-                           "latency": float(r.get("latency", 9999.0))})
+                           "latency": float(r.get("latency", 9999.0)),
+                           "ts": entry_ts})
         else:
             to_probe.append(ip)
     cached.sort(key=lambda x: x["latency"])
@@ -256,7 +263,9 @@ def save_latency_cache(results, dead=None):
         by_ip = {}
         for r in results:
             if isinstance(r, dict) and r.get("ip"):
-                by_ip[r["ip"]] = r
+                ent = dict(r)
+                ent.setdefault("ts", time.time())
+                by_ip[r["ip"]] = ent
         speed_dead = _read_cache_file().get("speed_dead", {})
         with open(CACHE_PATH, "w", encoding="utf-8") as f:
             json.dump({"ts": time.time(), "results": by_ip,
@@ -1051,78 +1060,17 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
         summary["result"] = "error"
         return finish("no_candidates", "候选池为空 (CNAME 解析与 VPS789 API 均无结果)")
 
-    # --- 2. latency round (cached when fresh) ---
-    concurrency, tcping_count = effective_tcping_params(cfg, local_clean)
-    connect_timeout = cfg_float(cfg, "connect_timeout", 3)
-    latency_max = cfg_int(cfg, "latency_max", 300)
-    if precheck_only:
-        # Precheck is a coarse first screen: wider latency gate
-        # (preset 600ms = 2x the formal 300) so borderline IPs
-        # still get grouped; each group's formal round re-verifies
-        # with the formal gate (TCP + own-zone trace + speed).
-        # Never narrower than the formal gate.
-        latency_max = max(latency_max, cfg_int(
-            cfg, "colo_precheck_latency_max", 600))
-        log(f"COLO 预检轮: 延迟门限放宽到 {latency_max}ms 初筛分组"
-            f"（正式轮按正式门限二验）")
-    loss_max = cfg_float(cfg, "loss_max", 0.2)
-    cache_min = cfg_int(cfg, "latency_cache_minutes", 60)
-    dead_cooldown_s = cfg_int(cfg, "dead_cooldown_hours", 24) * 3600
-    cached, to_probe, dead = load_latency_cache(
-        candidates, cache_min * 60, latency_max, loss_max, dead_cooldown_s)
-    if precheck_only and dead:
-        # Daily precheck is the dead-IP recheck opportunity: probe
-        # cooldown IPs too under the wider gate; failures get a
-        # fresh dead mark below, successes clear it.
-        log(f"COLO 预检绕过死 IP 冷却复测 {len(dead)} 个")
-        to_probe = to_probe + [ip for ip in candidates if ip in dead]
-        dead = {}
-    elif dead:
-        log(f"跳过冷却期内死 IP {len(dead)} 个")
-    # 测速负缓存 (全站失败冷却): 抽样时跳过, 不占测速名额;
-    # 当前在用 IP 不跳过 (须实测判劣化逃生)。
-    speed_dead = load_speed_dead(candidates, dead_cooldown_s)
-    if speed_dead:
-        log(f"测速负缓存冷却中 {len(speed_dead)} 个 "
-            f"(全站测速失败, 抽样跳过)")
-    if to_probe:
-        fresh = asyncio.run(tcping.run_probes(
-            to_probe, 443, tcping_count, concurrency, connect_timeout,
-            latency_max, loss_max, 0.05))
-        # Only IPs actually probed this round can be marked dead:
-        # probed but not qualified (timeout or over threshold).
-        # Cached-qualified IPs were never probed and must not be
-        # marked, nor may a candidate that never entered to_probe.
-        qualified = {r["ip"] for r in fresh}
-        now = time.time()
-        for ip in to_probe:
-            if ip not in qualified:
-                dead[ip] = now
-        latency_results = sorted(cached + fresh, key=lambda x: x["latency"])
-        save_latency_cache(latency_results, dead)
-        log(f"延迟缓存：复用 {len(cached)} 个，实测 {len(to_probe)} 个，"
-            f"合格 {len(latency_results)} 个")
-    else:
-        latency_results = cached
-        log(f"复用延迟缓存 ({len(latency_results)} 个合格 IP, {cache_min} 分钟内，全部命中)")
-    # 延迟只取整毫秒：界面与历史里 12.443446321412921 这种小数没有意义，
-    # 分档阈值（100/160/300）与防抖比例也不需要小数精度。放在这里，
-    # 池子、历史、汇总、决策看到的都是整数（旧缓存里的浮点下轮也一样取整）。
-    for r in latency_results:
-        r["latency"] = int(round(r["latency"]))
-    hist_base["candidates_tested"] = len(latency_results)
-    summary["candidates_tested"] = len(latency_results)
-    # --- 2.5 COLO stage (cfst-gui funnel: latency -> COLO -> speed).
-    # Per-group whitelists (bestjp=NRT, bestus=US-west): a group's
-    # own colo_filter wins, empty inherits the global default, both
-    # empty = that group is not filtered. The trace probe runs
-    # once per effective trace URL (per-group override, else the
-    # global/derived one) and groups sharing a URL share results;
-    # each group then filters its own rows in group_rows() below.
-    # Fail-closed per group: a group filtered to empty is skipped
-    # (no DNS write for it, never falls back to the unfiltered
-    # pool) while other groups proceed. The distribution lands in
-    # the round log for whitelist tuning.
+    # --- 2. COLO screening BEFORE TCPing (2026-12-19: 先筛后测).
+    # Pipeline: pool -> precheck colo grouping (fresh cache hits
+    # screen directly, unknown IPs retained fail-open) -> each
+    # group's colo_filter subset -> TCPing only the union of the
+    # runnable groups' subsets (deduped; a no-whitelist group's
+    # subset is the whole pool) -> own-zone trace on the group
+    # subset judging 1034 -> band sampling 20 -> speed ->
+    # qualified <3 supplements up to 10. Screening first means
+    # a JP round TCPings ~40 NRT/unknown IPs, not the whole
+    # 610-candidate pool. A precheck-only round is unchanged:
+    # whole pool, wide latency gate, official trace refresh.
     global_codes, colo_err = colo_probe.parse_colo_filter(
         cfg.get("colo_filter", ""))
     hist_base["colo_filter"] = ",".join(global_codes)
@@ -1146,55 +1094,205 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
     # empty inherits the global probe trace, both empty derives
     # from a test_url host. 1034 is judged per zone, so groups
     # writing into different zones must screen with different
-    # trace hostnames; groups sharing one effective URL share one
-    # probe (cache is per trace host, results never cross zones).
-    # An invalid trace, or a probe where every IP failed, skips
-    # ONLY that group -- never fall back to another zone's trace.
+    # trace hostnames. An invalid trace skips ONLY that group.
     group_traces = []
     for idx, group in enumerate(groups):
         url, err, source = colo_probe.effective_trace_url(
             cfg, group, groups)
         group_traces.append({"url": url or "", "error": err or "",
                              "source": source})
-    precheck_dist = {}
-    # --- COLO precheck (official trace, colo only, long cache) ---
-    # Formal rounds with any whitelist screen by cached precheck
-    # colo first; the own-zone trace below then probes only the
-    # surviving subset (plus precheck-unknown IPs, fail-open) for
-    # the 1034 judgement. A precheck-only round force-refreshes
-    # the whole latency-qualified pool and returns here.
     precheck_enabled = cfg_bool(cfg, "colo_precheck_enabled", True)
     precheck_hours = min(168, max(1, cfg_int(
         cfg, "colo_precheck_hours", 24)))
-    precheck_results = {}
+    # Fresh precheck cache only -- formal rounds never official-
+    # trace cache misses here (unknown stays fail-open and the
+    # own-zone trace judges it; verified results then refresh
+    # the precheck cache). No fresh entry at all keeps the old
+    # auto-precheck below, after TCPing, to repopulate the cache.
+    _fresh_pre = colo_probe.load_colo_cache(
+        PRECHECK_CACHE_PATH, OFFICIAL_TRACE_HOST,
+        precheck_hours * 3600) if precheck_enabled else {}
+    precheck_results = {
+        ip: {"ip": ip, "colo": _fresh_pre[ip], "cached": True}
+        for ip in candidates if ip in _fresh_pre}
+    precheck_dist = {}
+    for r in precheck_results.values():
+        precheck_dist[r["colo"]] = precheck_dist.get(r["colo"], 0) + 1
+    # Per-group pre-TCP subset + candidate-level precheck stats
+    # (hit/unknown counted over the group's ISP candidates).
+    group_subsets = []
+    group_pre_stats = []
+    for idx, group in enumerate(groups):
+        codes = group_codes[idx]
+        isp_cands = [ip for ip in candidates
+                     if not isp_tags.get(ip)
+                     or group["isp"] == "all"
+                     or group["isp"] in isp_tags.get(ip, [])]
+        hit = sum(1 for ip in isp_cands if ip in precheck_results)
+        if codes and precheck_enabled:
+            subset = [ip for ip in isp_cands
+                      if ip not in precheck_results
+                      or precheck_results[ip]["colo"] in codes]
+        else:
+            subset = list(isp_cands)
+        group_subsets.append(subset)
+        group_pre_stats.append({"hit": hit,
+                                "unknown": len(isp_cands) - hit,
+                                "subset": len(subset),
+                                "isp_cands": len(isp_cands)})
+    if precheck_only:
+        tcp_targets = list(candidates)
+    else:
+        # Groups that will certainly skip (invalid trace with a
+        # whitelist, no test URL, record outside its zone) do
+        # not pull their subset into the TCP union.
+        _union = set()
+        for idx, group in enumerate(groups):
+            if group_codes[idx] and (group_traces[idx]["error"]
+                                     or not group_traces[idx]["url"]):
+                continue
+            if not group["test_url"]:
+                continue
+            if cf_update.records_outside_zone(
+                    group["record_names"], group.get("zone_name", "")):
+                continue
+            _union.update(group_subsets[idx])
+        tcp_targets = [ip for ip in candidates if ip in _union]
+        _dist_txt = " / ".join(
+            f"{c} {n}" for c, n in sorted(
+                precheck_dist.items(), key=lambda kv: -kv[1])) or "无"
+        _sub_txt = ", ".join(
+            f"{groups[i]['name']} 子集 {len(group_subsets[i])}"
+            f"({','.join(group_codes[i]) if group_codes[i] else '未设白名单=全量'})"
+            for i in range(len(groups)))
+        log(f"预检 colo 分组先筛: 候选 {len(candidates)} 个, "
+            f"缓存命中 {len(precheck_results)}, "
+            f"未知保留 {len(candidates) - len(precheck_results)}"
+            f"（fail-open）, 分布 {_dist_txt}; {_sub_txt}; "
+            f"TCPing 目标并集去重 {len(tcp_targets)} 个")
+        if not precheck_enabled:
+            log("COLO 预检已关闭: 不先筛, TCPing 全量候选, "
+                "组内 trace 判 colo/1034")
+
+    # --- 3. latency round on the screened subset only ---
+    concurrency, tcping_count = effective_tcping_params(cfg, local_clean)
+    connect_timeout = cfg_float(cfg, "connect_timeout", 3)
+    latency_max = cfg_int(cfg, "latency_max", 300)
+    if precheck_only:
+        # Precheck is a coarse first screen: wider latency gate
+        # (preset 600ms = 2x the formal 300) so borderline IPs
+        # still get grouped; each group's formal round re-verifies
+        # with the formal gate (TCP + own-zone trace + speed).
+        # Never narrower than the formal gate.
+        latency_max = max(latency_max, cfg_int(
+            cfg, "colo_precheck_latency_max", 600))
+        log(f"COLO 预检轮: 延迟门限放宽到 {latency_max}ms 初筛分组"
+            f"（正式轮按正式门限二验）")
+    loss_max = cfg_float(cfg, "loss_max", 0.2)
+    cache_min = cfg_int(cfg, "latency_cache_minutes", 60)
+    dead_cooldown_s = cfg_int(cfg, "dead_cooldown_hours", 24) * 3600
+    cached, to_probe, dead = load_latency_cache(
+        tcp_targets, cache_min * 60, latency_max, loss_max,
+        dead_cooldown_s)
+    if precheck_only and dead:
+        # Daily precheck is the dead-IP recheck opportunity: probe
+        # cooldown IPs too under the wider gate; failures get a
+        # fresh dead mark below, successes clear it.
+        log(f"COLO 预检绕过死 IP 冷却复测 {len(dead)} 个")
+        to_probe = to_probe + [ip for ip in tcp_targets if ip in dead]
+        dead = {}
+    elif dead:
+        log(f"跳过冷却期内死 IP {len(dead)} 个")
+    # 测速负缓存 (全站失败冷却): 抽样时跳过, 不占测速名额;
+    # 当前在用 IP 不跳过 (须实测判劣化逃生)。
+    speed_dead = load_speed_dead(candidates, dead_cooldown_s)
+    if speed_dead:
+        log(f"测速负缓存冷却中 {len(speed_dead)} 个 "
+            f"(全站测速失败, 抽样跳过)")
+    if to_probe:
+        fresh = asyncio.run(tcping.run_probes(
+            to_probe, 443, tcping_count, concurrency, connect_timeout,
+            latency_max, loss_max, 0.05))
+        # Only IPs actually probed this round can be marked dead:
+        # probed but not qualified (timeout or over threshold).
+        # Cached-qualified IPs were never probed and must not be
+        # marked, nor may a candidate outside the screened subset.
+        qualified = {r["ip"] for r in fresh}
+        now = time.time()
+        for r in fresh:
+            r.setdefault("ts", now)
+        for ip in to_probe:
+            if ip not in qualified:
+                dead[ip] = now
+        latency_results = sorted(cached + fresh, key=lambda x: x["latency"])
+        # Preserve still-fresh results / dead marks for pool IPs
+        # outside this round's subset (another group's candidates)
+        # without extending their life (per-entry ts).
+        _old = _read_cache_file()
+        _target_set = set(tcp_targets)
+        _preserved = []
+        _raw_old = _old.get("results", {})
+        if isinstance(_raw_old, list):
+            _raw_old = {r["ip"]: r for r in _raw_old
+                        if isinstance(r, dict) and r.get("ip")}
+        if isinstance(_raw_old, dict):
+            for ip in candidates:
+                if ip in _target_set:
+                    continue
+                ent = _raw_old.get(ip)
+                if not isinstance(ent, dict):
+                    continue
+                try:
+                    ent_ts = float(ent.get("ts", _old.get("ts", 0)))
+                except (TypeError, ValueError):
+                    continue
+                if now - ent_ts <= cache_min * 60:
+                    _preserved.append(dict(ent, ts=ent_ts))
+        _dead_merged = dict(dead)
+        _raw_dead = _old.get("dead", {})
+        if isinstance(_raw_dead, dict):
+            for ip, fail_ts in _raw_dead.items():
+                if ip in _target_set or ip not in candidates:
+                    continue
+                try:
+                    fail_ts = float(fail_ts)
+                except (TypeError, ValueError):
+                    continue
+                if now - fail_ts <= dead_cooldown_s:
+                    _dead_merged[ip] = fail_ts
+        save_latency_cache(latency_results + _preserved, _dead_merged)
+        log(f"延迟缓存：子集复用 {len(cached)} 个，实测 "
+            f"{len(to_probe)} 个，合格 {len(latency_results)} 个"
+            f"（TCPing 目标 {len(tcp_targets)}/{len(candidates)}）")
+    else:
+        latency_results = cached
+        log(f"复用延迟缓存 ({len(latency_results)} 个合格 IP, {cache_min} 分钟内，全部命中)")
+    for r in latency_results:
+        r["latency"] = int(round(r["latency"]))
+    hist_base["candidates_tested"] = len(latency_results)
+    summary["candidates_tested"] = len(latency_results)
+
+    # --- 4. COLO precheck refresh (official trace, colo only) ---
+    # Precheck-only rounds force-refresh the whole latency-
+    # qualified pool and return here. Formal rounds only auto-
+    # refresh when NO fresh precheck entry exists at all (the
+    # screened subset was then the whole pool anyway); with a
+    # usable cache, misses stay unknown for the own-zone trace.
     precheck_auto = False
     if latency_results and (precheck_only or (
-            precheck_enabled and any(group_codes))):
-        # No recent precheck (cache missing or every entry past
-        # TTL): a formal round auto-runs one precheck refresh
-        # first (force re-probe), then groups reuse it instead of
-        # each probing the full pool with their own trace. A
-        # fresh cache is reused as-is (misses still probed).
-        # Precheck failure falls back to the old fail-open full
-        # own-trace probing below, never blocks the round.
-        _fresh = colo_probe.load_colo_cache(
-            PRECHECK_CACHE_PATH, OFFICIAL_TRACE_HOST,
-            precheck_hours * 3600)
-        precheck_auto = bool(not precheck_only and not _fresh)
+            precheck_enabled and any(group_codes)
+            and not _fresh_pre)):
+        precheck_auto = not precheck_only
         if precheck_auto:
             log(f"无最近 COLO 预检结果（缓存缺失/超 "
                 f"{precheck_hours}h），自动预检更新一次，"
                 f"后续组复用")
-        _ttl = 0 if (precheck_only or precheck_auto) \
-            else precheck_hours * 3600
         precheck_results = colo_probe.probe_colos(
             [r["ip"] for r in latency_results], OFFICIAL_TRACE_URL,
             concurrency=20, timeout=5.0,
-            cache_path=PRECHECK_CACHE_PATH, cache_ttl_s=_ttl)
+            cache_path=PRECHECK_CACHE_PATH, cache_ttl_s=0)
         _all, _dist, _reasons = colo_probe.apply_colo_filter(
             [dict(r) for r in latency_results], precheck_results, [])
-        _cached = sum(1 for r in precheck_results.values()
-                      if r.get("cached"))
         _dist_txt = " / ".join(
             f"{c} {n}" for c, n in sorted(
                 _dist.items(), key=lambda kv: -kv[1])) or "无"
@@ -1203,9 +1301,8 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
                 _reasons.items(), key=lambda kv: -kv[1]))
         log(f"COLO 预检[{'自动·' if precheck_auto else ''}官方 "
             f"{OFFICIAL_TRACE_HOST}]: 延时合格 "
-            f"{len(latency_results)} 个, 缓存命中 {_cached}, "
-            f"实测 {len(latency_results) - _cached}, "
-            f"分布 {_dist_txt}"
+            f"{len(latency_results)} 个, 实测 "
+            f"{len(latency_results)}, 分布 {_dist_txt}"
             f"{'; 探测失败 ' + _reason_txt if _reason_txt else ''}"
             f"（只读 colo 不判 1034, 缓存 {precheck_hours}h）")
         precheck_dist = _dist
@@ -1231,15 +1328,6 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
             summary["groups"] = []
             log("COLO 预检完成: 缓存已刷新，不测速、不更新 DNS")
             return summary
-    # Pipeline order (2026-12-18 home rounds): TCPing (above,
-    # dead IPs already out so trace cannot stall on
-    # unconnectable candidates) -> precheck colo grouping ->
-    # per-group colo_filter (subset is small, e.g. JP2 37) ->
-    # own-zone trace on the WHOLE group subset judging 1034 ->
-    # latency-band sampling 20 -> speed -> if qualified <3,
-    # supplement up to 10 more from the remaining subset.
-    # No union/full-pool own-trace probe, no global 1034
-    # prescreen mutating the shared latency rows.
     if precheck_results:
         colo_probe.apply_colo_filter(
             latency_results, precheck_results, [])
@@ -1279,9 +1367,15 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
         if trace["url"]:
             log(f"  [{group['name']}] COLO 追踪 {trace['url']} ({src_txt})"
                 f"（组过滤后全子集判 1034）")
-        _hit = sum(1 for r in isp_rows
-                   if precheck_results.get(r["ip"], {}).get("colo"))
-        _unknown = len(isp_rows) - _hit
+        # Hit/unknown are candidate-level (pre-TCP screening);
+        # after an auto-precheck they reflect the refreshed cache.
+        if precheck_auto and precheck_results:
+            _hit = sum(1 for r in isp_rows
+                       if precheck_results.get(r["ip"], {}).get("colo"))
+            _unknown = len(isp_rows) - _hit
+        else:
+            _hit = group_pre_stats[idx]["hit"]
+            _unknown = group_pre_stats[idx]["unknown"]
         if codes and precheck_results:
             kept = [dict(r) for r in isp_rows
                     if not precheck_results.get(r["ip"], {}).get("colo")
@@ -1302,9 +1396,10 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
                 f"自有 trace 全子集判 colo/1034")
         hist["colo_dist"] = precheck_dist
         hist["colo_kept"] = len(kept) if codes else None
-        log(f"  [{group['name']}] 管线: TCPing 合格 {len(isp_rows)}"
-            f" -> 预检 colo 过滤"
-            f"({','.join(codes) if codes else '未设白名单'})"
+        log(f"  [{group['name']}] 管线: 候选 "
+            f"{group_pre_stats[idx]['isp_cands']} -> 预检 colo 过滤"
+            f"({','.join(codes) if codes else '未设白名单=全量'})"
+            f" 子集 {group_pre_stats[idx]['subset']} -> TCPing 合格"
             f" {len(kept)} -> trace 子集判 1034 -> 分档抽样 20"
             f" -> 测速 -> 达标<{SPEED_QUALIFIED_MIN} 补测"
             f"{SPEED_SUPPLEMENT_MAX}")
@@ -1326,9 +1421,21 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
                          precheck_hours * 3600).items()}
     write_pool(candidates, latency_results, isp_tags,
                stats.get("sources", {}) or {}, _pool_pre)
-    if not latency_results:
+    if precheck_only and not latency_results:
+        hist = dict(hist_base)
+        hist["event"] = "colo_precheck"
+        hist["error"] = "COLO 预检延迟轮无合格 IP (全部超时或超阈值)"
         summary["result"] = "error"
-        return finish("no_candidates", "延迟轮无合格 IP (全部超时或超阈值)")
+        summary["event"] = "colo_precheck"
+        summary["error"] = hist["error"]
+        summary["groups"] = []
+        write_hist(hist)
+        return summary
+    # Formal round with zero latency-qualified IPs falls through:
+    # each group logs its own skip event (colo_empty when screened
+    # to nothing, no_candidates when its subset TCPed unqualified,
+    # trace/zone config errors) instead of a round-level error
+    # hiding which group failed why.
 
     # --- per-group speed probe + decide ---
     max_time = cfg_float(cfg, "max_time", 10)
@@ -1396,7 +1503,17 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
         gsum["candidates_tested"] = len(rows_f)
         if not rows_f:
             gsum["result"] = "error"
-            if isp_rows and group_codes[idx]:
+            if group_codes[idx] and (
+                    group_pre_stats[idx]["subset"] == 0
+                    and group_pre_stats[idx]["isp_cands"]):
+                gsum["event"] = "colo_empty"
+                gsum["error"] = (
+                    f"分组 {group['name']} COLO 筛选后为空 "
+                    f"(白名单 {','.join(group_codes[idx])}), "
+                    f"跳过该组不更新 DNS")
+            elif group_codes[idx] and isp_rows:
+                # Auto-precheck refreshed grouping filtered the
+                # TCP-qualified rows to nothing for this group.
                 gsum["event"] = "colo_empty"
                 gsum["error"] = (
                     f"分组 {group['name']} COLO 筛选后为空 "
@@ -1404,8 +1521,11 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
                     f"跳过该组不更新 DNS")
             else:
                 gsum["event"] = "no_candidates"
-                gsum["error"] = (f"分组 {group['name']} 按运营商 "
-                                 f"{group['isp']} 过滤后无合格 IP")
+                gsum["error"] = (
+                    f"分组 {group['name']} 筛后子集 "
+                    f"{group_pre_stats[idx]['subset']} 个 TCPing "
+                    f"无合格 IP (运营商 {group['isp']}), "
+                    f"跳过该组不更新 DNS")
             hist["event"] = gsum["event"]
             hist["error"] = gsum["error"]
             write_hist(hist)

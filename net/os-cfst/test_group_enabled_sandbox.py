@@ -453,12 +453,13 @@ rows = hist_rows()
 assert rows[0]["colo_dist"] == {"NRT": 1, "SIN": 1}, rows
 print("9a precheck wide latency gate OK")
 
-# formal round re-verifies with the formal gate: .10 (450ms) is
-# re-probed, rejected, jp empties despite precheck grouping NRT
+# formal round screens first (jp subset = .10 only), TCPing
+# re-verifies with the formal gate: .10 (450ms) rejected, jp
+# subset has no qualified IP despite precheck grouping NRT
 os.unlink(run_cfst.HISTORY_PATH)
 trace_calls.clear()
 summary = run_cfst.run_round(cfg(), True, only_group="jp")
-assert summary["groups"][0]["event"] == "colo_empty", summary
+assert summary["groups"][0]["event"] == "no_candidates", summary
 print("9b formal second verification gate OK")
 
 # dead-IP cooldown bypass: seed a fresh dead mark for .11,

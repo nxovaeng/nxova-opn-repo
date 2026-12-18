@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Sandbox tests: pipeline order (2026-12-18 home rounds).
-TCPing -> precheck colo filter -> own-zone trace on the WHOLE
+precheck colo filter -> TCPing subset -> own-zone trace on the WHOLE
 group subset (1034 drop) -> band sampling 20 -> speed ->
 qualified <3 supplements up to 10 more from the remainder.
 No global/union 1034 prescreen tracing the whole pool."""
@@ -102,7 +102,7 @@ def run_scenario(qidx, n_ips=100):
 summary, log, hist, own = run_scenario(range(100))
 print(f"1: own-trace {len(own)}, speed {len(speed_calls)}")
 assert "本地清洗 1034 预筛" not in log, log
-assert "管线: TCPing 合格 100 -> 预检 colo 过滤(NRT) 100" in log, log
+assert "管线: 候选 100 -> 预检 colo 过滤(NRT) 子集 100 -> TCPing 合格 100" in log, log
 assert "trace 子集判 1034 -> 分档抽样 20 -> 测速" in log, log
 # whole group subset traced (100), 1034 ten dropped, sample 20
 assert len(own) == 100, own

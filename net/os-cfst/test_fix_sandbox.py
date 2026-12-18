@@ -92,9 +92,11 @@ assert isinstance(saved["results"], dict), "new format stores results as dict"
 assert "candidates" not in saved, "new format drops the candidates list"
 assert saved.get("dead") == {}, "save without dead writes an empty dead section"
 
-# stale cache -> full re-probe
+# stale cache -> full re-probe (per-entry ts aged too)
+_stale = {ip: dict(r, ts=now - 7200)
+          for ip, r in saved["results"].items()}
 with open(run_cfst.CACHE_PATH, "w") as f:
-    json.dump({"ts": now - 7200, "results": saved["results"]}, f)
+    json.dump({"ts": now - 7200, "results": _stale}, f)
 cached3, to_probe3, dead3 = run_cfst.load_latency_cache(cands, 3600, 250, 0.2)
 assert cached3 == [] and to_probe3 == cands and dead3 == {}, "stale cache must re-probe all"
 print("3c stale -> full re-probe OK")
@@ -130,7 +132,7 @@ assert saved5["dead"] == dead5, "dead section must survive a save/load round-tri
 # cooldown, independent of the 60-minute results window; otherwise
 # scheduled rounds 16h apart would drop every dead mark).
 with open(run_cfst.CACHE_PATH, "w") as f:
-    json.dump({"ts": now - 7200, "results": saved["results"],
+    json.dump({"ts": now - 7200, "results": _stale,
                "dead": {"5.5.5.5": now}}, f)
 cached6, to_probe6, dead6 = run_cfst.load_latency_cache(cands5, 3600, 250, 0.2)
 assert cached6 == [] and "5.5.5.5" not in to_probe6 and "5.5.5.5" in dead6, \
