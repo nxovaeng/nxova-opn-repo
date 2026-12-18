@@ -486,6 +486,10 @@ def current_ip(state_dir):
 QUALIFIED_CACHE_MAX = 20
 QUALIFIED_CACHE_TTL = 7 * 86400
 QUALIFIED_PRIORITY_MAX = 10
+# 抽样测速后达标太少补测: 达标 <3 (DNS 前 2 + 1 个储备) 时
+# 从剩余 trace 后候选按分档顺序补测至多 10 个, 合并排序。
+SPEED_QUALIFIED_MIN = 3
+SPEED_SUPPLEMENT_MAX = 10
 
 
 def load_qualified_cache(state_dir, now=None):
@@ -1154,7 +1158,7 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
             f"（只读 colo 不判 1034, 缓存 {precheck_hours}h）")
         precheck_dist = _dist
         if not _dist:
-            log("COLO 预检全失败，回落组内抽样后 trace 二验")
+            log("COLO 预检全失败，回落组内 trace 子集二验")
             precheck_results = {}
         if precheck_only:
             colo_probe.apply_colo_filter(
@@ -1175,15 +1179,15 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
             summary["groups"] = []
             log("COLO 预检完成: 缓存已刷新，不测速、不更新 DNS")
             return summary
-    # Pipeline order (2026-12-18 home round: global 1034
-    # prescreen traced ~589 IPs before group filtering):
-    # TCPing (above, dead IPs already out so trace cannot stall
-    # on unconnectable candidates) -> precheck colo grouping ->
-    # per-group colo_filter -> latency-band sampling -> own-zone
-    # trace ONLY on the sampled subset (+current/priority) for
-    # the 1034 judgement, refilling the sample when trace drops
-    # a pick. No union/full-pool own-trace probe, no global
-    # 1034 prescreen mutating the shared latency rows.
+    # Pipeline order (2026-12-18 home rounds): TCPing (above,
+    # dead IPs already out so trace cannot stall on
+    # unconnectable candidates) -> precheck colo grouping ->
+    # per-group colo_filter (subset is small, e.g. JP2 37) ->
+    # own-zone trace on the WHOLE group subset judging 1034 ->
+    # latency-band sampling 20 -> speed -> if qualified <3,
+    # supplement up to 10 more from the remaining subset.
+    # No union/full-pool own-trace probe, no global 1034
+    # prescreen mutating the shared latency rows.
     if precheck_results:
         colo_probe.apply_colo_filter(
             latency_results, precheck_results, [])
@@ -1194,7 +1198,7 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
         """'' when the group may proceed, else skip reason. An
         invalid trace URL only blocks whitelist groups (their
         colo judgement depends on it); a no-whitelist group
-        proceeds and merely skips its sampled 1034 check.
+        proceeds and merely skips its subset 1034 check.
         Probe-all-failed is judged per group after sampling."""
         trace = group_traces[idx]
         if not group_codes[idx]:
@@ -1209,9 +1213,9 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
         """Rows for one group BEFORE sampling/trace: ISP filter,
         then precheck-colo grouping filter (colo in whitelist,
         or precheck-unknown fail-open to be resolved by the
-        sampled own-trace second verification). Without usable
+        own-trace subset second verification). Without usable
         precheck results every ISP row passes here and the
-        sampled trace alone judges colo/1034. Fills history
+        subset trace alone judges colo/1034. Fills history
         colo_filter/colo_kept/colo_dist + precheck counts.
         Returns (rows, isp_rows)."""
         codes = group_codes[idx]
@@ -1222,7 +1226,7 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
                    "derived": "派生"}.get(trace["source"], trace["source"])
         if trace["url"]:
             log(f"  [{group['name']}] COLO 追踪 {trace['url']} ({src_txt})"
-                f"（抽样后只探子集判 1034）")
+                f"（组过滤后全子集判 1034）")
         _hit = sum(1 for r in isp_rows
                    if precheck_results.get(r["ip"], {}).get("colo"))
         _unknown = len(isp_rows) - _hit
@@ -1240,16 +1244,18 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
         if precheck_results:
             log(f"  [{group['name']}] COLO 预检: 命中 {_hit} / "
                 f"未知 {_unknown} / 筛后子集 {hist['precheck_subset']}"
-                f"（自有 trace 只判抽样子集 1034）")
+                f"（自有 trace 全子集判 1034）")
         elif codes:
             log(f"  [{group['name']}] COLO 预检: 无可用预检结果，"
-                f"抽样后自有 trace 判 colo/1034")
+                f"自有 trace 全子集判 colo/1034")
         hist["colo_dist"] = precheck_dist
         hist["colo_kept"] = len(kept) if codes else None
         log(f"  [{group['name']}] 管线: TCPing 合格 {len(isp_rows)}"
             f" -> 预检 colo 过滤"
             f"({','.join(codes) if codes else '未设白名单'})"
-            f" {len(kept)} -> 分档抽样 -> trace 二验 -> 测速")
+            f" {len(kept)} -> trace 子集判 1034 -> 分档抽样 20"
+            f" -> 测速 -> 达标<{SPEED_QUALIFIED_MIN} 补测"
+            f"{SPEED_SUPPLEMENT_MAX}")
         return kept, isp_rows
 
     # Persist the pool for the IP池 tab + /api/cfst/run/pool: every
@@ -1395,148 +1401,108 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
             log(f"  [{group['name']}] 测速站轮换 {len(sites)} 个: " +
                 ", ".join(s["label"] for s in sites))
 
-        # --- 4. single-stream speed probe (<=20 filtered rows all
-        # probed, more sampled 20 across latency bands 10/6/4 +
-        # current IP forced in). No longer "lowest-latency top N":
-        # the lowest-latency IPs are the most crowded ones at peak
-        # hours, so sample across bands.
-
+        # --- 4. own-zone trace on the whole group subset, then
+        # band sampling, then speed. Colo filtering already cut
+        # the pool to a small subset (JP2: 37), so tracing every
+        # subset IP for the 1034 judgement is cheap (colo cache
+        # amortizes repeats) and sampling afterwards never picks
+        # a 1034-refused IP. TCPing ran first, so unconnectable
+        # IPs are already out and trace cannot stall on them.
         cache = load_qualified_cache(gdir)
         cache_ips = [e["ip"] for e in cache]
         cur_ips = current_ips(gdir)
-        # 负缓存冷却中的 IP 不进抽样池 (不占名额, 分档名额由
-        # 后面的 IP 补); 当前在用 IP 例外, 仍须实测。
+        cur = cur_ips[0] if cur_ips else ""
+        # 负缓存冷却中的 IP 不进 trace/抽样池 (不占名额);
+        # 当前在用 IP 例外, 仍须实测。
         selectable = [r for r in rows_f
                       if r["ip"] not in speed_dead
                       or r["ip"] in cur_ips]
         skipped_dead = len(rows_f) - len(selectable)
         if skipped_dead:
             log(f"  [{group['name']}] 测速负缓存跳过 {skipped_dead} 个")
-        selected = cf_update.select_bands(
-            selectable, priority_ips=cache_ips,
-            priority_max=QUALIFIED_PRIORITY_MAX)
-        # 优先名额只算缓存顺序前 QUALIFIED_PRIORITY_MAX 个命中;
-        # 分档补入的缓存成员不占优先名额, 名单里也不标记
-        rows_ip_set = {r["ip"] for r in rows_f}
-        prio_hit = [ip for ip in cache_ips
-                    if ip in rows_ip_set][:QUALIFIED_PRIORITY_MAX]
-        prio_set = set(prio_hit)
-        how = "全测" if len(selectable) <= cf_update.SPEED_SAMPLE_MAX \
-            else f"抽样 {len(selected)} 个"
-        log(f"  [{group['name']}] 筛后 {len(rows_f)} 个, {how}"
-            f" (缓存优先纳入 {len(prio_hit)} 个): " +
-            ", ".join(f"{c['ip']}({c['latency']:.0f}ms)"
-                      f"{'[缓存]' if c['ip'] in prio_set else ''}"
-                      for c in selected))
-        cur = cur_ips[0] if cur_ips else ""
+        trace_candidates = list(selectable)
         for cur_one in cur_ips:
-            if any(c["ip"] == cur_one for c in selected):
+            if any(c["ip"] == cur_one for c in trace_candidates):
                 continue
             cur_info = next((r for r in rows_f if r["ip"] == cur_one), None)
             if cur_info is not None:
-                selected.append(dict(cur_info))
+                trace_candidates.append(dict(cur_info))
             elif group_codes[idx]:
                 # Fail-closed: a current IP that did not pass this
                 # group's COLO whitelist is not speed-tested.
                 log(f"  [{group['name']}] 当前 IP {cur_one} 未过 COLO 筛选, "
                     f"不纳入测速")
             else:
-                selected.append({"ip": cur_one, "loss": 0.0,
-                                 "latency": 0.0, "sent": 0, "recv": 0})
-        # --- 4.5 own-zone trace second verification, sampled
-        # subset only: TCPing already removed unconnectable IPs
-        # (trace cannot stall on them), precheck colo filtered
-        # the group, band sampling capped the count -- now the
-        # own-zone trace judges 1034/colo on ~20 picks instead
-        # of the union pool. Picks dropped by trace refill from
-        # the remaining selectable rows by the same band rules.
+                trace_candidates.append({"ip": cur_one, "loss": 0.0,
+                                         "latency": 0.0, "sent": 0,
+                                         "recv": 0})
         trace_empty_event = ""
-        if selected:
+        verified = []
+        if trace_candidates:
             _trace = group_traces[idx]
             _codes = group_codes[idx]
-            _target = len([c for c in selected
-                           if c["ip"] not in cur_ips])
-            _verified, _tried = [], set()
-            _pending = list(selected)
-            _probed_n = _cached_n = _refill_n = 0
+            _ips = [c["ip"] for c in trace_candidates]
+            _results = {}
+            _probed_n = _cached_n = 0
+            if _trace["url"]:
+                _host = urllib.parse.urlparse(
+                    _trace["url"]).hostname or ""
+                if _host == OFFICIAL_TRACE_HOST:
+                    _results = colo_probe.probe_colos(
+                        _ips, _trace["url"], concurrency=10,
+                        timeout=5.0,
+                        cache_path=PRECHECK_CACHE_PATH,
+                        cache_ttl_s=precheck_hours * 3600)
+                else:
+                    _results = colo_probe.probe_colos(
+                        _ips, _trace["url"], concurrency=10,
+                        timeout=5.0, cache_path=COLO_CACHE_PATH,
+                        cache_ttl_s=cache_min * 60)
+                    _ok = [r for r in _results.values()
+                           if r.get("colo")]
+                    if _ok and precheck_enabled:
+                        colo_probe.save_colo_cache(
+                            PRECHECK_CACHE_PATH,
+                            OFFICIAL_TRACE_HOST, _ok,
+                            precheck_hours * 3600,
+                            verified_by=_host)
+                _probed_n = len(_ips)
+                _cached_n = sum(
+                    1 for r in _results.values() if r.get("cached"))
             _drop = {"error_1034": 0, "colo_mismatch": 0, "failed": 0}
-            while _pending:
-                _ips = [c["ip"] for c in _pending
-                        if c["ip"] not in _tried]
-                _tried.update(_ips)
-                _results = {}
-                if _trace["url"] and _ips:
-                    _host = urllib.parse.urlparse(
-                        _trace["url"]).hostname or ""
-                    if _host == OFFICIAL_TRACE_HOST:
-                        _results = colo_probe.probe_colos(
-                            _ips, _trace["url"], concurrency=10,
-                            timeout=5.0,
-                            cache_path=PRECHECK_CACHE_PATH,
-                            cache_ttl_s=precheck_hours * 3600)
+            for c in trace_candidates:
+                r = _results.get(c["ip"], {})
+                colo = r.get("colo", "")
+                reason = r.get("reason", "")
+                if colo:
+                    c["colo"] = colo
+                if reason == "error_1034":
+                    _drop["error_1034"] += 1
+                    continue
+                if _codes:
+                    if colo in _codes:
+                        verified.append(c)
+                    elif colo:
+                        _drop["colo_mismatch"] += 1
                     else:
-                        _results = colo_probe.probe_colos(
-                            _ips, _trace["url"], concurrency=10,
-                            timeout=5.0, cache_path=COLO_CACHE_PATH,
-                            cache_ttl_s=cache_min * 60)
-                        _ok = [r for r in _results.values()
-                               if r.get("colo")]
-                        if _ok and precheck_enabled:
-                            colo_probe.save_colo_cache(
-                                PRECHECK_CACHE_PATH,
-                                OFFICIAL_TRACE_HOST, _ok,
-                                precheck_hours * 3600,
-                                verified_by=_host)
-                    _probed_n += len(_ips)
-                    _cached_n += sum(
-                        1 for r in _results.values() if r.get("cached"))
-                for c in _pending:
-                    r = _results.get(c["ip"], {})
-                    colo = r.get("colo", "")
-                    reason = r.get("reason", "")
-                    if colo:
-                        c["colo"] = colo
-                    if reason == "error_1034":
-                        _drop["error_1034"] += 1
-                        continue
-                    if _codes:
-                        if colo in _codes:
-                            _verified.append(c)
-                        elif colo:
-                            _drop["colo_mismatch"] += 1
-                        else:
-                            _drop["failed"] += 1
-                    else:
-                        # No whitelist: only a definite 1034
-                        # refusal drops the pick; transport
-                        # failures stay (fail-open, as the old
-                        # prescreen behaved).
-                        _verified.append(c)
-                _have = len([c for c in _verified
-                             if c["ip"] not in cur_ips])
-                if _have >= _target:
-                    break
-                _rest = [r for r in selectable
-                         if r["ip"] not in _tried
-                         and r["ip"] not in cur_ips]
-                if not _rest:
-                    break
-                _pending = cf_update.select_bands(
-                    _rest, sample_max=_target - _have,
-                    priority_ips=cache_ips,
-                    priority_max=QUALIFIED_PRIORITY_MAX)
-                _refill_n += len(_pending)
-            selected = sorted(_verified, key=lambda x: x["latency"])
+                        _drop["failed"] += 1
+                else:
+                    # No whitelist: only a definite 1034 refusal
+                    # drops the candidate; transport failures
+                    # stay (fail-open, as the old prescreen
+                    # behaved).
+                    verified.append(c)
+            verified = sorted(verified, key=lambda x: x["latency"])
             hist["trace_probed"] = _probed_n
             hist["trace_1034"] = _drop["error_1034"]
-            log(f"  [{group['name']}] trace 二验: 抽样后探 "
+            log(f"  [{group['name']}] trace 二验: 子集探 "
                 f"{_probed_n} 个 (缓存命中 {_cached_n}), "
                 f"1034 剔 {_drop['error_1034']} / colo 不符 "
                 f"{_drop['colo_mismatch']} / 探测失败 "
-                f"{_drop['failed']}, 补抽 {_refill_n} 个, "
-                f"进测速 {len(selected)} 个")
-            if not selected and _codes:
-                # All picks refused/mismatched = colo_empty; all
+                f"{_drop['failed']}, 剩 {len(verified)} 个 "
+                f"-> 分档抽样 -> 测速")
+            if not verified:
+                # All refused/mismatched = colo_empty; all
                 # transport-failed = the trace itself is broken.
                 trace_empty_event = (
                     "colo_trace_error"
@@ -1544,9 +1510,38 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
                         _drop["error_1034"]
                         or _drop["colo_mismatch"])
                     else "colo_empty")
+        # --- 5. band sampling 20 from the trace-verified subset
+        # (<=20 all probed, more sampled across latency bands
+        # 10/6/4 + qualified-cache priority; current IP forced
+        # in on top). Lowest-latency IPs are the most crowded
+        # at peak hours, so sample across bands.
+        selected = cf_update.select_bands(
+            verified, priority_ips=cache_ips,
+            priority_max=QUALIFIED_PRIORITY_MAX)
+        # 优先名额只算缓存顺序前 QUALIFIED_PRIORITY_MAX 个命中;
+        # 分档补入的缓存成员不占优先名额, 名单里也不标记
+        verified_ip_set = {r["ip"] for r in verified}
+        prio_hit = [ip for ip in cache_ips
+                    if ip in verified_ip_set][:QUALIFIED_PRIORITY_MAX]
+        prio_set = set(prio_hit)
+        how = "全测" if len(verified) <= cf_update.SPEED_SAMPLE_MAX \
+            else f"抽样 {len(selected)} 个"
+        log(f"  [{group['name']}] 筛后 {len(rows_f)} 个, "
+            f"trace 后 {len(verified)} 个, {how}"
+            f" (缓存优先纳入 {len(prio_hit)} 个): " +
+            ", ".join(f"{c['ip']}({c['latency']:.0f}ms)"
+                      f"{'[缓存]' if c['ip'] in prio_set else ''}"
+                      for c in selected))
+        for cur_one in cur_ips:
+            if any(c["ip"] == cur_one for c in selected):
+                continue
+            cur_info = next((r for r in verified
+                             if r["ip"] == cur_one), None)
+            if cur_info is not None:
+                selected.append(dict(cur_info))
         if not selected:
-            # 筛后 IP 全在测速负缓存冷却中 (且无当前 IP 可测):
-            # 本组无可测候选, 不写 DNS, 等冷却过期。
+            # 筛后 IP 全在测速负缓存冷却中 (且无当前 IP 可测),
+            # 或 trace 子集全被剔: 本组无可测候选, 不写 DNS。
             gsum["result"] = "error"
             if trace_empty_event:
                 gsum["event"] = trace_empty_event
@@ -1569,39 +1564,89 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
             continue
         rows = []
         site_by_ip = {}
-        probed = probe_candidates_rotating(
-            selected, sites, speed_probe.probe_one, max_time,
-            connect_timeout, group_name=group["name"])
-        for entry in probed:
-            c, r, site = entry["candidate"], entry["result"], entry["site"]
-            site_by_ip[c["ip"]] = site
-            tag = " [当前在用]" if c["ip"] in cur_ips else ""
-            via = f" @{site['label']}" if len(sites) > 1 else ""
-            if r["speed"] > 0:
-                done = "下完" if r["size"] >= file_size_mb * 1048576 * 0.98 else "限时截断"
-                log(f"  [{group['name']}] {c['ip']}: {r['time']:.2f}s, {r['size']/1048576:.1f}MB, "
-                    f"{r['speed']:.2f}MB/s ({done}){via}{tag}")
+
+        def probe_batch(batch):
+            """Speed-probe one batch, append to rows, maintain
+            the speed_dead negative cache. Used for the sampled
+            batch and the qualified-too-few supplement."""
+            probed = probe_candidates_rotating(
+                batch, sites, speed_probe.probe_one, max_time,
+                connect_timeout, group_name=group["name"])
+            for entry in probed:
+                c, r, site = (entry["candidate"], entry["result"],
+                              entry["site"])
+                site_by_ip[c["ip"]] = site
+                tag = " [当前在用]" if c["ip"] in cur_ips else ""
+                via = f" @{site['label']}" if len(sites) > 1 else ""
+                if r["speed"] > 0:
+                    done = "下完" if r["size"] >= file_size_mb * 1048576 * 0.98 else "限时截断"
+                    log(f"  [{group['name']}] {c['ip']}: {r['time']:.2f}s, {r['size']/1048576:.1f}MB, "
+                        f"{r['speed']:.2f}MB/s ({done}){via}{tag}")
+                else:
+                    log(f"  [{group['name']}] {c['ip']}: 测速失败 ({r['err'] or 'code=' + str(r['code'])}){via}{tag}")
+                rows.append({"ip": c["ip"], "loss": c["loss"],
+                             "latency": c["latency"],
+                             "speed": r["speed"],
+                             "colo": c.get("colo", "")})
+            # 测速负缓存记标记: 全站失败记冷却 (后续组本轮也
+            # 跳过); 测出速度的摘掉旧标记 (当前 IP 例外实测
+            # 成功时)。
+            _dead_changed = False
+            for entry in probed:
+                ip = entry["candidate"]["ip"]
+                if entry.get("all_sites_failed"):
+                    speed_dead[ip] = time.time()
+                    _dead_changed = True
+                    log(f"  [{group['name']}] {ip} 全站测速失败, "
+                        f"记负缓存冷却 {dead_cooldown_s // 3600}h "
+                        f"(抽样跳过, 清延迟缓存可清)")
+                elif (entry["result"].get("speed") or 0.0) > 0 \
+                        and ip in speed_dead:
+                    del speed_dead[ip]
+                    _dead_changed = True
+            if _dead_changed:
+                save_speed_dead(speed_dead)
+            return probed
+
+        probe_batch(selected)
+        qualified_n = sum(1 for r in rows
+                          if r["speed"] >= speed_min)
+        hist["speed_probed"] = len(rows)
+        hist["speed_qualified"] = qualified_n
+        hist["speed_supplement"] = 0
+        remaining = [r for r in verified
+                     if r["ip"] not in {c["ip"] for c in selected}]
+        if qualified_n < SPEED_QUALIFIED_MIN and remaining:
+            supplement = cf_update.select_bands(
+                remaining, sample_max=SPEED_SUPPLEMENT_MAX,
+                priority_ips=cache_ips,
+                priority_max=QUALIFIED_PRIORITY_MAX)
+            log(f"  [{group['name']}] 测速达标 {qualified_n} 个 "
+                f"(<{SPEED_QUALIFIED_MIN}, DNS 前 2 + 储备), "
+                f"补测剩余 {len(supplement)} 个: " +
+                ", ".join(f"{c['ip']}({c['latency']:.0f}ms)"
+                          for c in supplement))
+            probe_batch(supplement)
+            qualified_n = sum(1 for r in rows
+                              if r["speed"] >= speed_min)
+            hist["speed_probed"] = len(rows)
+            hist["speed_qualified"] = qualified_n
+            hist["speed_supplement"] = len(supplement)
+            log(f"  [{group['name']}] 补测后达标 {qualified_n} 个"
+                f" (共测速 {len(rows)} 个, 合并排序)")
+        elif qualified_n < SPEED_QUALIFIED_MIN:
+            if len(verified) <= cf_update.SPEED_SAMPLE_MAX:
+                log(f"  [{group['name']}] trace 后子集 "
+                    f"{len(verified)} 个 (<=20) 已全测, "
+                    f"无剩余候选, 不补测 "
+                    f"(达标 {qualified_n} 个 "
+                    f"<{SPEED_QUALIFIED_MIN})")
             else:
-                log(f"  [{group['name']}] {c['ip']}: 测速失败 ({r['err'] or 'code=' + str(r['code'])}){via}{tag}")
-            rows.append({"ip": c["ip"], "loss": c["loss"], "latency": c["latency"],
-                         "speed": r["speed"], "colo": c.get("colo", "")})
-        # 测速负缓存记标记: 全站失败记冷却 (后续组本轮也跳过);
-        # 测出速度的摘掉旧标记 (当前 IP 例外实测成功时)。
-        _dead_changed = False
-        for entry in probed:
-            ip = entry["candidate"]["ip"]
-            if entry.get("all_sites_failed"):
-                speed_dead[ip] = time.time()
-                _dead_changed = True
-                log(f"  [{group['name']}] {ip} 全站测速失败, "
-                    f"记负缓存冷却 {dead_cooldown_s // 3600}h "
-                    f"(抽样跳过, 清延迟缓存可清)")
-            elif (entry["result"].get("speed") or 0.0) > 0 \
-                    and ip in speed_dead:
-                del speed_dead[ip]
-                _dead_changed = True
-        if _dead_changed:
-            save_speed_dead(speed_dead)
+                log(f"  [{group['name']}] 测速达标 {qualified_n} 个 "
+                    f"(<{SPEED_QUALIFIED_MIN}), 无剩余候选可补测")
+        else:
+            log(f"  [{group['name']}] 测速达标 {qualified_n} 个 "
+                f"(>={SPEED_QUALIFIED_MIN}), 不补测")
         # 选优与 decide() 同规则: 速度达标的里面按延时+速度加权分
         # 排序取最高, 无人达标时最快者为回落候选 (历史以这个 best
         # 为准; 是否真写入由 decide() 决定, 现记录可用时保留不写)。
