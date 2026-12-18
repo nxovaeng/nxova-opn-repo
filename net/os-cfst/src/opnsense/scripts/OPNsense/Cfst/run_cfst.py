@@ -1096,16 +1096,11 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
     # ONLY that group -- never fall back to another zone's trace.
     group_traces = []
     for idx, group in enumerate(groups):
-        if not group_codes[idx]:
-            group_traces.append({"url": "", "error": "", "source": ""})
-            continue
         url, err, source = colo_probe.effective_trace_url(
             cfg, group, groups)
         group_traces.append({"url": url or "", "error": err or "",
                              "source": source})
-    colo_by_url = {}
-    colo_dist_by_url = {}
-    colo_fail_by_url = {}
+    precheck_dist = {}
     # --- COLO precheck (official trace, colo only, long cache) ---
     # Formal rounds with any whitelist screen by cached precheck
     # colo first; the own-zone trace below then probes only the
@@ -1157,8 +1152,9 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
             f"分布 {_dist_txt}"
             f"{'; 探测失败 ' + _reason_txt if _reason_txt else ''}"
             f"（只读 colo 不判 1034, 缓存 {precheck_hours}h）")
+        precheck_dist = _dist
         if not _dist:
-            log("COLO 预检全失败，回落全量自有 trace 探测")
+            log("COLO 预检全失败，回落组内抽样后 trace 二验")
             precheck_results = {}
         if precheck_only:
             colo_probe.apply_colo_filter(
@@ -1179,148 +1175,27 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
             summary["groups"] = []
             log("COLO 预检完成: 缓存已刷新，不测速、不更新 DNS")
             return summary
-    # Local-clean colo annotation + 1034 prescreen runs even when
-    # no group set a COLO whitelist: derive the global trace and
-    # probe once. Groups with whitelists already probe their own
-    # trace above; prescreen below only applies with a single
-    # effective trace (1034 is per-zone: one zone's refusal must
-    # not drop IPs another zone's group could use).
-    prescreen_url = ""
-    if local_clean and latency_results and not any(
-            t["url"] for t in group_traces):
-        _url, _err = colo_probe.derive_trace_url(cfg, groups)
-        if _url and not _err:
-            prescreen_url = _url
-        else:
-            log(f"本地清洗 COLO 标注跳过: 追踪 URL 无法派生 ({_err})")
-    if latency_results:
-        _probe_urls = list(dict.fromkeys(
-            [t["url"] for t in group_traces if t["url"]]
-            + ([prescreen_url] if prescreen_url else [])))
-        for url in _probe_urls:
-            _host = urllib.parse.urlparse(url).hostname or ""
-            if precheck_results and _host == OFFICIAL_TRACE_HOST:
-                # Own trace IS the official domain: the precheck
-                # probe already read colo from it (1034 was never
-                # judgeable there), reuse instead of re-probing.
-                results = precheck_results
-                colo_by_url[url] = results
-                _all, dist, reasons = colo_probe.apply_colo_filter(
-                    [dict(r) for r in latency_results], results, [])
-                colo_dist_by_url[url] = dist
-                if not dist:
-                    colo_fail_by_url[url] = reasons
-            else:
-                # Subset probing: with a precheck cache, only IPs
-                # whose precheck colo is in the union whitelist of
-                # the groups using this trace (plus precheck-
-                # unknown IPs, fail-open) get the own-zone trace
-                # for the 1034 judgement. Non-subset IPs keep
-                # their precheck colo for distribution/filtering.
-                _ips = [r["ip"] for r in latency_results]
-                _subset = _ips
-                if precheck_results and url != prescreen_url:
-                    _union = set()
-                    for i, t in enumerate(group_traces):
-                        if t["url"] == url:
-                            _union.update(group_codes[i])
-                    if _union:
-                        _subset = [
-                            ip for ip in _ips
-                            if not precheck_results.get(ip, {}).get("colo")
-                            or precheck_results[ip]["colo"] in _union]
-                _probed = colo_probe.probe_colos(
-                    _subset, url,
-                    concurrency=10, timeout=5.0,
-                    cache_path=COLO_CACHE_PATH,
-                    cache_ttl_s=cache_min * 60)
-                if len(_subset) < len(_ips):
-                    log(f"自有 trace 只探预检筛后子集 "
-                        f"{len(_subset)}/{len(_ips)} 个 "
-                        f"(1034 判定, 追踪 {url})")
-                if precheck_results and _host != OFFICIAL_TRACE_HOST:
-                    # Second verification overwrites the precheck
-                    # grouping: own-zone trace colo (confirmed or
-                    # corrected) replaces the official-precheck
-                    # entry, annotated with the verifying host.
-                    _verified = [r for r in _probed.values()
-                                 if r.get("colo")]
-                    if _verified:
-                        colo_probe.save_colo_cache(
-                            PRECHECK_CACHE_PATH, OFFICIAL_TRACE_HOST,
-                            _verified, precheck_hours * 3600,
-                            verified_by=_host)
-                results = {}
-                for ip in _ips:
-                    if ip in _probed:
-                        results[ip] = _probed[ip]
-                    elif precheck_results.get(ip, {}).get("colo"):
-                        results[ip] = {
-                            "ip": ip,
-                            "colo": precheck_results[ip]["colo"],
-                            "code": "200", "reason": "",
-                            "precheck": True}
-                colo_by_url[url] = results
-                _all, dist, reasons = colo_probe.apply_colo_filter(
-                    [dict(r) for r in latency_results], results, [])
-                colo_dist_by_url[url] = dist
-                if not dist:
-                    colo_fail_by_url[url] = reasons
-                elif _subset and all(
-                        not _probed.get(ip, {}).get("colo")
-                        and _probed.get(ip, {}).get("reason")
-                        != "error_1034" for ip in _subset):
-                    # Subset probe produced nothing but transport
-                    # failures (not 1034 refusals): the trace
-                    # itself is broken, skip the group as before
-                    # instead of reporting a plain colo_empty.
-                    _fr = {}
-                    for ip in _subset:
-                        _r = _probed.get(ip, {}).get("reason") or "no_colo"
-                        _fr[_r] = _fr.get(_r, 0) + 1
-                    colo_fail_by_url[url] = _fr
-            dist_txt = " / ".join(
-                f"{c} {n}" for c, n in sorted(
-                    dist.items(), key=lambda kv: -kv[1])) or "无"
-            reason_txt = " / ".join(
-                f"{r} {n}" for r, n in sorted(
-                    reasons.items(), key=lambda kv: -kv[1]))
-            users = ", ".join(
-                groups[i]["name"] for i, t in enumerate(group_traces)
-                if t["url"] == url) or "本地清洗标注"
-            log(f"COLO 探测[{users}]: 延时合格 "
-                f"{len(latency_results)} 个, 分布 {dist_txt}"
-                f"{'; 探测失败 ' + reason_txt if reason_txt else ''}; "
-                f"追踪 {url}")
-    # Pool tab colo column: annotate from the first group's
-    # effective trace (single-trace rounds unchanged; with several
-    # traces the per-group history colo_dist is authoritative).
-    for t in group_traces:
-        if t["url"] in colo_by_url:
-            colo_probe.apply_colo_filter(
-                latency_results, colo_by_url[t["url"]], [])
-            break
-    else:
-        if prescreen_url in colo_by_url:
-            colo_probe.apply_colo_filter(
-                latency_results, colo_by_url[prescreen_url], [])
-    # 1034 prescreen (local clean, single effective trace only):
-    # IPs this zone refuses never reach speed probes. All-failed
-    # probe = no prescreen (annotation only, fail-open).
-    if local_clean and len(colo_by_url) == 1 and latency_results:
-        _url = next(iter(colo_by_url))
-        if _url not in colo_fail_by_url:
-            latency_results, _dropped = drop_1034_rows(
-                latency_results, colo_by_url[_url])
-            if _dropped:
-                log(f"本地清洗 1034 预筛: 剔除 {_dropped} 个本 zone "
-                    f"不可用 IP，剩 {len(latency_results)} 个进测速")
-    if len(colo_dist_by_url) == 1:
-        hist_base["colo_dist"] = next(iter(colo_dist_by_url.values()))
+    # Pipeline order (2026-12-18 home round: global 1034
+    # prescreen traced ~589 IPs before group filtering):
+    # TCPing (above, dead IPs already out so trace cannot stall
+    # on unconnectable candidates) -> precheck colo grouping ->
+    # per-group colo_filter -> latency-band sampling -> own-zone
+    # trace ONLY on the sampled subset (+current/priority) for
+    # the 1034 judgement, refilling the sample when trace drops
+    # a pick. No union/full-pool own-trace probe, no global
+    # 1034 prescreen mutating the shared latency rows.
+    if precheck_results:
+        colo_probe.apply_colo_filter(
+            latency_results, precheck_results, [])
+    if precheck_dist:
+        hist_base["colo_dist"] = precheck_dist
 
     def group_trace_error(idx):
-        """'' when the group may use its COLO results, else the
-        skip reason (invalid trace URL / probe all failed)."""
+        """'' when the group may proceed, else skip reason. An
+        invalid trace URL only blocks whitelist groups (their
+        colo judgement depends on it); a no-whitelist group
+        proceeds and merely skips its sampled 1034 check.
+        Probe-all-failed is judged per group after sampling."""
         trace = group_traces[idx]
         if not group_codes[idx]:
             return ""
@@ -1328,65 +1203,53 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
             return (f"分组 {groups[idx]['name']} COLO 追踪 URL 无效: "
                     f"{trace['error'] or '无法派生'}; "
                     f"跳过该组不更新 DNS")
-        if trace["url"] in colo_fail_by_url and latency_results:
-            reasons = colo_fail_by_url[trace["url"]]
-            reason_txt = " / ".join(
-                f"{r} {n}" for r, n in sorted(
-                    reasons.items(), key=lambda kv: -kv[1]))
-            return (f"分组 {groups[idx]['name']} COLO 探测全失败 "
-                    f"({reason_txt or '无结果'}), 追踪 "
-                    f"{trace['url']}; 跳过该组不更新 DNS")
         return ""
 
     def group_rows(idx, group, hist):
-        """Rows for one group: ISP filter, then the group's own
-        COLO whitelist over ITS trace URL's probe results. Fills
-        the group's history colo_filter/colo_kept/colo_dist and
-        logs the effective trace URL + per-group counts. Returns
-        (rows, isp_rows) so callers can tell colo_empty (isp rows
-        existed, filter emptied them) from no_candidates. Rows are
-        copied before colo annotation: the same latency row can
-        carry a different colo under another zone's trace."""
+        """Rows for one group BEFORE sampling/trace: ISP filter,
+        then precheck-colo grouping filter (colo in whitelist,
+        or precheck-unknown fail-open to be resolved by the
+        sampled own-trace second verification). Without usable
+        precheck results every ISP row passes here and the
+        sampled trace alone judges colo/1034. Fills history
+        colo_filter/colo_kept/colo_dist + precheck counts.
+        Returns (rows, isp_rows)."""
         codes = group_codes[idx]
         hist["colo_filter"] = ",".join(codes)
         isp_rows = filter_by_isp(latency_results, isp_tags, group["isp"])
         trace = group_traces[idx]
-        results = colo_by_url.get(trace["url"])
-        if results is None:
-            hist["colo_kept"] = None
-            return isp_rows, isp_rows
         src_txt = {"group": "本组覆盖", "global": "继承全局",
                    "derived": "派生"}.get(trace["source"], trace["source"])
-        log(f"  [{group['name']}] COLO 追踪 {trace['url']} ({src_txt})")
-        # Precheck usage for this group: how many of its rows the
-        # official precheck already grouped (hit), how many were
-        # unknown (fail-open into the own-trace subset), and the
-        # subset size the own-zone trace had to judge.
+        if trace["url"]:
+            log(f"  [{group['name']}] COLO 追踪 {trace['url']} ({src_txt})"
+                f"（抽样后只探子集判 1034）")
         _hit = sum(1 for r in isp_rows
                    if precheck_results.get(r["ip"], {}).get("colo"))
         _unknown = len(isp_rows) - _hit
-        _subset_n = sum(
-            1 for r in isp_rows
-            if not precheck_results.get(r["ip"], {}).get("colo")
-            or precheck_results[r["ip"]]["colo"] in codes) \
-            if codes else len(isp_rows)
+        if codes and precheck_results:
+            kept = [dict(r) for r in isp_rows
+                    if not precheck_results.get(r["ip"], {}).get("colo")
+                    or precheck_results[r["ip"]]["colo"] in codes]
+        else:
+            kept = [dict(r) for r in isp_rows]
+        for r in kept:
+            r["colo"] = precheck_results.get(r["ip"], {}).get("colo", "")
         hist["precheck_hit"] = _hit
         hist["precheck_unknown"] = _unknown
-        hist["precheck_subset"] = _subset_n
+        hist["precheck_subset"] = len(kept) if codes else len(isp_rows)
         if precheck_results:
             log(f"  [{group['name']}] COLO 预检: 命中 {_hit} / "
-                f"未知 {_unknown} / 筛后子集 {_subset_n}"
-                f"（自有 trace 只判子集 1034）")
-        else:
+                f"未知 {_unknown} / 筛后子集 {hist['precheck_subset']}"
+                f"（自有 trace 只判抽样子集 1034）")
+        elif codes:
             log(f"  [{group['name']}] COLO 预检: 无可用预检结果，"
-                f"自有 trace 全量探测 {len(isp_rows)} 个")
-        hist["colo_dist"] = colo_dist_by_url.get(trace["url"], {})
-        kept, _dist, _reasons = colo_probe.apply_colo_filter(
-            [dict(r) for r in isp_rows], results, codes)
+                f"抽样后自有 trace 判 colo/1034")
+        hist["colo_dist"] = precheck_dist
         hist["colo_kept"] = len(kept) if codes else None
-        log(f"  [{group['name']}] COLO 白名单 "
-            f"{','.join(codes) if codes else '未设(不筛选)'}: "
-            f"延时合格 {len(isp_rows)} -> 筛后 {len(kept)}")
+        log(f"  [{group['name']}] 管线: TCPing 合格 {len(isp_rows)}"
+            f" -> 预检 colo 过滤"
+            f"({','.join(codes) if codes else '未设白名单'})"
+            f" {len(kept)} -> 分档抽样 -> trace 二验 -> 测速")
         return kept, isp_rows
 
     # Persist the pool for the IP池 tab + /api/cfst/run/pool: every
@@ -1580,10 +1443,122 @@ def run_round(cfg, dry_run_flag, run_id="", trigger="manual",
             else:
                 selected.append({"ip": cur_one, "loss": 0.0,
                                  "latency": 0.0, "sent": 0, "recv": 0})
+        # --- 4.5 own-zone trace second verification, sampled
+        # subset only: TCPing already removed unconnectable IPs
+        # (trace cannot stall on them), precheck colo filtered
+        # the group, band sampling capped the count -- now the
+        # own-zone trace judges 1034/colo on ~20 picks instead
+        # of the union pool. Picks dropped by trace refill from
+        # the remaining selectable rows by the same band rules.
+        trace_empty_event = ""
+        if selected:
+            _trace = group_traces[idx]
+            _codes = group_codes[idx]
+            _target = len([c for c in selected
+                           if c["ip"] not in cur_ips])
+            _verified, _tried = [], set()
+            _pending = list(selected)
+            _probed_n = _cached_n = _refill_n = 0
+            _drop = {"error_1034": 0, "colo_mismatch": 0, "failed": 0}
+            while _pending:
+                _ips = [c["ip"] for c in _pending
+                        if c["ip"] not in _tried]
+                _tried.update(_ips)
+                _results = {}
+                if _trace["url"] and _ips:
+                    _host = urllib.parse.urlparse(
+                        _trace["url"]).hostname or ""
+                    if _host == OFFICIAL_TRACE_HOST:
+                        _results = colo_probe.probe_colos(
+                            _ips, _trace["url"], concurrency=10,
+                            timeout=5.0,
+                            cache_path=PRECHECK_CACHE_PATH,
+                            cache_ttl_s=precheck_hours * 3600)
+                    else:
+                        _results = colo_probe.probe_colos(
+                            _ips, _trace["url"], concurrency=10,
+                            timeout=5.0, cache_path=COLO_CACHE_PATH,
+                            cache_ttl_s=cache_min * 60)
+                        _ok = [r for r in _results.values()
+                               if r.get("colo")]
+                        if _ok and precheck_enabled:
+                            colo_probe.save_colo_cache(
+                                PRECHECK_CACHE_PATH,
+                                OFFICIAL_TRACE_HOST, _ok,
+                                precheck_hours * 3600,
+                                verified_by=_host)
+                    _probed_n += len(_ips)
+                    _cached_n += sum(
+                        1 for r in _results.values() if r.get("cached"))
+                for c in _pending:
+                    r = _results.get(c["ip"], {})
+                    colo = r.get("colo", "")
+                    reason = r.get("reason", "")
+                    if colo:
+                        c["colo"] = colo
+                    if reason == "error_1034":
+                        _drop["error_1034"] += 1
+                        continue
+                    if _codes:
+                        if colo in _codes:
+                            _verified.append(c)
+                        elif colo:
+                            _drop["colo_mismatch"] += 1
+                        else:
+                            _drop["failed"] += 1
+                    else:
+                        # No whitelist: only a definite 1034
+                        # refusal drops the pick; transport
+                        # failures stay (fail-open, as the old
+                        # prescreen behaved).
+                        _verified.append(c)
+                _have = len([c for c in _verified
+                             if c["ip"] not in cur_ips])
+                if _have >= _target:
+                    break
+                _rest = [r for r in selectable
+                         if r["ip"] not in _tried
+                         and r["ip"] not in cur_ips]
+                if not _rest:
+                    break
+                _pending = cf_update.select_bands(
+                    _rest, sample_max=_target - _have,
+                    priority_ips=cache_ips,
+                    priority_max=QUALIFIED_PRIORITY_MAX)
+                _refill_n += len(_pending)
+            selected = sorted(_verified, key=lambda x: x["latency"])
+            hist["trace_probed"] = _probed_n
+            hist["trace_1034"] = _drop["error_1034"]
+            log(f"  [{group['name']}] trace 二验: 抽样后探 "
+                f"{_probed_n} 个 (缓存命中 {_cached_n}), "
+                f"1034 剔 {_drop['error_1034']} / colo 不符 "
+                f"{_drop['colo_mismatch']} / 探测失败 "
+                f"{_drop['failed']}, 补抽 {_refill_n} 个, "
+                f"进测速 {len(selected)} 个")
+            if not selected and _codes:
+                # All picks refused/mismatched = colo_empty; all
+                # transport-failed = the trace itself is broken.
+                trace_empty_event = (
+                    "colo_trace_error"
+                    if _drop["failed"] and not (
+                        _drop["error_1034"]
+                        or _drop["colo_mismatch"])
+                    else "colo_empty")
         if not selected:
             # 筛后 IP 全在测速负缓存冷却中 (且无当前 IP 可测):
             # 本组无可测候选, 不写 DNS, 等冷却过期。
             gsum["result"] = "error"
+            if trace_empty_event:
+                gsum["event"] = trace_empty_event
+                gsum["error"] = (
+                    f"分组 {group['name']} trace 二验后无可用 IP "
+                    f"(白名单 {','.join(group_codes[idx])}), "
+                    f"跳过该组不更新 DNS")
+                hist["event"] = gsum["event"]
+                hist["error"] = gsum["error"]
+                log(f"  [{group['name']}] {gsum['error']}")
+                write_hist(hist)
+                continue
             gsum["event"] = "speed_dead_all"
             gsum["error"] = (f"分组 {group['name']} 筛后 IP 全在测速"
                              f"负缓存冷却中, 本轮无可测候选, 不更新 DNS")

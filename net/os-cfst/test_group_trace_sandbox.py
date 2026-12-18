@@ -155,18 +155,20 @@ assert by_name["shared2"]["event"] == "dry_run_would_update", by_name
 assert by_name["sinonly"]["event"] == "colo_empty", by_name
 assert by_name["badtrace"]["event"] == "colo_trace_error", by_name
 assert by_name["allfail"]["event"] == "colo_trace_error", by_name
-# one probe per distinct effective URL (+ official precheck);
+# sampled-subset probe per group (+ official precheck); shared
+# trace probed once per group (colo cache dedupes in production);
 # invalid trace never probed
 assert sorted(probe_calls) == sorted([
     "https://speed.cloudflare.com/cdn-cgi/trace",
     "https://trace.zro.de5.net/cdn-cgi/trace",
+    "https://trace.shared.example.net/cdn-cgi/trace",
     "https://trace.shared.example.net/cdn-cgi/trace",
     "https://trace.sin.example.net/cdn-cgi/trace",
     "https://trace.fail.example.net/cdn-cgi/trace"]), probe_calls
 hist = {h["group"]: h for h in
         (json.loads(l) for l in open(run_cfst.HISTORY_PATH))}
 assert hist["inherit"]["colo_dist"] == {"NRT": 2}, hist["inherit"]
-assert hist["sinonly"]["colo_dist"] == {"SIN": 2}, hist["sinonly"]
+assert hist["sinonly"]["colo_dist"] == {"NRT": 2}, hist["sinonly"]  # precheck dist
 assert hist["inherit"]["best_colo"] == "NRT", hist["inherit"]
 print("4 shadow round OK")
 

@@ -163,7 +163,7 @@ def failing_official(ip, url, timeout=5.0, connect_timeout=3.0):
 colo_probe.trace_one = failing_official
 summary, log = run_captured(only_group="jp")
 colo_probe.trace_one = _orig
-assert "回落全量自有 trace" in log, log
+assert "回落组内抽样后 trace 二验" in log, log
 assert calls_for("trace-jp") == ["104.16.0.10", "104.16.0.11"], \
     trace_calls
 assert "[jp] COLO 预检: 无可用预检结果" in log, log

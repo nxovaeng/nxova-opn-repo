@@ -246,16 +246,16 @@ def _grp(name, colo=None):
     return g
 try:
     # global SIN; tokyo overrides NRT, singapore inherits (no field),
-    # uswest overrides LAX. Own trace probes once for the round
-    # (plus the official precheck probe; union whitelist here
-    # covers every colo, so the subset is the full pool).
+    # uswest overrides LAX. Pipeline: official precheck probes the
+    # pool once, each group then traces only its sampled subset
+    # (1/2/1 picks) -- no union/full-pool own-trace probe.
     cfg = {"preferred_cnames": "", "colo_filter": "SIN",
            "colo_trace_url": "https://orange.example.com/cdn-cgi/trace",
            "groups": [_grp("tokyo", "nrt"), _grp("singapore"),
                       _grp("uswest", "LAX,SJC")]}
     summary = run_cfst.run_round(cfg, True,
                                  run_id="20261215-020000-full-manual")
-    assert len(_probe_calls) == 2 and all(len(c) == 4 for c in _probe_calls), _probe_calls
+    assert [len(c) for c in _probe_calls] == [4, 1, 2, 1], _probe_calls
     hist = [json.loads(l) for l in open(run_cfst.HISTORY_PATH) if l.strip()]
     by_group = {r["group"]: r for r in hist}
     assert by_group["tokyo"]["colo_filter"] == "NRT"
@@ -295,8 +295,8 @@ try:
     hist = [json.loads(l) for l in open(run_cfst.HISTORY_PATH) if l.strip()]
     assert [r["event"] for r in hist] == ["colo_empty", "colo_empty"], hist
 
-    # No whitelist anywhere: local clean (default on) still probes
-    # once for colo annotation + 1034 prescreen, no filtering.
+    # No whitelist anywhere: no global 1034 prescreen; each group
+    # traces only its sampled picks (1034-only drop, fail-open).
     _probe_calls.clear()
     run_cfst.HISTORY_PATH = os.path.join(TMP, "history6.jsonl")
     cfg = {"preferred_cnames": "", "colo_filter": "",
@@ -306,7 +306,7 @@ try:
     hist = [json.loads(l) for l in open(run_cfst.HISTORY_PATH) if l.strip()]
     assert all(r["colo_filter"] == "" and r["colo_kept"] is None
                for r in hist), hist
-    assert len(_probe_calls) == 1, "local clean annotation probe once"
+    assert [len(c) for c in _probe_calls] == [4, 4], _probe_calls
 
     # Multi-code region set: any hit keeps the IP (NRT,SIN -> 1+2),
     # full list recorded in history.
